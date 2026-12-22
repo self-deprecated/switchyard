@@ -1,0 +1,86 @@
+// The same local coding agents, policy checks and session IDs for the connector and other hosts.
+// The host owns the ledger, credentials, extension installation and when to start and close things.
+import { join } from "node:path";
+import { T3Adapter } from "./t3/adapter.ts";
+import { ClaudeAdapter } from "./claude/adapter.ts";
+import { CodexAdapter, defaultCodexHome } from "./codex/adapter.ts";
+import { PiAdapter } from "./pi/adapter.ts";
+import { piAgentDir } from "./pi/extension.ts";
+import { OpenCodeAdapter } from "./opencode/adapter.ts";
+import { CursorAdapter } from "./cursor/adapter.ts";
+import { AcpAdapter } from "./acp/adapter.ts";
+import { GeminiSource } from "./gemini/source.ts";
+import { CopilotSource } from "./copilot/source.ts";
+import { Local, type LocalAdapter } from "./local.ts";
+import { visible, type Policy } from "./policy.ts";
+import { describe } from "./util.ts";
+import type { HeldSummary } from "./gate.ts";
+import type { Ledger } from "./ledger.ts";
+
+export { Ledger } from "./ledger.ts";
+export { parsePolicy } from "./policy.ts";
+
+export type AdapterOptions = {
+  label?: string;
+  t3Cli?: string;
+  client?: { name: string; title: string; version: string };
+  policy: Policy;
+  directory: string;
+  ledger: Ledger;
+  log: (message: string) => void;
+  extra?: LocalAdapter[];
+  entryScript?: string;
+  hooks?: { path?: string; configDir: string };
+  onHolds?: (agent: "t3" | "claude", held: HeldSummary[]) => void;
+  onUnheld?: () => void;
+  onT3Error?: (error: string) => void;
+};
+
+export function createAdapters(opts: AdapterOptions) {
+  const { directory, policy, ledger, log } = opts;
+  const entryScript = opts.entryScript ?? join(import.meta.dirname, import.meta.url.endsWith(".ts") ? "cli.ts" : "cli.js");
+  const settings = (name: string) => ({
+    policy, log, db: join(directory, name + ".db"), stateDir: join(directory, name),
+  });
+  const t3 = policy.t3 ? new T3Adapter({
+    ...(process.env.T3_URL ? { baseUrl: process.env.T3_URL } : {}), cli: [opts.t3Cli ?? process.env.T3_CLI ?? "t3"],
+    label: opts.label ?? "switchyard", log, policy, worktreeBase: policy.worktreeBase,
+    visible: (root, check = visible) => check(policy, root),
+    onRevoked: () => opts.onT3Error?.("T3 Code refused the session (revoked there?)"),
+    onHolds: (held) => opts.onHolds?.("t3", held),
+  }) : null;
+  const claude = policy.claude ? new ClaudeAdapter({
+    ...settings("claude"), configDir: opts.hooks?.configDir, hookSocketPath: opts.hooks?.path, listenHooks: !!opts.hooks,
+    // A Claude session in T3 has its holds handled by T3.
+    claimGate: t3 ? (session, socket, command, matched) => t3.claimGate(session, socket, command, matched) : undefined,
+    onUnheld: opts.onUnheld, onHolds: (held) => opts.onHolds?.("claude", held),
+  }) : null;
+  const acp = (source: GeminiSource | CopilotSource) => new AcpAdapter({ ...settings(source.agent), source, entryScript });
+  const coding = [
+    t3, claude,
+    policy.codex && new CodexAdapter({ ...settings("codex"), codexHome: defaultCodexHome(), client: opts.client }),
+    policy.pi && new PiAdapter({ ...settings("pi"), agentDir: piAgentDir(), entryScript }),
+    policy.opencode && new OpenCodeAdapter(settings("opencode")),
+    policy.gemini && acp(new GeminiSource()),
+    policy.copilot && acp(new CopilotSource()),
+    policy.cursor && new CursorAdapter(settings("cursor")),
+  ].filter((a) => !!a);
+  // Only T3 has backend command IDs. An uncertain native send must never be repeated.
+  const adapter = new Local([
+    ...coding.map((a) => ({ prefix: a === t3 ? "" : a.name, adapter: a, retrySafe: a === t3 })),
+    ...(opts.extra ?? []),
+  ], policy, () => ledger.sends(), (key, found) => {
+    try { ledger.claim(key, found); } catch (e) { log(`ledger: couldn't keep a send's message (${describe(e)})`); }
+  }, () => ledger.sendsVersion);
+  // Start independently. An unavailable agent cannot stop the others from working.
+  const start = () => Promise.all(coding.map(async (a) => {
+    try {
+      await a.start();
+      if (a !== t3) log(`${a.name}: reading sessions`);
+    } catch (e) {
+      log(`${a.name}: ${describe(e)}`);
+      if (a === t3) opts.onT3Error?.(`T3 Code: ${describe(e)}`);
+    }
+  }));
+  return { adapter, t3, claude, start };
+}

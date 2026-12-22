@@ -1,0 +1,549 @@
+// The Pi adapter against synthetic session files, a synthetic registry and socket for 10 & 2's Pi extension, and a fake
+// `pi` run through the headless runner. No real Pi, no model, no network.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, readFileSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { tmpdir } from "node:os";
+import { Readable } from "node:stream";
+import { sessionForKey, shortTitle } from "../src/pi/adapter.ts";
+import { PI_PIPE, readRegistry } from "../src/pi/bridge.ts";
+import { installPiExtension, MARKER, piExtensionStatus, piPath, uninstallPiExtension, extensionSource } from "../src/pi/extension.ts";
+import { NOT_STARTED, promptText, runPiTurn, startable } from "../src/pi/turn.ts";
+import type { Action, LaunchProfile } from "../src/contract.ts";
+import { harness, until } from "./fixtures/pi/helpers.ts";
+import { loadExtension, openPi } from "./fixtures/pi/extension.ts";
+import { assertPrivate, WINDOWS } from "./fixtures/platform.ts";
+import { Local } from "../src/local.ts";
+import { ANSWERED } from "../src/util.ts";
+
+const build: LaunchProfile = { name: "Build", runtimeMode: "full-access", workspace: "worktree", interactionMode: "default" };
+const plan: LaunchProfile = { name: "Plan", runtimeMode: "full-access", workspace: "worktree", interactionMode: "plan" };
+const normal: LaunchProfile = { name: "Normal", runtimeMode: "auto", workspace: "root", interactionMode: "default" };
+const follow = (itemId: string, message: string): Action => ({ kind: "follow_up", itemId, message });
+
+test("sessions at both folder levels are listed with their state, title and group; hidden, old and foreign files aren't", async (t) => {
+  const h = harness(t);
+  const done = h.completed();
+  const named = h.session(); named.add({ type: "session_info", name: "Lap timer polish" }); named.user("Make it faster"); named.assistant("Done, it's faster.");
+  const failed = h.session(); failed.user("Break"); failed.assistant("", "error", { errorMessage: "Provider error" });
+  const aborted = h.session(); aborted.user("Stop me"); aborted.assistant("Partial", "aborted");
+  const pending = h.session(undefined, h.cwd, true); pending.user("A very long first message that goes on and on about what the lap timer should do next, and more");
+  const tool = h.session(); tool.user("Run it"); tool.assistant("", "toolUse"); tool.add({ type: "message", message: { role: "toolResult", content: [{ type: "text", text: "ok" }] } });
+  const elsewhere = join(h.root, "other"); mkdirSync(elsewhere); h.completed(undefined, elsewhere);
+  const old = h.completed(); utimesSync(old.path, new Date(h.clock.now - 20 * 86_400_000), new Date(h.clock.now - 20 * 86_400_000));
+  writeFileSync(join(h.agent, "sessions", "notes.jsonl"), "not json\n");
+  await h.adapter.start();
+  const items = new Map((await h.adapter.list()).map((i) => [i.id, i]));
+  assert.equal(items.size, 6);
+  assert.deepEqual([done, named, failed, aborted, pending, tool].map((s) => items.get(s.id)?.status), ["completed", "completed", "failed", "cancelled", "idle", "idle"]);
+  assert.equal(items.get(done.id)!.title, "Synthetic request.");
+  assert.equal(items.get(named.id)!.title, "Lap timer polish");
+  assert.equal(items.get(pending.id)!.title, shortTitle("A very long first message that goes on and on about what the lap timer should do next, and more"));
+  assert.match(items.get(pending.id)!.title, /…$/);
+  assert.equal(items.get(done.id)!.group, "project");
+  assert.equal(items.get(done.id)!.pendingQuestion, false);
+  assert.ok(items.get(done.id)!.lastRunAt);
+  assert.equal(h.adapter.places().length, 1);
+  assert.deepEqual(h.adapter.places()[0]!.name, "project");
+});
+
+test("a setup read checks that the current Pi session is still there", async (t) => {
+  const h = harness(t), s = h.completed();
+  await h.adapter.start();
+  assert.equal((await h.adapter.report(s.id, "setup")).text, "Synthetic answer.");
+  const contents = readFileSync(s.path, "utf8");
+  writeFileSync(s.path, contents.replace("Synthetic answer.", (text) => " ".repeat(text.length)));
+  assert.equal((await h.adapter.report(s.id, "setup")).text.trim(), "", "a rewrite of the same length");
+  writeFileSync(s.path, contents.replace(s.id, randomUUID()));
+  await assert.rejects(h.adapter.report(s.id, "setup"), /isn't visible/);
+  unlinkSync(s.path);
+  await assert.rejects(h.adapter.report(s.id, "setup"), /isn't visible/);
+});
+
+test("the reply is the active branch's: the parent chain up from the file's last entry", async (t) => {
+  const h = harness(t), s = h.session();
+  s.user("Pick a database");
+  const answered = s.assistant("Postgres, then.");
+  s.user("Use Postgres", s.add({ type: "custom", customType: "x", data: {} }));
+  s.assistant("Done with Postgres.");
+  // Back up the tree (`/tree`): a new branch from the first reply.
+  s.add({ type: "branch_summary", summary: "tried Postgres" }, answered);
+  s.user("Use SQLite instead"); s.assistant("Done with SQLite.");
+  await h.adapter.start();
+  const report = await h.adapter.report(s.id);
+  assert.equal(report.text, "Done with SQLite.");
+  assert.equal(report.question, null);
+  const replies = await h.adapter.replies(s.id);
+  assert.deepEqual(replies.map((r) => [r.text, r.prompt]), [["Done with SQLite.", "Use SQLite instead"], ["Postgres, then.", "Pick a database"]]);
+  assert.equal(report.reply?.messageId, replies[0]!.messageId);
+});
+
+test("a session's start is its header's time, and its first ask the file's first words from the user", async (t) => {
+  const h = harness(t), s = h.session();
+  s.add({ type: "model_change", provider: "mock", modelId: "mock" });
+  const first = s.user("  Improve the screenshot stuff.\n");
+  s.assistant("Done.");
+  s.user("Now the tests."); s.assistant("Tested.");
+  const quiet = h.session(); quiet.add({ type: "session_info", name: "Quiet" });
+  await h.adapter.start();
+  const lines = readFileSync(s.path, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  const items = new Map((await h.adapter.list()).map((i) => [i.id, i]));
+  assert.equal(items.get(s.id)?.createdAt, lines[0].timestamp);
+  assert.deepEqual(await h.adapter.firstAsk(s.id), { text: "Improve the screenshot stuff.", at: lines.find((l) => l.id === first).timestamp, complete: true });
+  assert.equal(await h.adapter.firstAsk(quiet.id), null);
+  await assert.rejects(h.adapter.firstAsk(randomUUID()), /isn't visible/);
+});
+
+test("a first ask started with /skill: is the user's words after the skill, or the command; a long one keeps its end", async (t) => {
+  const h = harness(t);
+  // As Pi sends `/skill:review Look at the login flow.`: the skill's whole file, then the user's words.
+  const block = '<skill name="review" location="/home/u/.pi/agent/skills/review/SKILL.md">\nReferences are relative to /home/u/.pi/agent/skills/review.\n\n# Review\n\nRead every changed file.\n</skill>';
+  const withWords = h.session(); withWords.user(`${block}\n\nLook at the login flow.`); withWords.assistant("Looked.");
+  const bare = h.session(); bare.user(block); bare.assistant("Reviewed.");
+  const long = h.session(); long.user(`${"x".repeat(9000)}\nWhy does it fail?`); long.assistant("Because.");
+  await h.adapter.start();
+  const items = new Map((await h.adapter.list()).map((i) => [i.id, i]));
+  assert.equal((await h.adapter.firstAsk(withWords.id))?.text, "Look at the login flow.");
+  assert.equal(items.get(withWords.id)?.title, "Look at the login flow.");
+  assert.equal((await h.adapter.firstAsk(bare.id))?.text, "/skill:review");
+  const cut = (await h.adapter.firstAsk(long.id))!.text;
+  assert.equal(cut.length, 8000);
+  assert.ok(cut.startsWith("xxx") && cut.endsWith("\nWhy does it fail?"));
+});
+
+test("a big session is read incrementally, and a new entry updates it", async (t) => {
+  const h = harness(t), s = h.completed();
+  s.add({ type: "custom", customType: "blob", data: { pad: "x".repeat(200_000) } });
+  await h.adapter.start();
+  assert.equal((await h.adapter.report(s.id)).text, "Synthetic answer.");
+  s.user("Again"); s.assistant("Second answer.");
+  assert.equal((await h.adapter.report(s.id)).text, "Second answer.");
+  assert.equal((await h.adapter.replies(s.id)).length, 2);
+});
+
+test("an open Pi's status comes from the extension's registry; dead or socketless entries are ignored", async (t) => {
+  const h = harness(t);
+  const busy = h.completed(), waiting = h.completed(), asking = h.completed(), dead = h.completed(), nosock = h.completed();
+  await h.live(busy.id, "busy");
+  await h.live(waiting.id, "waiting", { prompt: { kind: "confirm", title: "Allow rm -rf build?", since: "2026-11-10T07:00:00.000Z" } });
+  await h.live(asking.id, "waiting", { questions: [{ questionId: "q1", title: "Which database?", options: ["Postgres", "SQLite"] }] });
+  writeFileSync(join(h.agent, "10and2", `${dead.id}.json`), JSON.stringify({ sessionId: dead.id, cwd: h.cwd, pid: 2 ** 22 + 12345, status: "busy" }));
+  writeFileSync(join(h.agent, "10and2", `${dead.id}.sock`), "");
+  writeFileSync(join(h.agent, "10and2", `${nosock.id}.json`), JSON.stringify({ sessionId: nosock.id, cwd: h.cwd, pid: process.pid, status: "busy" }));
+  // A fresh open Pi with nothing written yet still shows.
+  const fresh = randomUUID(); await h.live(fresh, "idle", { name: "Fresh one" });
+  const updates: [string[], boolean][] = [];
+  h.adapter.watch((ids, urgent) => updates.push([ids, urgent]));
+  await h.adapter.start();
+  const items = new Map((await h.adapter.list()).map((i) => [i.id, i]));
+  assert.equal(items.get(busy.id)!.status, "running");
+  assert.equal(items.get(waiting.id)!.status, "waiting");
+  assert.equal(items.get(waiting.id)!.pendingQuestion, true);
+  assert.ok(items.get(waiting.id)!.questionId);
+  assert.equal(items.get(asking.id)!.questionId, "q1");
+  assert.equal(items.get(dead.id)!.status, "completed");
+  assert.equal(items.get(nosock.id)!.status, "completed");
+  assert.equal(items.get(fresh)!.title, "Fresh one");
+  assert.equal(items.get(fresh)!.status, "idle");
+  assert.equal((await h.adapter.report(waiting.id)).question, "Allow rm -rf build?");
+  assert.equal((await h.adapter.report(asking.id)).question, "Which database? Options: Postgres / SQLite.");
+  assert.ok(updates.some(([ids, urgent]) => urgent && ids.includes(asking.id)), "a question is urgent news");
+  assert.match(h.adapter.refusals()[waiting.id]!.follow_up!, /Answer it in Pi/);
+});
+
+test("the extension's question is input, its options its choices; another extension's yes-or-no is an approval; other dialogs can't be told", async (t) => {
+  const h = harness(t);
+  const asking = h.completed(), confirm = h.completed(), select = h.completed(), busy = h.completed();
+  const lines = await h.live(asking.id, "waiting", { questions: [{ questionId: "q1", title: "Which database?", options: ["Postgres", "SQLite", "Skip"] }] });
+  await h.live(confirm.id, "waiting", { prompt: { kind: "confirm", title: "Allow rm -rf build?", since: "2026-11-10T07:00:00.000Z" } });
+  await h.live(select.id, "waiting", { prompt: { kind: "select", title: "Pick a theme", since: "2026-11-10T07:00:00.000Z" } });
+  await h.live(busy.id, "busy");
+  await h.adapter.start();
+  const items = new Map((await h.adapter.list()).map((i) => [i.id, i]));
+  assert.deepEqual([asking, confirm, select, busy].map((s) => items.get(s.id)!.questionKind), ["input", "approval", undefined, undefined]);
+  assert.deepEqual((await h.adapter.report(asking.id)).choices, ["Postgres", "SQLite", "Skip"]);
+  for (const s of [confirm, select, busy]) assert.equal((await h.adapter.report(s.id)).choices, null);
+  assert.deepEqual(await h.adapter.execute({ kind: "follow_up", itemId: asking.id, message: "SQLite", questionId: "q1" }, "tap"), { ok: true });
+  assert.deepEqual({ ...lines[0], id: undefined }, { id: undefined, type: "answer", questionId: "q1", value: "SQLite" });
+});
+
+test("a tap answers only the question it was for: one asked instead, or none, while Local's check awaited sends nothing", async (t) => {
+  for (const next of [[{ questionId: "q2", title: "Delete production?", options: ["Yes", "No"] }], []]) {
+    const h = harness(t), s = h.completed();
+    const lines = await h.live(s.id, "waiting", { questions: [{ questionId: "q1", title: "Deploy?", options: ["Yes", "No"] }] });
+    await h.adapter.start();
+    const local = new Local([{ prefix: "pi", adapter: h.adapter }], h.policy);
+    // Pi asks another question (or none, and goes on working) after Local looked, while the adapter's check yields.
+    const registry = join(h.agent, "10and2", `${s.id}.json`), check = h.adapter.check.bind(h.adapter);
+    let moved = false;
+    h.adapter.check = async (a) => {
+      const why = await check(a);
+      if (!moved) { moved = true; writeFileSync(registry, JSON.stringify({ ...JSON.parse(readFileSync(registry, "utf8")), questions: next, status: next.length ? "waiting" : "busy" })); }
+      return why;
+    };
+    assert.deepEqual(await local.execute({ kind: "follow_up", itemId: `pi:${s.id}`, message: "Yes", questionId: "q1" }, "old-tap"), { ok: false, error: ANSWERED });
+    assert.deepEqual(lines, [], next.length ? "never the answer to the question asked since" : "never sent as a steer");
+  }
+});
+
+test("a follow-up to an open Pi goes through its socket as a steer, and counts on the extension's ack, once", async (t) => {
+  const h = harness(t), s = h.completed(); const lines = await h.live(s.id, "busy");
+  await h.adapter.start();
+  assert.equal(await h.adapter.check(follow(s.id, "Also check the README")), null);
+  assert.deepEqual(await h.adapter.execute(follow(s.id, "Also check the README"), "steer"), { ok: true });
+  assert.equal(lines.length, 1);
+  assert.equal(lines[0].type, "user"); assert.equal(lines[0].text, "Also check the README"); assert.equal(lines[0].deliverAs, "steer");
+  assert.deepEqual(await h.adapter.execute(follow(s.id, "Also check the README"), "steer"), { ok: true });
+  assert.equal(lines.length, 1, "the same key never sends twice");
+  const reused = await h.adapter.execute(follow(s.id, "Other words"), "steer");
+  assert.equal(reused.ok, false);
+});
+
+test("an open Pi that doesn't ack is unknown and never resent; one that can't be reached says so", async (t) => {
+  const h = harness(t, { acceptanceTimeoutMs: 200 }), s = h.completed(); const lines = await h.live(s.id, "idle", {}, { silent: true });
+  await h.adapter.start();
+  const first = await h.adapter.execute(follow(s.id, "Hello"), "quiet");
+  assert.equal(first.ok, false); if (!first.ok) { assert.equal(first.unknown, true); assert.match(first.error, /won't send it again/); }
+  assert.deepEqual(await h.adapter.execute(follow(s.id, "Hello"), "quiet"), first);
+  assert.equal(lines.length, 1);
+
+  const g = harness(t, { acceptanceTimeoutMs: 200 }), u = g.completed(), socket = g.socketFor(u.id);
+  writeFileSync(join(g.agent, "10and2", `${u.id}.json`), JSON.stringify({ sessionId: u.id, cwd: g.cwd, pid: process.pid, status: "idle", socket }));
+  if (!WINDOWS) writeFileSync(socket, ""); // a socket file nobody listens on (on Windows, a pipe nobody made)
+  await g.adapter.start();
+  const gone = await g.adapter.execute(follow(u.id, "Hello"), "gone");
+  assert.equal(gone.ok, false); if (!gone.ok) { assert.equal(gone.unknown, undefined); assert.match(gone.error, /couldn't reach/); }
+});
+
+test("with steering off, an open Pi is refused in words and nothing is sent", async (t) => {
+  const h = harness(t, { policy: { steer: false } }), s = h.completed(); const lines = await h.live(s.id, "idle");
+  await h.adapter.start();
+  const why = await h.adapter.check(follow(s.id, "x"));
+  assert.equal(why, "It's open in Pi, and this computer doesn't let 10 & 2 send to open sessions.");
+  assert.equal(h.adapter.refusals()[s.id]?.follow_up, why);
+  const r = await h.adapter.execute(follow(s.id, "x"), "no-steer");
+  assert.deepEqual(r, { ok: false, error: why });
+  assert.equal(lines.length, 0);
+
+  const capped = harness(t, { policy: { maxRuntimeMode: "auto" } }), c = capped.completed(); await capped.live(c.id, "idle");
+  await capped.adapter.start();
+  assert.deepEqual(await capped.adapter.execute(follow(c.id, "Fine"), "open-capped"), { ok: true }, "an open session is the user's own run: the ceiling doesn't stop a steer");
+});
+
+test("the extension's question is answered with the option the user named, else their words", async (t) => {
+  const h = harness(t), s = h.completed();
+  const lines = await h.live(s.id, "waiting", { questions: [{ questionId: "q7", title: "Which database?", options: ["Postgres", "SQLite", "Skip"] }] });
+  await h.adapter.start();
+  assert.deepEqual(await h.adapter.execute(follow(s.id, "SQLite, please."), "answer"), { ok: true });
+  assert.deepEqual({ ...lines[0], id: undefined }, { id: undefined, type: "answer", questionId: "q7", value: "SQLite" });
+  assert.deepEqual(await h.adapter.execute(follow(s.id, "Neither, use DuckDB"), "answer-2"), { ok: true });
+  assert.equal(lines[1].value, "Neither, use DuckDB");
+
+  const off = harness(t, { policy: { answer: false } }), o = off.completed();
+  const none = await off.live(o.id, "waiting", { questions: [{ questionId: "q8", title: "Which?", options: ["A"] }] });
+  await off.adapter.start();
+  assert.match((await off.adapter.check(follow(o.id, "A")))!, /doesn't let 10 & 2 answer/);
+  assert.equal(none.length, 0);
+});
+
+test("a session nothing has open is continued headless by the runner, in its own folder, counted from its file", async (t) => {
+  const h = harness(t), s = h.completed();
+  await h.adapter.start();
+  assert.equal(await h.adapter.check(follow(s.id, "Now add tests")), null);
+  assert.deepEqual(await h.adapter.execute(follow(s.id, "Now add tests"), "closed"), { ok: true });
+  const call = h.calls().find((c) => c.args)!;
+  assert.deepEqual(call.args, ["--mode", "rpc", "--session", s.path]);
+  assert.equal(call.cwd, h.cwd);
+  assert.equal(call.headless, "1");
+  await until(async () => (await h.adapter.report(s.id)).text === "ACK Now add tests");
+  await h.finished(s.id);
+  assert.deepEqual(await h.adapter.execute(follow(s.id, "Now add tests"), "closed"), { ok: true });
+  assert.equal(h.calls().filter((c) => c.args).length, 1, "the same key never runs twice");
+});
+
+test("words starting with a slash stay words in a headless turn", async (t) => {
+  assert.equal(promptText("/compact now"), " /compact now");
+  assert.equal(promptText("plain"), "plain");
+  const h = harness(t), s = h.completed(); await h.adapter.start();
+  assert.deepEqual(await h.adapter.execute(follow(s.id, "/compact now"), "slash"), { ok: true });
+  assert.equal(h.calls().find((c) => c.prompt)!.prompt, " /compact now");
+  await h.finished(s.id);
+});
+
+test("a headless turn with no evidence in the file is unknown and never repeated", async (t) => {
+  const old = process.env.FAKE_PI_NEVER_ECHO; process.env.FAKE_PI_NEVER_ECHO = "1";
+  t.after(() => { if (old === undefined) delete process.env.FAKE_PI_NEVER_ECHO; else process.env.FAKE_PI_NEVER_ECHO = old; });
+  const h = harness(t, { acceptanceTimeoutMs: 300 }), s = h.completed(); await h.adapter.start();
+  const first = await h.adapter.execute(follow(s.id, "Lost?"), "unknown");
+  assert.equal(first.ok, false); if (!first.ok) { assert.equal(first.unknown, true); assert.match(first.error, /won't send it again/); }
+  assert.deepEqual(await h.adapter.execute(follow(s.id, "Lost?"), "unknown"), first);
+  await until(() => h.calls().some((c) => c.prompt));
+  assert.equal(h.calls().filter((c) => c.args).length, 1);
+  // Once the runner is gone, the saved receipt alone must prevent a second send after a restart.
+  await h.finished(s.id);
+  const again = h.reopen(); await again.start();
+  assert.deepEqual(await again.execute(follow(s.id, "Lost?"), "unknown"), first);
+});
+
+test("a missing pi is said plainly, and nothing counts as sent", async (t) => {
+  const h = harness(t), s = h.completed();
+  const a = h.reopen({ piCommand: [join(h.root, "no-such-pi")] }); await a.start();
+  assert.deepEqual(await a.execute(follow(s.id, "Hello"), "no-pi"), { ok: false, error: "Pi couldn't be started. Check that it's installed on this machine." });
+});
+
+test("continuing a closed session needs the extension, and a ceiling that allows Pi's full access", async (t) => {
+  const bare = harness(t, { extension: false }), b = bare.completed(); await bare.adapter.start();
+  assert.match((await bare.adapter.check(follow(b.id, "x")))!, /10and2 pi install/);
+
+  const capped = harness(t, { policy: { maxRuntimeMode: "auto" } }), c = capped.completed(); await capped.adapter.start();
+  assert.equal(await capped.adapter.check(follow(c.id, "x")), "Pi runs its tools without asking, so this computer's settings don't allow continuing it while it's closed. Run `10and2 agents` on this computer and set the permission ceiling to full access (or set `maxRuntimeMode` to `full-access` in connector.json).");
+  const limited = harness(t, { policy: { limits: { pi: { maxRuntimeMode: "approval-required" } } } }), l = limited.completed(); await limited.adapter.start();
+  assert.match((await limited.adapter.check(follow(l.id, "x")))!, /runs its tools without asking/);
+  assert.equal(capped.calls().length + limited.calls().length + bare.calls().length, 0);
+});
+
+test("new work starts headless under a session id from its key, named, in the place's folder", async (t) => {
+  const h = harness(t); h.completed(); await h.adapter.start();
+  const place = h.adapter.places()[0]!.id;
+  // The title goes to Pi with the words, never on its command line: on Windows a command script's shell would read it.
+  const title = `-Fastest "lap" & 100% ^ more`;
+  const started = await h.adapter.execute({ kind: "start_work", placeId: place, title, message: "Show the fastest lap", profile: build }, "start-1");
+  const id = sessionForKey("start-1");
+  assert.deepEqual(started, { ok: true, itemId: id });
+  assert.notEqual(id, sessionForKey("start-2"));
+  const call = h.calls().find((c) => c.args)!;
+  assert.deepEqual(call.args, ["--mode", "rpc", "--session-id", id]);
+  assert.equal(call.cwd, h.cwd);
+  await until(() => h.calls().some((c) => c.prompt));
+  const order = h.calls().filter((c) => !c.args);
+  assert.deepEqual(order.map((c) => c.name ?? c.prompt), [title, "Show the fastest lap"], "named before its first words, exactly as given");
+  await until(async () => (await h.adapter.list()).some((i) => i.id === id && i.title === title));
+  assert.deepEqual(await h.adapter.execute({ kind: "start_work", placeId: place, title, message: "Show the fastest lap", profile: build }, "start-1"), started);
+  assert.equal(h.calls().filter((c) => c.args).length, 1);
+
+  await h.finished(id);
+  const untitledId = sessionForKey("start-untitled");
+  const untitled = await h.adapter.execute({ kind: "start_work", placeId: place, message: "Tidy the README", profile: build }, "start-untitled");
+  assert.deepEqual(untitled, { ok: true, itemId: untitledId });
+  await h.finished(untitledId);
+  assert.deepEqual(h.calls().filter((c) => c.args)[1]?.args, ["--mode", "rpc", "--session-id", untitledId]);
+  assert.equal(h.calls().filter((c) => c.name).length, 1, "untitled work isn't named");
+  // It lists no models to 10 & 2 yet, so a start can't name one.
+  assert.deepEqual(h.adapter.places()[0]!.models, []);
+  assert.deepEqual(await h.adapter.execute({ kind: "start_work", placeId: place, message: "Go", profile: build, model: "anthropic/opus" }, "start-model"), { ok: false, error: "Pi can't start on a chosen model through 10 & 2 yet." });
+  assert.equal(h.calls().filter((c) => c.args).length, 2);
+});
+
+test("on Windows an open Pi is reached only through a pipe of the extension's own form, while its process is alive", (t) => {
+  const h = harness(t), dir = join(h.agent, "10and2");
+  const pipe = () => `\\\\.\\pipe\\10and2-pi-${randomUUID()}`;
+  const entry = (socket: unknown, pid = process.pid) => {
+    const id = randomUUID();
+    writeFileSync(join(dir, `${id}.json`), JSON.stringify({ sessionId: id, cwd: h.cwd, pid, status: "idle", ...(socket === undefined ? {} : { socket }) }));
+    return id;
+  };
+  const ours = pipe(), upper = ours.toUpperCase().replace("\\\\.\\PIPE", "\\\\.\\pipe");
+  const good = entry(ours), shouting = entry(upper);
+  const refused = [
+    entry(`\\\\fileserver\\pipe\\10and2-pi-${randomUUID()}`), // another machine
+    entry(`\\\\?\\pipe\\10and2-pi-${randomUUID()}`),
+    entry("\\\\.\\pipe\\10and2-hooks-1234"), // someone else's pipe
+    entry(`${ours}\\..\\x`),
+    entry(join(dir, "x.sock")), // a file, as on Unix
+    entry(undefined),
+    entry(42),
+    entry(pipe(), 2 ** 22 + 12345), // its Pi is gone
+  ];
+  const win = readRegistry(h.agent, "win32");
+  assert.equal(win.get(good)?.socket, ours);
+  assert.equal(win.get(shouting)?.socket, upper, "pipe names ignore case");
+  assert.deepEqual(refused.filter((id) => win.has(id)), []);
+  // Elsewhere the socket is the file beside the entry, whatever the entry names, and only while that file is there.
+  writeFileSync(join(dir, `${good}.sock`), "");
+  const unix = readRegistry(h.agent, "linux");
+  assert.equal(unix.get(good)?.socket, join(dir, `${good}.sock`));
+  assert.deepEqual([...unix.keys()], [good]);
+});
+
+test("on Windows a Pi whose pid refuses the check (an administrator's, or another account's) is open but out of reach: nothing is sent to it, and it isn't run headless", async (t) => {
+  // The system's first process is one, unless these tests run as an administrator or in a sandbox whose first is theirs.
+  const foreign = [1, 4].find((pid) => { try { process.kill(pid, 0); return false; } catch (e) { return (e as NodeJS.ErrnoException).code === "EPERM"; } });
+  if (foreign === undefined) return t.skip("no process here refuses the check");
+  const h = harness(t), s = h.completed();
+  const sent = await h.live(s.id, "waiting", { pid: foreign, prompt: { kind: "confirm", title: "Ship it?", since: null }, questions: [{ questionId: "q1", title: "Ship it?", options: ["Yes", "No"] }] });
+  // What it says it's doing can't be checked, so nothing it asks is announced.
+  assert.deepEqual({ ...readRegistry(h.agent, "win32").get(s.id), updatedAt: null },
+    { sessionId: s.id, sessionFile: null, cwd: h.cwd, name: null, pid: foreign, mode: "tui", status: "idle", prompt: null, questions: [], socket: null, updatedAt: null });
+  if (!WINDOWS) assert.equal(readRegistry(h.agent, "linux").get(s.id)?.status, "waiting", "elsewhere it's running, and reached");
+  const adapter = h.reopen({ platform: "win32" });
+  await adapter.start();
+  const item = (await adapter.list()).find((i) => i.id === s.id)!;
+  assert.equal(item.pendingQuestion, false);
+  assert.equal((await adapter.report(s.id)).question, null);
+  const unreachable = "10 & 2 couldn't reach that session. Is it still open?";
+  assert.equal(adapter.refusals()[s.id]?.follow_up, unreachable);
+  assert.deepEqual(await adapter.execute(follow(s.id, "Yes"), "k"), { ok: false, error: unreachable });
+  assert.deepEqual(sent, [], "nothing went to its pipe");
+  assert.deepEqual(h.calls(), [], "no headless Pi on the session it has open");
+});
+
+test("a headless turn from the previous release, which named Pi as one string, is run, not refused", async () => {
+  const turn = { pi: join(tmpdir(), `no-such-pi-${randomUUID()}`), cwd: tmpdir(), message: "Hello", sessionId: randomUUID() };
+  assert.equal(await runPiTurn(Readable.from([JSON.stringify(turn)])), NOT_STARTED, "a missing Pi isn't started, and that's said, not 64");
+  assert.equal(await runPiTurn(Readable.from(["{\"pi\":42}"])), 64);
+});
+
+test("the extension registers an open Pi where the connector reads it, takes words there, keeps a second Pi out, and leaves nothing behind", async (t) => {
+  const h = harness(t), s = h.completed(), dir = join(h.agent, "10and2"), entry = join(dir, `${s.id}.json`);
+  const extension = await loadExtension(h.root);
+  const session = { id: s.id, cwd: h.cwd, file: s.path };
+  const first = openPi(session), second = openPi(session, true), third = openPi(session, true);
+  for (const p of [first, second, third]) { extension(p.api); t.after(() => p.emit("session_shutdown")); }
+  await first.emit("session_start");
+  const live = readRegistry(h.agent).get(s.id)!;
+  assert.ok(live?.socket, "it's registered, where it can be reached");
+  if (WINDOWS) assert.match(live.socket, PI_PIPE); else { assert.equal(live.socket, join(dir, `${s.id}.sock`)); assertPrivate(live.socket); }
+  assert.equal(JSON.parse(readFileSync(entry, "utf8")).socket, live.socket, "the entry says where it listens");
+  assertPrivate(entry);
+  await first.emit("agent_start");
+  assert.equal(readRegistry(h.agent).get(s.id)?.status, "busy");
+
+  await h.adapter.start();
+  assert.deepEqual(await h.adapter.execute(follow(s.id, "Also the README"), "steer"), { ok: true });
+  assert.deepEqual(first.sent, [["Also the README", { deliverAs: "steer" }]]);
+
+  // A second Pi on the same session would split its file into branches: it says so, and stays out of Driver's way.
+  await second.emit("session_start");
+  assert.equal(second.notes.length, 1);
+  assert.equal(readRegistry(h.agent).get(s.id)?.socket, live.socket);
+  await second.emit("session_shutdown");
+  assert.ok(readRegistry(h.agent).has(s.id), "the first is still open");
+
+  await first.emit("session_shutdown");
+  assert.equal(existsSync(entry), false);
+  if (!WINDOWS) assert.equal(existsSync(live.socket), false);
+  assert.equal((await h.adapter.list()).find((i) => i.id === s.id)?.status, "completed");
+
+  // A Pi that crashed left its entry (and on Unix its socket file): the next one takes the session.
+  writeFileSync(entry, JSON.stringify({ sessionId: s.id, cwd: h.cwd, pid: 2 ** 22 + 12345, status: "busy", socket: h.socketFor(s.id) }));
+  if (!WINDOWS) writeFileSync(join(dir, `${s.id}.sock`), "");
+  await third.emit("session_start");
+  assert.deepEqual(third.notes, []);
+  assert.equal(JSON.parse(readFileSync(entry, "utf8")).pid, process.pid);
+  assert.ok(readRegistry(h.agent).has(s.id));
+  await third.emit("session_shutdown");
+  assert.equal(existsSync(entry), false);
+});
+
+test("Pi's folders are read as Pi reads them: ~, ~/ and ~\\, file URLs, and on Windows Git Bash and WSL drive paths", () => {
+  assert.equal(piPath("~", "/home/me", "linux"), "/home/me");
+  assert.equal(piPath("~/pi", "/home/me", "linux"), "/home/me/pi");
+  assert.equal(piPath("~\\pi", "/home/me", "linux"), "~\\pi", "a backslash is a name's own character elsewhere");
+  assert.equal(piPath("file:///home/me/pi", "/home/me", "linux"), "/home/me/pi");
+  assert.equal(piPath("/c/pi", "/home/me", "linux"), "/c/pi");
+  const home = "C:\\Users\\me";
+  assert.equal(piPath("~", home, "win32"), home);
+  assert.equal(piPath("~\\pi\\agent", home, "win32"), "C:\\Users\\me\\pi\\agent");
+  assert.equal(piPath("~/pi/agent", home, "win32"), "C:\\Users\\me\\pi\\agent");
+  assert.equal(piPath("/c/Users/me/.pi-alt", home, "win32"), "C:\\Users\\me\\.pi-alt");
+  assert.equal(piPath("/mnt/d/pi", home, "win32"), "D:\\pi");
+  assert.equal(piPath("/cygdrive/e", home, "win32"), "E:\\");
+  assert.equal(piPath("file:///C:/Users/me/pi", home, "win32"), "C:\\Users\\me\\pi");
+  assert.equal(piPath("D:\\pi", home, "win32"), "D:\\pi");
+  assert.equal(piPath("//server/share/pi", home, "win32"), "//server/share/pi");
+});
+
+test("on Windows Pi is run only when it's on PATH, never from the project's folder", (t) => {
+  const h = harness(t), bin = join(h.root, "bin");
+  mkdirSync(bin); writeFileSync(join(bin, "pi.cmd"), "@ECHO off\r\n"); writeFileSync(join(bin, "node.exe"), "");
+  writeFileSync(join(h.cwd, "pi.exe"), ""); // what Windows would find first in the folder Pi runs in
+  const env = (path: string) => ({ PATH: path, PATHEXT: ".COM;.EXE;.BAT;.CMD" });
+  assert.equal(startable("pi", env(bin), "win32"), true);
+  assert.equal(startable("pi", env(join(h.root, "nothing")), "win32"), false);
+  assert.equal(startable(join(bin, "node.exe"), env(""), "win32"), true, "a path is run as it is");
+  assert.equal(startable("pi", env(""), "linux"), true, "elsewhere spawn reports a missing one");
+});
+
+test("new work is refused for plan mode, a profile short of full access, or a ceiling below it", async (t) => {
+  const h = harness(t); h.completed(); await h.adapter.start();
+  const place = h.adapter.places()[0]!.id;
+  assert.match((await h.adapter.check({ kind: "start_work", placeId: place, message: "x", profile: plan }))!, /no plan mode/);
+  assert.match((await h.adapter.check({ kind: "start_work", placeId: place, message: "x", profile: normal }))!, /full-access profile/);
+  assert.equal((await h.adapter.execute({ kind: "start_work", placeId: place, message: "x", profile: plan }, "plan")).ok, false);
+
+  const capped = harness(t, { policy: { maxRuntimeMode: "auto" } }); capped.completed(); await capped.adapter.start();
+  const cappedPlace = capped.adapter.places()[0]!.id;
+  assert.equal(await capped.adapter.check({ kind: "start_work", placeId: cappedPlace, message: "x", profile: build }), "Pi runs its tools without asking, so this computer's settings don't allow starting it. Run `10and2 agents` on this computer and set the permission ceiling to full access (or set `maxRuntimeMode` to `full-access` in connector.json).");
+  assert.equal(h.calls().length + capped.calls().length, 0);
+
+  const noStart = harness(t, { policy: { limits: { pi: { actions: ["follow_up"] } } } }); noStart.completed(); await noStart.adapter.start();
+  assert.deepEqual(noStart.adapter.places(), []);
+});
+
+test("settle, snooze and archive are kept by the connector", async (t) => {
+  const h = harness(t), a = h.completed(), b = h.completed(), c = h.completed(); await h.adapter.start();
+  const until_ = new Date(h.clock.now + 3_600_000).toISOString();
+  assert.deepEqual(await h.adapter.execute({ kind: "settle", itemId: a.id }, "s"), { ok: true });
+  assert.deepEqual(await h.adapter.execute({ kind: "snooze", itemId: b.id, until: until_ }, "z"), { ok: true });
+  assert.deepEqual(await h.adapter.execute({ kind: "archive", itemId: c.id }, "x"), { ok: true });
+  const items = new Map((await h.adapter.list()).map((i) => [i.id, i]));
+  assert.equal(items.get(a.id)!.settled, true);
+  assert.equal(items.get(b.id)!.snoozedUntil, until_);
+  assert.equal(items.has(c.id), false);
+  // A newer run brings a settled session back.
+  h.clock.now += 60_000;
+  a.user("More"); a.assistant("More done.");
+  assert.equal((await h.adapter.list()).find((i) => i.id === a.id)!.settled, false);
+});
+
+test("the extension is installed, updated and removed only where the file is ours", async (t) => {
+  const h = harness(t, { extension: false }), path = join(h.agent, "extensions", "10and2.ts");
+  assert.equal(piExtensionStatus(h.agent).state, "missing");
+  assert.deepEqual(installPiExtension(h.agent), { state: "installed", path });
+  assert.equal(readFileSync(path, "utf8"), readFileSync(extensionSource(), "utf8"));
+  assert.equal(readFileSync(path, "utf8").split(/\r?\n/)[0], MARKER);
+  assert.equal(piExtensionStatus(h.agent).state, "installed");
+  writeFileSync(path, `${MARKER}\n// an older copy\n`);
+  assert.equal(piExtensionStatus(h.agent).state, "outdated");
+  installPiExtension(h.agent);
+  assert.equal(piExtensionStatus(h.agent).state, "installed");
+  assert.equal(uninstallPiExtension(h.agent).state, "missing");
+  assert.equal(existsSync(path), false);
+  assert.equal(uninstallPiExtension(h.agent).state, "missing");
+
+  writeFileSync(path, "// someone else's extension\n");
+  assert.equal(piExtensionStatus(h.agent).state, "foreign");
+  assert.throws(() => installPiExtension(h.agent), /another extension/);
+  assert.equal(uninstallPiExtension(h.agent).state, "foreign");
+  assert.equal(readFileSync(path, "utf8"), "// someone else's extension\n");
+});
+
+test("the extension's test command exists only when asked for", () => {
+  const source = readFileSync(extensionSource(), "utf8");
+  assert.match(source, /if \(process\.env\.TENANDTWO_PI_TEST === "1"\) \{\s*pi\.registerCommand\("tt-ask"/);
+});
+
+// The Skeptic on 3.10: an answer to Pi's question (its extension's dialog) is no message at all, so the Ledger drops its
+// record of it (`sendLeftOut`).
+test("an answer to Pi's question is never a person's message (sendLeftOut)", async (t) => {
+  const h = harness(t), s = h.completed();
+  await h.live(s.id, "waiting", { questions: [{ questionId: "q7", title: "Which database?", options: ["Postgres", "SQLite"] }] });
+  await h.adapter.start();
+  assert.deepEqual(await h.adapter.execute(follow(s.id, "SQLite"), "answer"), { ok: true });
+  assert.equal(h.adapter.sendLeftOut(follow(s.id, "SQLite"), "answer"), true);
+  assert.equal(h.adapter.sendLeftOut(follow(s.id, "SQLite"), "steer"), false);
+});
+
+test("stop sends abort to a busy open Pi session and refuses an idle one", async (t) => {
+  const h = harness(t), busy = h.completed(), idle = h.completed();
+  const lines = await h.live(busy.id, "busy");
+  await h.live(idle.id, "idle");
+  await h.adapter.start();
+  assert.match((await h.adapter.check({ kind: "stop", itemId: idle.id })) ?? "", /isn't running/);
+  assert.equal(await h.adapter.check({ kind: "stop", itemId: busy.id }), null);
+  assert.deepEqual(await h.adapter.execute({ kind: "stop", itemId: busy.id }, "stop-pi"), { ok: true });
+  assert.equal(lines.length, 1);
+  assert.equal(lines[0].type, "abort");
+});

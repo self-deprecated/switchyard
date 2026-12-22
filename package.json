@@ -1,0 +1,29 @@
+{
+  "name": "@self-deprecated/switchyard",
+  "version": "0.1.0",
+  "description": "Discover local coding agent sessions, read their reports and deliver policy-checked follow-ups.",
+  "license": "MIT",
+  "author": "Self-Deprecated ApS",
+  "type": "module",
+  "engines": { "node": ">=22.13" },
+  "exports": {
+    ".": "./dist/index.js",
+    "./*": "./dist/*.js"
+  },
+  "bin": { "switchyard": "dist/cli.js" },
+  "files": ["dist", "extensions"],
+  "publishConfig": { "access": "public" },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "tsc -p tsconfig.test.json && node --test --test-timeout=120000 --test-concurrency=6 --test-force-exit test/*.test.ts",
+    "check": "npm run build && npm test && node test/package.mjs",
+    "prepack": "npm run build",
+    "prepublishOnly": "npm run check"
+  },
+  "dependencies": { "ws": "8.23.1" },
+  "devDependencies": {
+    "@types/node": "^26.6.4",
+    "@types/ws": "^8.18.2",
+    "typescript": "^7.0.2"
+  }
+}

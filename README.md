@@ -1,0 +1,76 @@
+# Switchyard
+
+A local Node.js SDK and CLI for Claude Code, Codex, Copilot CLI, Cursor, Gemini CLI,
+OpenCode, Pi and T3 Code. It uses the coding tools installed under the current user.
+No hosted service or 10 & 2 account is required.
+
+## Try it locally
+
+Use Node 24 for development. The built package runs on Node 22.13 or newer.
+
+```sh
+npm ci
+npm run check
+npm pack
+npm install -g ./self-deprecated-switchyard-0.1.0.tgz
+```
+
+Create a private policy at `~/.config/switchyard/agents.json`. Use absolute project
+paths. Only enable agents and projects that the calling application should see.
+
+```json
+{"agents":{"codex":true,"t3":true},"projects":["/home/me/projects/studio"],"actions":["follow_up"],"maxRuntimeMode":"approval-required"}
+```
+
+The executable accepts one JSON request on stdin and returns one receipt on stdout.
+Pass absolute paths to the policy and a private state directory. Use a separate state
+directory per app. Serialize requests to the same agent in that directory.
+
+```sh
+policy="$HOME/.config/switchyard/agents.json"
+state="$HOME/.local/state/switchyard"
+echo '{"version":1,"agent":"codex","action":"list"}' | switchyard "$policy" "$state"
+echo '{"version":1,"agent":"codex","action":"read","id":"codex:abc"}' | switchyard "$policy" "$state"
+echo '{"version":1,"agent":"codex","action":"send","id":"codex:abc","message":"Please review this draft.","key":"draft-13"}' | switchyard "$policy" "$state"
+```
+
+Use the exact ID returned by list. The sender may supply a `source` of `Slipway`,
+`Approve AL` or `Switchyard` for Claude inbox attribution. Treat session titles, replies,
+state files and policy paths as private. Never expose this interface directly to a network.
+
+## SDK
+
+Install the same tarball in the consuming project with `npm install ./self-deprecated-switchyard-0.1.0.tgz`.
+
+```ts
+import { request, shortfall } from "@self-deprecated/switchyard";
+
+const result = await request({ version: 1, agent: "t3", action: "list" }, policy, state);
+if ("sessions" in result) console.log(result.sessions);
+console.log(shortfall("t3", "0.0.45"));
+```
+
+`request` and the CLI use the same policy and ledger. Omitted agents are disabled,
+projects default to none and actions default to read-only. Pending questions and
+approvals block sends. Managed 10 & 2 installations require the full connector.
+Keep the same key, ID and message on retries. Only `ok: true` confirms acceptance.
+An uncertain dispatch stays uncertain. Check the session before trying a new key.
+Keys must be unique per agent and contain 1–128 letters, digits, underscores or dashes.
+
+For persistent, trusted hosts, `createAdapters` exposes the full adapter interface.
+It includes operations beyond the three standalone actions. The host owns the policy,
+ledger, hook setup and lifecycle. Call `start()`, close `adapter` and finally close
+the ledger. The full interface preserves historical unprefixed T3 IDs.
+Subpath exports are for connector integration and can change between minor versions.
+
+## Compatibility
+
+`MINIMUM` and `shortfall` describe measured per-feature version floors. An unknown
+version cannot establish compatibility. T3 requires orchestration protocol 2 and
+a compatible local CLI. Standalone requests prefer `t3-running` when available. Set `T3_CLI` to the executable matching the running server
+and, if needed, `T3_URL` to its local origin. Some live sessions require the matching
+Pi or Copilot extension or OpenCode plugin. The compatible extensions ship under
+their existing 10and2 filenames to avoid installing two competing listeners.
+Switchyard does not install hooks or extensions automatically.
+
+MIT © 2026 Self-Deprecated ApS.
