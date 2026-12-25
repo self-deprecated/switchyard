@@ -1521,6 +1521,8 @@ test("receipts: a report carries its run's checks, from command_execution exits 
     await adapter.start();
     assert.deepEqual(await adapter.report("t1", "setup"), { text: "All done!", question: null });
     assert.deepEqual(fetched, [], "checking a reply never fetches individual commands or their output");
+    assert.deepEqual(await adapter.report("t1", "read"), { text: "All done!", progress: null, question: null });
+    assert.deepEqual(fetched, [], "nor does a one-shot read, which gives no checks");
     const report = await adapter.report("t1");
     assert.equal(report.text, "All done!");
     const edited = { edited: true as const };
@@ -2202,4 +2204,46 @@ else if (process.argv[4] !== "revoke") process.exit(1);
   assert.equal(commands.length, 1);
   assert.equal(commands[0].threadId, "one");
   assert.equal(commands[0].type, "message.dispatch");
+});
+
+test("standalone T3 read asks for the thread and nothing else: no history pages or outputs for checks it doesn't give", { skip: process.platform === "win32", timeout: 15000 }, async (t) => {
+  const { request } = await import("../src/index.ts");
+  const dir = mkdtempSync(join(tmpdir(), "switchyard-t3-read-"));
+  const file = join(dir, "agents.json"), cli = join(dir, "t3");
+  const asked: string[] = [];
+  // The window starts inside both runs, so a report's checks need the history pages and each piped check's output.
+  const cmd = (ordinal: number, runId: string) => ({ id: `i${ordinal}`, runId, ordinal, type: "command_execution", input: "npm test | tail", status: "completed" });
+  const projection = {
+    runs: [{ id: "r1", ordinal: 1, status: "completed", completedAt: "2026-11-16T09:00:00Z" }, { id: "r2", ordinal: 2, status: "running" }],
+    messages: [{ id: "m1", role: "assistant", runId: "r1", text: "All done!", streaming: false }, { id: "m2", role: "assistant", runId: "r2", text: "Looking again.", streaming: false }],
+    turnItems: [cmd(1, "r1"), cmd(2, "r1"), cmd(3, "r2"), { id: "ask", runId: "r2", ordinal: 4, type: "user_input_request", requestId: "q", questions: [{ question: "Which one?", options: [{ label: "A" }, { label: "B" }] }] }],
+  };
+  const t3 = await fakeT3({
+    onRequest(f, ws) {
+      if (f.tag === "orchestration.subscribeShell") {
+        ws.send(JSON.stringify({ _tag: "Chunk", requestId: f.id, values: [{ kind: "snapshot", snapshot: {
+          projects: [{ id: "p1", title: "test", workspaceRoot: dir }], threads: [thread("one", { pendingRuntimeRequest: { id: "q", kind: "user_input" } })],
+        } }] }));
+      } else if (f.tag === "orchestration.getThreadProjection" || f.tag === "orchestration.getTurnItem") {
+        asked.push(f.tag);
+        exit(ws, f.id, f.tag.endsWith("getTurnItem") ? { item: { output: "ℹ tests 1\nℹ fail 0\n" } } : projection);
+      } else if (f.tag === "server.getConfig") fail(ws, f.id, "not allowed");
+    },
+    onHttp: (url) => { asked.push(url.pathname); return null; },
+  });
+  const old = { T3_CLI: process.env.T3_CLI, T3_URL: process.env.T3_URL };
+  t.after(() => {
+    for (const [k, v] of Object.entries(old)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    t3.close();
+    removeDir(dir);
+  });
+  writeFileSync(cli, `#!${process.execPath}
+if (process.argv[4] === "issue") console.log(JSON.stringify({ token: "good", sessionId: "test", expiresAt: new Date(Date.now()+3600000).toISOString() }));
+`, { mode: 0o755 });
+  process.env.T3_CLI = cli;
+  process.env.T3_URL = t3.base;
+  writeFileSync(file, JSON.stringify({ projects: [dir], agents: { t3: true } }));
+  assert.deepEqual(await request({ version: 1, action: "read", agent: "t3", id: "t3:one" }, file, dir),
+    { ok: true, report: { text: "All done!", progress: "Looking again.", question: "Which one? Options: A / B." } });
+  assert.deepEqual(asked, ["orchestration.getThreadProjection"]);
 });

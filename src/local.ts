@@ -45,8 +45,11 @@ export type LocalAdapter = {
   adapter: Adapter & {
     readonly isLoaded?: boolean;
     readonly threadGroups?: GroupCapability;
-    /** A system which normally keeps its last reply on a read error must fail a setup check instead. */
-    report(id: string, purpose?: "setup"): Promise<Report>;
+    /**
+     * A system which normally keeps its last reply on a read error must fail a setup check instead. `read`: only the
+     * text, progress and question are used (request.ts), so an adapter may leave out what costs more to find.
+     */
+    report(id: string, purpose?: "setup" | "read"): Promise<Report>;
     refusals?(check?: ProjectCheck): Refusals;
     places?(check?: ProjectCheck): Place[];
     /**
@@ -463,10 +466,10 @@ export class Local implements Adapter {
       return checkReport(report);
     } catch { return "failed"; }
   }
-  async report(id: string): Promise<Report> {
+  async report(id: string, purpose?: "read"): Promise<Report> {
     const r = this.thread(id);
     const docs = this.docs;
-    const rep = await r.e.adapter.report(r.id);
+    const rep = await r.e.adapter.report(r.id, purpose);
     if (docs !== this.docs) throw new Error(ORG_REFUSAL);
     const access = this.policy.documents ?? "off";
     if (access === "off") return rep;
