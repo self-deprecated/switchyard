@@ -5,6 +5,7 @@
 import { openSync, closeSync, readSync, fstatSync } from "node:fs";
 import type { ItemStatus, PastReply } from "../contract.ts";
 import { limited } from "../work.ts";
+import { Tail } from "../util.ts";
 import { digestOf, newest, type Write } from "../typed.ts";
 
 /** A message's text: a string, or its text blocks joined. */
@@ -73,7 +74,7 @@ export class PiSession {
   private nodes = new Map<string, Node>();
   private last: string | null = null;
   private lines = 0;
-  private tail = Buffer.alloc(0);
+  private tail = new Tail();
   private dropping = false;
   private inode: bigint | null = null;
   private cached: Projection | null = null;
@@ -94,20 +95,20 @@ export class PiSession {
         const n = readSync(fd, buffer, 0, Math.min(buffer.length, size - this.offset), this.offset);
         if (!n) break;
         this.offset += n;
-        const chunk = Buffer.concat([this.tail, buffer.subarray(0, n)]);
+        const chunk = buffer.subarray(0, n);
         let pos = 0, end: number;
         while ((end = chunk.indexOf(10, pos)) !== -1) {
           if (!this.dropping) {
             let entry: unknown;
-            try { entry = JSON.parse(chunk.subarray(pos, end).toString("utf8")); } catch { entry = null; }
+            try { entry = JSON.parse(this.tail.end(chunk.subarray(pos, end)).toString("utf8")); } catch { entry = null; }
             this.apply(entry);
           }
           this.dropping = false;
           pos = end + 1;
         }
-        this.tail = Buffer.from(chunk.subarray(pos));
+        if (!this.dropping) this.tail.add(chunk.subarray(pos));
         // Images and big tool output make long lines. An unfinished one is never kept without bound.
-        if (this.tail.length > 16 * 1024 * 1024) { this.tail = Buffer.alloc(0); this.dropping = true; }
+        if (this.tail.length > 16 * 1024 * 1024) { this.tail.clear(); this.dropping = true; }
         this.cached = null;
       }
     } finally { closeSync(fd); }

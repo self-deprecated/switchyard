@@ -5,6 +5,7 @@ import type { Checks, ItemStatus, PastReply, ReplyRef } from "../contract.ts";
 import { checksIn, fold, receipts, stepsOf, type OwnChecks, type Places, type Ran, type Step } from "../checks.ts";
 import { iso, knownVersion } from "./registry.ts";
 import { limited } from "../work.ts";
+import { Tail } from "../util.ts";
 import { digestOf, newest, type Write } from "../typed.ts";
 
 /** Claude Code's tools that change files: a check run before one of them is stale (stage 3.10). */
@@ -104,7 +105,7 @@ export function asked(tool: any): Asked[] | null {
 export class Transcript {
   readonly path: string;
   offset = 0;
-  private tail = Buffer.alloc(0);
+  private tail = new Tail();
   private inode: number | bigint | null = null;
   private dropping = false;
   private topLevel = false;
@@ -223,18 +224,18 @@ export class Transcript {
         const n = readSync(fd, buffer, 0, Math.min(buffer.length, st.size - this.offset), this.offset);
         if (!n) break;
         this.offset += n;
-        const chunk = Buffer.concat([this.tail, buffer.subarray(0, n)]);
+        const chunk = buffer.subarray(0, n);
         let pos = 0, end: number;
         while ((end = chunk.indexOf(10, pos)) !== -1) {
           if (!this.dropping) {
-            try { this.apply(JSON.parse(chunk.subarray(pos, end).toString("utf8"))); } catch { /* Unknown or malformed complete record. */ }
+            try { this.apply(JSON.parse(this.tail.end(chunk.subarray(pos, end)).toString("utf8"))); } catch { /* Unknown or malformed complete record. */ }
           }
           this.dropping = false;
           pos = end + 1;
         }
-        this.tail = Buffer.from(chunk.subarray(pos));
+        if (!this.dropping) this.tail.add(chunk.subarray(pos));
         // API request blobs can be enormous. Do not retain an unbounded unfinished line.
-        if (this.tail.length > 16 * 1024 * 1024) { this.tail = Buffer.alloc(0); this.dropping = true; }
+        if (this.tail.length > 16 * 1024 * 1024) { this.tail.clear(); this.dropping = true; }
       }
     } finally { closeSync(fd); }
   }
