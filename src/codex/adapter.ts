@@ -286,6 +286,8 @@ export class CodexAdapter implements Adapter {
   /** What the last rebuild made of the threads. Read through `rows` and `roots`, which first do one that's due. */
   private readonly built = { rows: new Map<string, Row>(), roots: new Map<string, string>() };
   private due: NodeJS.Immediate | null = null;
+  /** Threads whose state a notification changed since the last rebuild: told even if it's back to what it was. */
+  private readonly moved = new Set<string>();
   private get rows() { this.flush(); return this.built.rows; }
   private get roots() { this.flush(); return this.built.roots; }
   private readonly keys = new Map<string, string>();
@@ -605,6 +607,10 @@ export class CodexAdapter implements Adapter {
     if (/^t3\b/i.test(t.originator ?? "") || t3Cwd(t.cwd)) return false;
     return seen(this.opts.policy, t.cwd);
   }
+  /** What a thread's own status says of its item: Codex loading or unloading it says nothing. */
+  private stateOf(t: Thread): string {
+    return this.waitingFlag(t) ?? (t.status.type === "active" || t.status.type === "systemError" ? t.status.type : "still");
+  }
   private waitingFlag(t: Thread): string | null {
     const flags = t.status.type === "active" ? t.status.activeFlags ?? [] : [];
     return flags.includes("waitingOnUserInput") ? "question" : flags.includes("waitingOnApproval") ? "approval" : null;
@@ -612,9 +618,24 @@ export class CodexAdapter implements Adapter {
 
   /**
    * The rows made again once this turn of the event loop has taken in everything that arrived with it: each rebuild goes
-   * through every thread, so a burst of notifications would otherwise hold the loop for one apiece.
+   * through every thread, so a burst of notifications would otherwise hold the loop for one apiece. `moved`:
+   * the threads whose state this changed, told then as a rebuild for each would have.
    */
-  private soon() { if (!this.closed) this.due ??= setImmediate(() => this.flush()); }
+  private soon(...moved: string[]) {
+    if (this.closed) return;
+    for (const id of moved) this.moved.add(id);
+    this.due ??= setImmediate(() => this.flush());
+  }
+  /** The threads a subagent works for, nearest first. */
+  private ancestors(t: Thread): string[] {
+    const up: string[] = [];
+    for (let cur = parentOf(t); cur && cur !== t.id && !up.includes(cur);) {
+      up.push(cur);
+      const p = this.threads.get(cur);
+      cur = p ? parentOf(p) : null;
+    }
+    return up;
+  }
   /** A rebuild that's due, done now. As in a notification's own handler (rpc.ts), its failure leaves the last rows. */
   private flush() {
     if (!this.due) return;
@@ -628,15 +649,10 @@ export class CodexAdapter implements Adapter {
     const activeSubagents = new Map<string, Thread[]>();
     for (const t of this.threads.values()) {
       if (t.status.type !== "active") continue;
-      let cur = parentOf(t);
-      const visited = new Set<string>([t.id]);
-      while (cur && !visited.has(cur)) {
-        visited.add(cur);
-        const list = activeSubagents.get(cur) ?? [];
+      for (const up of this.ancestors(t)) {
+        const list = activeSubagents.get(up) ?? [];
         list.push(t);
-        activeSubagents.set(cur, list);
-        const p = this.threads.get(cur);
-        cur = p ? parentOf(p) : null;
+        activeSubagents.set(up, list);
       }
     }
     // Many threads share a folder: each is looked up once a rebuild, and nothing is kept for the next.
@@ -680,10 +696,11 @@ export class CodexAdapter implements Adapter {
       if (this.keys.get(id) !== key) {
         changed.push(id);
         urgent ||= w.pendingQuestion && this.questions.get(id) !== w.questionId;
-      }
+      } else if (this.moved.has(id)) changed.push(id);
       this.keys.set(id, key); this.questions.set(id, w.questionId ?? null);
     }
     for (const id of [...this.keys.keys()]) if (!next.has(id)) { changed.push(id); this.keys.delete(id); this.questions.delete(id); }
+    this.moved.clear();
     if (connectionChanged || changed.length) for (const l of this.listeners) l(changed, urgent);
   }
   private lastReply(turns: Turn[]): { turn: Turn; item: Item } | null {
@@ -897,7 +914,7 @@ export class CodexAdapter implements Adapter {
         if (p?.thread?.id) {
           this.threads.set(p.thread.id, p.thread);
           if (!p.thread.ephemeral) this.touch(p.thread.id);
-          if (parentOf(p.thread) && p.thread.status?.type === "active") this.soon();
+          if (parentOf(p.thread) && p.thread.status?.type === "active") this.soon(...this.ancestors(p.thread));
         }
         return;
       case "thread/status/changed": {
@@ -905,12 +922,14 @@ export class CodexAdapter implements Adapter {
         if (!t || !p.status) { if (id && p.status?.type !== "notLoaded") void this.refresh(); return; }
         if (t.ephemeral) {
           this.threads.set(id!, { ...t, status: p.status });
-          if (parentOf(t)) this.soon();
+          if (parentOf(t)) this.soon(...(this.stateOf(t) !== this.stateOf(this.threads.get(id!)!) ? this.ancestors(t) : []));
           return;
         }
-        const was = this.waitingFlag(t);
-        this.threads.set(id!, { ...t, status: p.status, updatedAt: p.status.type === "active" ? Math.max(t.updatedAt, Math.floor(this.now() / 1000)) : t.updatedAt });
-        const now = this.waitingFlag(this.threads.get(id!)!);
+        const next: Thread = { ...t, status: p.status, updatedAt: p.status.type === "active" ? Math.max(t.updatedAt, Math.floor(this.now() / 1000)) : t.updatedAt };
+        const was = this.waitingFlag(t), now = this.waitingFlag(next);
+        // A new wait is told against what came before it, so a second in one go is as urgent as the first.
+        if (now && now !== was) this.flush();
+        this.threads.set(id!, next);
         if (now !== was) this.unreadable.delete(id!);
         if (now && !was) void this.watchQuestion(id!);
         if (!now) {
@@ -921,21 +940,25 @@ export class CodexAdapter implements Adapter {
         }
         this.touch(id!);
         // Waiting on the user is told at once; the rest with whatever else arrived.
-        if (now && now !== was) this.recompute(); else this.soon();
+        if (now && now !== was) this.recompute(); else this.soon(...(this.stateOf(t) !== this.stateOf(next) ? [id!, ...this.ancestors(t)] : []));
         return;
       }
       case "thread/name/updated":
-        if (id && this.threads.has(id)) { this.threads.set(id, { ...this.threads.get(id)!, name: p.threadName ?? null }); this.soon(); }
+        if (id && this.threads.has(id)) {
+          const t = this.threads.get(id)!, name = p.threadName ?? null;
+          this.threads.set(id, { ...t, name });
+          this.soon(...(name !== t.name ? [id] : []));
+        }
         return;
       case "thread/archived":
-        if (id) { this.threads.delete(id); this.held.delete(id); this.tested.forget(id); this.soon(); }
+        if (id) { this.threads.delete(id); this.held.delete(id); this.tested.forget(id); this.soon(id); }
         return;
       case "thread/unarchived":
         void this.refresh();
         return;
       case "serverRequest/resolved": {
         const h = id ? this.held.get(id) : undefined;
-        if (h && h.id === p.requestId && h.rpc === this.rpc) { this.held.delete(id!); this.resolved.get(id!)?.(); this.soon(); }
+        if (h && h.id === p.requestId && h.rpc === this.rpc) { this.held.delete(id!); this.resolved.get(id!)?.(); this.soon(id!); }
         return;
       }
       case "turn/completed": case "turn/started":
@@ -957,6 +980,7 @@ export class CodexAdapter implements Adapter {
     // and nothing else is either: whoever started the thread (its terminal) answers those.
     const threadId = r.params?.threadId ?? r.params?.conversationId;
     if ((r.method === QUESTION || APPROVALS.has(r.method)) && typeof threadId === "string") {
+      this.flush();
       this.held.set(threadId, { rpc, id: r.id, method: r.method, params: r.params });
       this.recompute();
     }

@@ -718,6 +718,111 @@ test("rows read straight after a notification are never the ones before it, and 
   assert.deepEqual(seen, [{ ids: [busy], urgent: false }]);
 });
 
+/**
+ * An adapter and one that makes its rows again at every notification, on one daemon: whatever either says right after
+ * the same notifications, the other must say too.
+ */
+async function beside(t: TestContext, threads: number) {
+  const ids: string[] = [], at = Date.now();
+  const { fake, adapter, policy, root } = await setup(t, { now: () => at, before: (fake, cwd) => {
+    // A folder each, so a place comes and goes with its thread.
+    for (let i = 0; i < threads; i++) ids.push(fake.thread(project(cwd, `p${i}`), { id: `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`, prompt: `Ask ${i}`, status: { type: "idle" } }).id);
+  } });
+  const each = new CodexAdapter({ policy, codexHome: fake.home, db: join(root, "each.db"), log: () => {}, autoStart: false, refreshMs: 60_000, codexCommand: PROXY, now: () => at });
+  t.after(() => each.close());
+  (each as any).soon = () => (each as any).recompute();
+  await each.start();
+  const both = [adapter, each] as const;
+  const told = both.map((a) => { const said: { ids: string[]; urgent: boolean }[] = []; a.watch((ids, urgent) => said.push({ ids, urgent })); return said; }) as [{ ids: string[]; urgent: boolean }[], { ids: string[]; urgent: boolean }[]];
+  // As the connection hands them over, so that nothing else runs in between.
+  const notify = (method: string, params: object) => { for (const a of both) (a as any).onNotification(method, params); };
+  const status = (threadId: string, type: string, activeFlags: string[] = []) => notify("thread/status/changed", { threadId, status: { type, activeFlags } });
+  const ask = (threadId: string, itemId: string) => { for (const a of both) (a as any).onRequest({ id: 1, method: QUESTION, params: { threadId, itemId, questions: QUESTIONS } }); };
+  const sub = (id: string, parent: string, type: string) => ({ id, ephemeral: true, parentThreadId: parent, name: "Helper", preview: "", cwd: "", updatedAt: 1, status: { type } });
+  return { both, each, ids, told, notify, status, ask, sub };
+}
+
+test("every public method says right after a notification what it says when the rows are made again at once", async (t) => {
+  type Call = (a: CodexAdapter, id: string, place: string) => unknown;
+  // Every public member, by its type: a new one doesn't compile until it's called here, or said to read no rows. Each way
+  // through one that reads rows of its own is a call of its own, as the first read brings them up to date.
+  const calls: Record<keyof CodexAdapter, Call | Call[] | "reads no rows"> = {
+    name: "reads no rows", readsChecks: "reads no rows", actions: "reads no rows", codexHome: "reads no rows", socketPath: "reads no rows",
+    start: "reads no rows", isLoaded: "reads no rows", connected: "reads no rows", sendLeftOut: "reads no rows", markRead: "reads no rows",
+    watch: "reads no rows", // what it tells is the next test's
+    close: "reads no rows", // it tells what's due: above
+    list: (a) => a.list(),
+    places: (a) => a.places(),
+    refusals: (a) => a.refusals(),
+    workFolder: [(a, id) => a.workFolder("follow_up", id), (a, _, place) => a.workFolder("start_work", place)],
+    personWrites: (a, id) => a.personWrites(id),
+    docContext: (a, id) => a.docContext(id),
+    report: (a, id) => a.report(id),
+    replies: (a, id) => a.replies(id),
+    firstAsk: (a, id) => a.firstAsk(id),
+    check: [(a, id) => a.check({ kind: "stop", itemId: id }), (a, id) => a.check(follow(id, "Carry on")),
+      (a, _, placeId) => a.check({ kind: "start_work", placeId, message: "Go", profile: { name: "Normal", workspace: "root", runtimeMode: "approval-required", interactionMode: "default" } })],
+    execute: (a, id) => a.execute({ kind: "settle", itemId: id }, `settle-${id}`),
+  };
+  const methods = Object.entries(calls).flatMap(([name, c]) => c === "reads no rows" ? [] : [c].flat().map((call) => [name, call] as const));
+  const notices = ["running", "failed", "waiting", "answered", "renamed", "archived", "subagent"] as const;
+  const { both, ids, notify, status, ask, sub } = await beside(t, methods.length * notices.length);
+  const places = new Map(both[0].places().map((p) => [p.name, p.id]));
+  // Said before anything is awaited, then waited for: a refusal is an answer too.
+  const say = (call: Call, id: string, place: string) => Promise.all(both.map((a) => { try { return Promise.resolve(call(a, id, place)).catch(String); } catch (e) { return String(e); } }));
+  let k = 0;
+  for (const [name, call] of methods) for (const notice of notices) {
+    const place = places.get(`p${k}`)!, id = ids[k++]!;
+    assert.ok(place);
+    if (notice === "answered") { status(id, "active", ["waitingOnUserInput"]); ask(id, "call-1"); notify("serverRequest/resolved", { threadId: id, requestId: 1 }); status(id, "active"); }
+    if (notice === "running") status(id, "active");
+    if (notice === "failed") status(id, "systemError");
+    if (notice === "waiting") { status(id, "active", ["waitingOnUserInput"]); ask(id, "call-1"); }
+    if (notice === "renamed") notify("thread/name/updated", { threadId: id, threadName: `Renamed ${k}` });
+    if (notice === "archived") notify("thread/archived", { threadId: id });
+    if (notice === "subagent") notify("thread/started", { thread: sub(`sub-${k}`, id, "active") });
+    assert.equal((both[0] as any).due !== null, notice !== "waiting", `a rebuild is due after ${notice}`);
+    const [now, atOnce] = await say(call, id, place);
+    assert.deepEqual(now, atOnce, `${name} right after ${notice}`);
+  }
+});
+
+test("a watcher is told of every thread it would be told of one notification at a time, and of every wait as urgently", async (t) => {
+  const { ids, told, notify, status, ask, sub } = await beside(t, 8);
+  const all = (said: { ids: string[] }[]) => [...new Set(said.flatMap((s) => s.ids))].sort();
+  const same = async (what: string, act: () => void) => {
+    // Past what the notifications before this had read again.
+    await pause(250);
+    told[0].length = told[1].length = 0;
+    act();
+    await new Promise((r) => setImmediate(() => setImmediate(r)));
+    assert.ok(told[1].length, what);
+    assert.deepEqual(all(told[0]), all(told[1]), what);
+    return told.map((said) => said.filter((s) => s.urgent).map((s) => s.ids)) as [string[][], string[][]];
+  };
+  const [blink, renamed, parent, gone, twice, asked] = ids as [string, string, string, string, string, string];
+  await same("a turn that starts and ends at once", () => { status(blink, "active"); status(blink, "idle"); });
+  await same("a name changed and changed back", () => { notify("thread/name/updated", { threadId: renamed, threadName: "Other" }); notify("thread/name/updated", { threadId: renamed, threadName: null }); });
+  await same("a subagent that starts and ends at once", () => { notify("thread/started", { thread: sub("s", parent, "active") }); notify("thread/status/changed", { threadId: "s", status: { type: "idle" } }); });
+  // One Codex keeps, then one it doesn't: each works already, stops and goes on.
+  for (const ephemeral of [false, true]) {
+    const s = { ...sub(`kept-${ephemeral}`, parent, "active"), ephemeral };
+    notify("thread/started", { thread: s });
+    await same("a subagent that stops and goes on at once", () => { status(s.id, "idle"); status(s.id, "active"); });
+    status(s.id, "idle");
+  }
+  await same("an archived thread", () => notify("thread/archived", { threadId: gone }));
+  let [now, each] = await same("a wait that ends and begins again at once", () => { status(twice, "active", ["waitingOnUserInput"]); status(twice, "active"); status(twice, "active", ["waitingOnUserInput"]); });
+  assert.deepEqual(now, each);
+  assert.equal(now.length, 2, "each wait is urgent");
+  [now, each] = await same("two questions, one after the other", () => {
+    for (const call of ["call-1", "call-2"]) { status(asked, "active", ["waitingOnUserInput"]); ask(asked, call); notify("serverRequest/resolved", { threadId: asked, requestId: 1 }); status(asked, "active"); }
+  });
+  // Made again at each notification, the rows also said it waited, urgently, between the answer and Codex saying it runs.
+  assert.equal(now.length, 4, "each wait, and each question read");
+  assert.equal(each.length, 6);
+});
+
 test("with no daemon (and starting one off), it isn't connected and refuses in words", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "driver-codex-none-"));
   const adapter = new CodexAdapter({ policy: { brain: "wss://x.invalid/c", projects: "*", actions: ["follow_up"], maxRuntimeMode: "auto", claude: false, t3: false, codex: true, opencode: false, pi: false, steer: true, answer: true, limits: {}, worktreeBase: "HEAD" },
