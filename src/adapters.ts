@@ -1,7 +1,7 @@
 // The same local coding agents, policy checks and session IDs for the connector and other hosts.
 // The host owns the ledger, credentials, extension installation and when to start and close things.
 import { join } from "node:path";
-import { T3Adapter } from "./t3/adapter.ts";
+import { ONCE_MS, T3Adapter } from "./t3/adapter.ts";
 import { ClaudeAdapter } from "./claude/adapter.ts";
 import { CodexAdapter, defaultCodexHome } from "./codex/adapter.ts";
 import { PiAdapter } from "./pi/adapter.ts";
@@ -36,6 +36,8 @@ export type AdapterOptions = {
   onHolds?: (agent: "t3" | "claude", held: HeldSummary[]) => void;
   onUnheld?: () => void;
   onT3Error?: (error: string) => void;
+  /** For one request, then closed: `start` gives up on a T3 Code it can't reach, rather than wait for it to come back. */
+  once?: boolean;
 };
 
 export function createAdapters(opts: AdapterOptions) {
@@ -48,6 +50,7 @@ export function createAdapters(opts: AdapterOptions) {
     ...(process.env.T3_URL ? { baseUrl: process.env.T3_URL } : {}), cli: [opts.t3Cli ?? process.env.T3_CLI ?? "t3"],
     label: opts.label ?? "switchyard", log, policy, worktreeBase: policy.worktreeBase,
     visible: (root, check = visible) => check(policy, root),
+    ...(opts.once ? { onceMs: ONCE_MS } : {}),
     onRevoked: () => opts.onT3Error?.("T3 Code refused the session (revoked there?)"),
     onHolds: (held) => opts.onHolds?.("t3", held),
   }) : null;

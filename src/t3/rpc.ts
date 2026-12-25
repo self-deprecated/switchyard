@@ -49,8 +49,13 @@ export class RpcClient {
   private closedError: Error | null = null;
   private readonly closeListeners: ((e: Error) => void)[] = [];
 
-  private constructor(ws: WebSocket) {
+  private constructor(ws: WebSocket, signal?: AbortSignal) {
     this.ws = ws;
+    // Terminated, not closed: a T3 that stopped answering wouldn't answer the close either, and ws waits 30 s for it.
+    signal?.addEventListener("abort", () => {
+      this.fail(signal.reason);
+      this.ws.terminate();
+    }, { once: true });
     ws.on("message", (data) => this.onFrame(String(data)));
     ws.on("close", (code) => this.fail(new Error(`T3 socket closed (${code})`)));
     ws.on("error", (err) => this.fail(err));
@@ -65,24 +70,25 @@ export class RpcClient {
     }, 10_000);
   }
 
-  /** Opens the socket with a fresh one-use ticket (tickets keep the bearer out of the URL). */
-  static async connect(baseUrl: string, bearer: string): Promise<RpcClient> {
+  /** Opens the socket with a fresh one-use ticket (tickets keep the bearer out of the URL). `signal` ends it at any step, or once open. */
+  static async connect(baseUrl: string, bearer: string, signal?: AbortSignal): Promise<RpcClient> {
     const res = await fetch(new URL("/api/auth/websocket-ticket", baseUrl), {
       method: "POST",
       headers: { authorization: `Bearer ${bearer}` },
+      signal,
     });
     if (!res.ok) throw new RpcError(`T3 refused a socket ticket (HTTP ${res.status})`, res.status === 401 ? "Unauthorized" : null);
     const { ticket } = (await res.json()) as { ticket: string };
     const url = new URL("/ws", baseUrl.replace(/^http/, "ws"));
     url.searchParams.set("wsTicket", ticket);
     url.searchParams.set("orchestrationProtocol", String(ORCHESTRATION_PROTOCOL));
-    const ws = new WebSocket(url, { handshakeTimeout: 10_000, maxPayload: 64 << 20 });
+    const ws = new WebSocket(url, { handshakeTimeout: 10_000, maxPayload: 64 << 20, signal });
     await new Promise<void>((resolve, reject) => {
       ws.once("open", () => resolve());
       ws.once("unexpected-response", (_req, r) => reject(new RpcError(`T3 refused the socket (HTTP ${r.statusCode})`, null)));
       ws.once("error", reject);
     });
-    return new RpcClient(ws);
+    return new RpcClient(ws, signal);
   }
 
   onClose(listener: (e: Error) => void) {

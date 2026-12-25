@@ -834,6 +834,15 @@ export function t3Origin(home: string = t3Home()): string {
   return T3_DEFAULT_ORIGIN;
 }
 
+/** Whether `origin` is this computer: only here does a refused connection cost nothing and mean T3 isn't running. */
+const loopback = (origin: string) => /^(localhost|127(\.\d+){3}|\[::1\])$/.test(new URL(origin).hostname);
+
+/**
+ * How long one request waits for T3's threads, from having its session. 5000 threads (6 MB) take 5.2 s at 10 Mbit/s; a
+ * snapshot still arriving after 40 s never loaded anyway, as RpcClient takes a socket that silent for dead by then.
+ */
+export const ONCE_MS = 40_000;
+
 type Options = {
   /** T3's address ($T3_URL); without it, where T3 says it is (`t3Origin`), read again at each connect. */
   baseUrl?: string;
@@ -855,6 +864,8 @@ type Options = {
   policy?: Policy;
   /** T3 refused the connector's session: T3 Code alone stops until the connector restarts; nothing else does. */
   onRevoked?: () => void;
+  /** Started for one request (`ONCE_MS`): the first failure, or no threads within this many ms, ends `start`. No reconnects. */
+  onceMs?: number;
   auth?: { issue(): Promise<T3Session>; revoke(sessionId: string): Promise<void> };
   /** Commands that wait: what's held here changed (status.json). */
   onHolds?: (held: HeldSummary[]) => void;
@@ -1059,6 +1070,8 @@ export class T3Adapter implements Adapter {
   /** A read of T3's config away from a launch failed, and said so in the log; said again once one works. */
   private configFailing = false;
   private retryMs = 1000;
+  /** `onceMs`, running until the threads arrive. */
+  private deadline?: NodeJS.Timeout;
   /** The server tracks visits: its shell rows carry `lastVisitedAt`. */
   private visits = false;
   /** Long threads' finished replies, read whole (`history`), and the run end they were read after. */
@@ -1103,8 +1116,10 @@ export class T3Adapter implements Adapter {
   }
 
   async start(): Promise<void> {
-    await this.connect();
-    await this.ready;
+    try {
+      await this.connect();
+      await this.ready;
+    } finally { clearTimeout(this.deadline); }
     // Revoking a T3 session doesn't close an open socket (spike finding), so check it ourselves.
     this.authCheck = setInterval(() => void this.checkAuth(), 5 * 60_000);
     this.authCheck.unref();
@@ -2178,7 +2193,16 @@ export class T3Adapter implements Adapter {
     return this.renewing;
   }
 
+  /** The end of `onceMs`, counted from now. */
+  private expiry(ms: number): AbortSignal {
+    const late = new AbortController();
+    this.deadline = setTimeout(() => late.abort(new Error(`T3 sent no threads within ${ms / 1000} s`)), ms);
+    return late.signal;
+  }
+
   private async connect(): Promise<void> {
+    const { onceMs } = this.opts;
+    let refused = false;
     while (!this.closed && !this.revoked) {
       try {
         let client: RpcClient;
@@ -2186,10 +2210,12 @@ export class T3Adapter implements Adapter {
           // A T3 that restarted may be on another port: where it is now is read again each time.
           const token = await this.token();
           this.base = this.opts.baseUrl ?? t3Origin(this.opts.t3Home);
-          client = await RpcClient.connect(this.base, token);
+          // Counted only from here: T3's CLI has its own timeout, and cut short it could leave a session nobody revokes.
+          client = await RpcClient.connect(this.base, token, onceMs === undefined ? undefined : this.expiry(onceMs));
         } catch (e) {
-          // token() renews before expiry, so a 401 here means someone revoked the session.
-          if (e instanceof RpcError && e.tag === "Unauthorized") return this.onRevoked();
+          // token() renews before expiry, so a 401 here means someone revoked the session. One just issued for a single
+          // request is another T3's (its CLI doesn't match the server): that one is still there, for close() to revoke.
+          if (onceMs === undefined && e instanceof RpcError && e.tag === "Unauthorized") return this.onRevoked();
           throw e;
         }
         this.live = false;
@@ -2202,6 +2228,7 @@ export class T3Adapter implements Adapter {
           this.client = null;
           this.clearSettings();
           if (this.loaded) this.emit([], false);
+          if (onceMs !== undefined) return this.failReady(err);
           setTimeout(() => void this.connect(), this.retryMs);
           this.retryMs = Math.min(this.retryMs * 2, 30_000);
         });
@@ -2214,6 +2241,20 @@ export class T3Adapter implements Adapter {
         });
         return;
       } catch (e) {
+        if (onceMs !== undefined) {
+          this.failReady(e as Error);
+          return;
+        }
+        // T3 isn't running here, and asking again is nearly free: look every second, so it's fresh as soon as T3 is back.
+        // Said once, not every second. Anything else (a slow start, another host, its CLI failing) keeps backing off.
+        const code = ((e as Error).cause as NodeJS.ErrnoException | undefined ?? e as NodeJS.ErrnoException).code;
+        if (this.session && code === "ECONNREFUSED" && loopback(this.base)) {
+          if (!refused) this.opts.log(`t3: connect failed (${describe(e)}); retrying every second`);
+          refused = true;
+          await new Promise((r) => setTimeout(r, 1000));
+          continue;
+        }
+        refused = false;
         this.opts.log(`t3: connect failed (${describe(e)}); retrying in ${this.retryMs / 1000}s`);
         await new Promise((r) => setTimeout(r, this.retryMs));
         this.retryMs = Math.min(this.retryMs * 2, 30_000);
