@@ -52,7 +52,7 @@ export async function request(input: Request, policyFile: string, state: string)
   const ledger = new Ledger(directory);
   try {
     const { adapter, start } = createAdapters({
-      directory, policy, ledger, log: () => {},
+      directory, policy, ledger, log: () => {}, once: true,
       // Prefer the CLI matching the running server after a T3 upgrade.
       t3Cli: agent === "t3" ? process.env.T3_CLI ?? which("t3-running") ?? "t3" : undefined,
       // Not for a send to Gemini: a later line can change a file's id, so only reading them all finds every copy.

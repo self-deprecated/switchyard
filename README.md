@@ -53,6 +53,8 @@ console.log(shortfall("t3", "0.0.45"));
 `request` and the CLI use the same policy and ledger. Omitted agents are disabled,
 projects default to none and actions default to read-only. Pending questions and
 approvals block sends. Managed 10 & 2 installations require the full connector.
+While T3 Code is closed, starting or dropping connections the answer is `unavailable`, at once;
+one that accepts but sends no sessions gets 40 seconds. Try again once it is running.
 Keep the same key, ID and message on retries. Only `ok: true` confirms acceptance.
 An uncertain dispatch stays uncertain. Check the session before trying a new key.
 Keys must be unique per agent and contain 1–128 letters, digits, underscores or dashes.
