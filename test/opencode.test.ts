@@ -4,6 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { DatabaseSync, StatementSync } from "node:sqlite";
 import { createServer } from "node:net";
 import { createServer as createHttpServer } from "node:http";
 import { randomBytes } from "node:crypto";
@@ -14,7 +15,7 @@ import { OpenCodeAdapter, answersFor, openCodeCounts, sameFolder } from "../src/
 import { installOpenCodePlugin, openCodePluginStatus, uninstallOpenCodePlugin, MARKER, pluginSource } from "../src/opencode/plugin.ts";
 import { reach, sessionRules, serveCeiling, evaluate, wildcard } from "../src/opencode/rules.ts";
 import { alive, call, parseProc, pluginEndpoints } from "../src/opencode/live.ts";
-import { fromStorage } from "../src/opencode/db.ts";
+import { fromStorage, runSteps, withDb } from "../src/opencode/db.ts";
 import { Serve } from "../src/opencode/serve.ts";
 import type { Rule } from "../src/opencode/rules.ts";
 import type { Policy } from "../src/policy.ts";
@@ -890,4 +891,30 @@ test("OpenCode 2 starts and interrupts Driver's own turn, leaving other sessions
   assert.equal(h.serve.log().filter((l) => l.path.endsWith("/interrupt")).length, 1);
   h.policy.maxRuntimeMode = "auto";
   assert.match(await h.adapter.check(follow("ses_test", "again")) ?? "", /more than/);
+});
+
+test("receipts: only the turn's own parts are looked at, and only a check's output is taken", (t) => {
+  const h = harness(t);
+  const id = h.db.session({ directory: h.cwd, title: "Long" });
+  const turn = (words: string, exit: number) => {
+    const u = h.db.user(id, words), step = h.db.assistant(id, u, { finish: "tool-calls" });
+    h.db.tool(id, step.id, "bash", { status: "completed", input: { command: "cat big.log" }, output: "NOISE".repeat(1000), metadata: { exit: 0 } });
+    h.db.tool(id, step.id, "read", { status: "completed", input: { filePath: "/x" }, output: "NOISE" });
+    h.db.tool(id, step.id, "bash", { status: "completed", input: { command: "go test ./..." }, output: exit ? "FAIL\tpkg\t0.01s\n" : "ok", metadata: { exit } });
+    return u;
+  };
+  turn("Earlier", 1);
+  const last = turn("Fix it", 0);
+  let read = ""; const sql: string[] = [];
+  const all = StatementSync.prototype.all, get = StatementSync.prototype.get, prepare = DatabaseSync.prototype.prepare;
+  t.mock.method(StatementSync.prototype, "all", function (this: StatementSync, ...a: any[]) { const r = all.apply(this, a as any); read += JSON.stringify(r); return r; });
+  t.mock.method(StatementSync.prototype, "get", function (this: StatementSync, ...a: any[]) { const r = get.apply(this, a as any); read += JSON.stringify(r); return r; });
+  t.mock.method(DatabaseSync.prototype, "prepare", function (this: DatabaseSync, q: string) { sql.push(q); return prepare.call(this, q); });
+  const steps = withDb(h.db.path, (db) => runSteps(db, id, last));
+  t.mock.restoreAll();
+  assert.deepEqual(steps.map((s) => s === "edit" ? s : [s.label, s.ok]), [["go test", true]]);
+  assert.doesNotMatch(read, /NOISE/);
+  const parts = sql.find((q) => /FROM message m|FROM part p/.test(q))!;
+  const plan = (h.db.db.prepare(`EXPLAIN QUERY PLAN ${parts}`).all(id, last) as { detail: string }[]).map((r) => r.detail).join("; ");
+  assert.match(plan, /p USING INDEX part_message_id_id_idx/, plan);
 });
