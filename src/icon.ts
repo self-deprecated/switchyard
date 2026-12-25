@@ -288,7 +288,8 @@ function t3ConfigIconPath(realRoot: string): string | null {
 /** Extracts `<link rel="...icon..." href="...">` paths from an HTML document. */
 export function htmlIconHrefs(html: string): string[] {
   const out: string[] = [];
-  const tags = html.match(/<link\b[^>]*>/gi) ?? [];
+  // Only up to the last `>`: each `<link` after it would be read to the end for one.
+  const tags = html.slice(0, html.lastIndexOf(">") + 1).match(/<link\b[^>]*>/gi) ?? [];
   for (const tag of tags) {
     const rel = /\brel\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(tag);
     const relVal = (rel?.[1] ?? rel?.[2] ?? rel?.[3] ?? "").toLowerCase();
