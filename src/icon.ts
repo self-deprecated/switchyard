@@ -1,5 +1,6 @@
-// Project icon discovery from a repository root, matching T3 Code's layout: t3.json override, HTML <link rel="icon">,
-// then standard favicon/app-icon candidate paths. Only small verified raster images (PNG, WebP, JPEG, or a PNG/BMP
+// A project's icon: what the work system itself shows for it (T3 Code's picture, emoji or monogram), else discovered
+// from its repository root, matching T3 Code's layout: t3.json override, HTML <link rel="icon">, then standard
+// favicon/app-icon candidate paths. Only small verified raster images (PNG, WebP, JPEG, or a PNG/BMP
 // frame extracted from an ICO) leave the machine, as a data URI keyed by content hash.
 import { createHash } from "node:crypto";
 import { lstatSync, opendirSync, readFileSync, realpathSync, statSync } from "node:fs";
@@ -84,9 +85,25 @@ export const FAVICON_CANDIDATES = [
 export type DiscoveredIcon = {
   /** 12-char hex sha256 of the data URI, used to deduplicate icons across items. */
   key: string;
-  /** Verified `data:image/(png|jpeg|webp);base64,...` URI. */
+  /** Verified `data:image/(png|jpeg|webp);base64,...` URI, or `text:` and an emoji or monogram. */
   dataUri: string;
 };
+
+/** What a work system shows for a project: an image file's path, or `text:` and an emoji or monogram. */
+export type IconPick = string;
+const TEXT = "text:";
+
+/** An emoji or a monogram of one or two characters as a pick, or null when it's neither. */
+export function textPick(raw: unknown): IconPick | null {
+  if (typeof raw !== "string") return null;
+  const text = raw.trim();
+  if (!text || text.length > 32 || /[\p{Cc}\s]/u.test(text)) return null;
+  return [...new Intl.Segmenter().segment(text)].length <= 2 ? TEXT + text : null;
+}
+
+function iconOf(dataUri: string): DiscoveredIcon {
+  return { key: createHash("sha256").update(dataUri).digest("hex").slice(0, 12), dataUri };
+}
 
 const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
@@ -249,9 +266,7 @@ function readIconFile(realRoot: string, relOrAbs: string): DiscoveredIcon | null
   if (!real) return null;
   try {
     const dataUri = toIconDataUri(readFileSync(real));
-    if (!dataUri) return null;
-    const key = createHash("sha256").update(dataUri).digest("hex").slice(0, 12);
-    return { key, dataUri };
+    return dataUri ? iconOf(dataUri) : null;
   } catch {
     return null;
   }
@@ -330,8 +345,12 @@ function smallDirectory(root: string): Set<string> | undefined {
   } catch { /* a folder can be searchable but not listable */ }
 }
 
-/** Discovers a project's raster icon from its repository root, following T3 Code's lookup order. */
-export function discoverProjectIcon(root: string): DiscoveredIcon | null {
+/**
+ * A project's icon: `pick` when it's text or an image inside the root that can be sent, else the first raster icon
+ * found from its repository root, following T3 Code's lookup order.
+ */
+export function discoverProjectIcon(root: string, pick?: IconPick): DiscoveredIcon | null {
+  if (pick?.startsWith(TEXT)) return iconOf(pick);
   let realRoot: string;
   let names: Set<string> | undefined;
   try {
@@ -341,6 +360,11 @@ export function discoverProjectIcon(root: string): DiscoveredIcon | null {
     if (!names && !statSync(realRoot).isDirectory()) return null;
   } catch {
     return null;
+  }
+  if (pick) {
+    // T3 gives the path under the root as it's spelled, which a symlink can make another folder than the real one.
+    const found = readIconFile(realRoot, relative(resolve(root), resolve(root, pick)));
+    if (found) return found;
   }
   // Most roots have no web project. Probe the first component of each built-in path once,
   // without following links. Every hit and every path supplied by a repository still goes
@@ -377,20 +401,21 @@ export function discoverProjectIcon(root: string): DiscoveredIcon | null {
 
 /** Per-project-root cache so polling the view doesn't rescan disk every few seconds. */
 export class ProjectIcons {
-  private readonly cache = new Map<string, { at: number; icon: DiscoveredIcon | null }>();
+  private readonly cache = new Map<string, { at: number; pick?: IconPick; icon: DiscoveredIcon | null }>();
   private readonly now: () => number;
   constructor(now: () => number = Date.now) {
     this.now = now;
   }
-  forRoot(root: string): DiscoveredIcon | null {
+  forRoot(root: string, pick?: IconPick): DiscoveredIcon | null {
     // Keys are always resolved absolute paths. Most callers already have one.
     const direct = this.cache.get(root);
     const key = direct ? root : resolve(root);
     const hit = direct ?? this.cache.get(key);
     const t = this.now();
-    if (hit && t - hit.at < CACHE_MS) return hit.icon;
-    const icon = discoverProjectIcon(key);
-    this.cache.set(key, { at: t, icon });
+    // Another pick is looked up at once: it was just changed in the work system.
+    if (hit && hit.pick === pick && t - hit.at < CACHE_MS) return hit.icon;
+    const icon = discoverProjectIcon(key, pick);
+    this.cache.set(key, { at: t, pick, icon });
     return icon;
   }
 }

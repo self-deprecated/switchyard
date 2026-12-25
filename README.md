@@ -12,7 +12,7 @@ Use Node 24 for development. The built package runs on Node 22.13 or newer.
 npm ci
 npm run check
 npm pack
-npm install -g ./self-deprecated-switchyard-0.2.1.tgz
+npm install -g ./self-deprecated-switchyard-0.2.2.tgz
 ```
 
 Create a private policy at `~/.config/switchyard/agents.json`. Use absolute project
@@ -40,7 +40,7 @@ state files and policy paths as private. Never expose this interface directly to
 
 ## SDK
 
-Install the same tarball in the consuming project with `npm install ./self-deprecated-switchyard-0.2.1.tgz`.
+Install the same tarball in the consuming project with `npm install ./self-deprecated-switchyard-0.2.2.tgz`.
 
 ```ts
 import { request, shortfall } from "@self-deprecated/switchyard";

@@ -7,7 +7,7 @@ import { NAMES } from "./agents.ts";
 import { ANSWERED, promptRefusal } from "./util.ts";
 import { indexSends, typedOf, type Found, type Sent, type Write } from "./typed.ts";
 import { discoverDocuments, DocumentRegistry, toSummary, type ThreadDocContext } from "./documents.ts";
-import { ProjectIcons, type DiscoveredIcon } from "./icon.ts";
+import { ProjectIcons, type DiscoveredIcon, type IconPick } from "./icon.ts";
 import { replaceRows, spliceIndex, spliceRow, type Refusals, type View, listed, newest } from "./view.ts";
 import { privacyRefusal } from "./privacy.ts";
 
@@ -69,6 +69,8 @@ export type LocalAdapter = {
     docContext?(id: string): ThreadDocContext | null;
     /** Lightweight repository root lookup for project icons during `Local.list()` (avoids per-item policy re-checks). */
     iconRoot?(id: string): string | null;
+    /** What it shows for its projects itself, by root: used for every row of that root, whichever adapter lists it. */
+    iconPicks?(): ReadonlyMap<string, IconPick>;
     /** Coding-agent token spend and/or live provider quota limits on this machine (e.g. T3 Code). */
     usage?(query: UsageQuery): Promise<UsageSnapshot>;
   };
@@ -295,11 +297,13 @@ export class Local implements Adapter {
     const check = viewCheck(this.policy);
     const icons = new Map<string, string>();
     const discovered = new Map<string, DiscoveredIcon | null>();
+    const picks = new Map<string, IconPick>();
+    for (const e of entries) for (const [root, pick] of e.adapter.iconPicks?.() ?? []) picks.set(root, pick);
     const iconFor = (root: string, trusted = false) => {
       if (!trusted && !check(this.policy, root)) return;
       let icon = discovered.get(root);
       if (icon === undefined) {
-        icon = this.projectIcons.forRoot(root);
+        icon = this.projectIcons.forRoot(root, picks.get(root));
         discovered.set(root, icon);
       }
       if (icon) icons.set(icon.key, icon.dataUri);

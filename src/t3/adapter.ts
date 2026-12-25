@@ -17,6 +17,7 @@ import type { ThreadDocContext } from "../documents.ts";
 import type { IndexedList } from "../local.ts";
 import { firstAsk, worktreeStart } from "../work.ts";
 import { digestOf, newest, type Write } from "../typed.ts";
+import { textPick, type IconPick } from "../icon.ts";
 import { allows, answers, ceilingRefusal, steers, withinCeiling, type Policy, type ProjectCheck } from "../policy.ts";
 import type { Socket } from "node:net";
 import { GATE_NOT_ALLOWED, GATE_NOT_SHOWN, GATE_ONE_AT_A_TIME, gateOf, gateRefusal, gateReport, Gates, type HeldSummary, NOT_ANSWERING, stopGate } from "../gate.ts";
@@ -99,7 +100,9 @@ export type ShellThread = {
   worktreePath?: string | null;
 };
 /** The root is used only for the local policy: no path leaves the machine through Driver. */
-type Project = { id: string; title: string; defaultModelSelection?: unknown; workspaceRoot?: string; repositoryIdentity?: { name?: string } | null };
+type Project = { id: string; title: string; defaultModelSelection?: unknown; workspaceRoot?: string; repositoryIdentity?: { name?: string } | null;
+  /** The picture T3 found or was given, and an emoji, monogram or symbol chosen over it. */
+  faviconPath?: string | null; projectIcon?: { kind?: string; emoji?: unknown; text?: unknown; monogramText?: unknown; monogram?: unknown } | null };
 
 /**
  * The parts of T3's settings (`server.getConfig`'s `settings`) that decide the model a new thread starts on. A model
@@ -591,6 +594,13 @@ export function snoozedUntil(t: ShellThread, now: number): string | null {
   return t.snoozedUntil;
 }
 
+/** What T3 shows for a project, when it's something to send: a symbol (`lucide`) isn't. */
+function iconPick(p: Project): IconPick | undefined {
+  const own = p.projectIcon;
+  const text = own && textPick(own.emoji ?? own.text ?? own.monogramText ?? own.monogram);
+  return text || (typeof p.faviconPath === "string" && p.faviconPath) || undefined;
+}
+
 export function toWorkItem(t: ShellThread, projects: Map<string, string>, now: number, hasRunningSubagent = false): WorkItem {
   const base = mapStatus(t);
   // Older T3 servers omit `pendingBackgroundTasks`; fall back to unsettled running subagent children only then.
@@ -1006,6 +1016,8 @@ export class T3Adapter implements Adapter {
     snoozes: Map<string, number>; membership: Map<string, boolean>; iconRoots: Set<string>; at: number;
   };
   private readonly projects = new Map<string, string>();
+  /** What T3 shows for each project, by its root. */
+  private readonly picks = new Map<string, IconPick>();
   private readonly projectInfo = new Map<string, Project>();
   /** Launches waiting for their thread to reach the shell stream. */
   private readonly arrivals = new Map<string, () => void>();
@@ -1431,6 +1443,8 @@ export class T3Adapter implements Adapter {
     if (!t) return null;
     return this.projectInfo.get(t.projectId)?.workspaceRoot ?? t.worktreePath ?? null;
   }
+
+  iconPicks(): ReadonlyMap<string, IconPick> { return this.picks; }
 
   docContext(id: string): ThreadDocContext | null {
     const t = this.threads.get(id);
@@ -2278,6 +2292,8 @@ export class T3Adapter implements Adapter {
     }
     if (v?.kind === "project.removed" && v.projectId) {
       this.listed = undefined;
+      const root = this.projectInfo.get(v.projectId)?.workspaceRoot;
+      if (root) this.picks.delete(root);
       this.projectInfo.delete(v.projectId);
       this.emit([...(this.byProject.get(v.projectId)?.threads.keys() ?? [])], false);
       return;
@@ -2435,6 +2451,13 @@ export class T3Adapter implements Adapter {
     const changed = !before || before.title !== p.title || before.workspaceRoot !== p.workspaceRoot;
     const wasVisible = this.listed?.visible.has(p.id);
     if (changed) this.listed = undefined;
+    const pick = iconPick(p);
+    const repicked = !!p.workspaceRoot && this.picks.get(p.workspaceRoot) !== pick;
+    if (before?.workspaceRoot && before.workspaceRoot !== p.workspaceRoot) this.picks.delete(before.workspaceRoot);
+    if (p.workspaceRoot) {
+      if (pick) this.picks.set(p.workspaceRoot, pick);
+      else this.picks.delete(p.workspaceRoot);
+    }
     this.projects.set(p.id, p.title);
     this.projectInfo.set(p.id, { id: p.id, title: p.title, defaultModelSelection: p.defaultModelSelection ?? null, workspaceRoot: p.workspaceRoot, repositoryIdentity: p.repositoryIdentity ?? null });
     if (!this.loaded || !this.opts.visible) return modelChanged;
@@ -2443,7 +2466,7 @@ export class T3Adapter implements Adapter {
     const shown = this.projectVisible(p.id);
     if (changed || (wasVisible !== undefined && shown !== wasVisible) || (!shown && this.gates.ids().some((id) => this.threads.get(id)?.projectId === p.id))) {
       this.emit([...(this.byProject.get(p.id)?.threads.keys() ?? [])], false, shown ? new Set([p.id]) : new Set());
-    } else if (shown && before.repositoryIdentity?.name !== p.repositoryIdentity?.name) {
+    } else if (shown && (repicked || before.repositoryIdentity?.name !== p.repositoryIdentity?.name)) {
       for (const l of this.listeners) l([], false);
     }
     return modelChanged;
