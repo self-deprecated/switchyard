@@ -14,7 +14,7 @@ try {
   assert.ok(existsSync(join(cwd, "node_modules/.bin", process.platform === "win32" ? "switchyard.cmd" : "switchyard")));
   const example = join(cwd, "example.ts");
   writeFileSync(example, `import { agents, request, shortfall } from "@self-deprecated/switchyard";
-if (agents.length !== 8 || !shortfall("t3", "0.0.45")) throw new Error("bad registry");
+if (agents.length !== 9 || !shortfall("t3", "0.0.45")) throw new Error("bad registry");
 const result = await request({version: 1, agent: "codex", action: "list"}, "policy.json", ".");
 if (result.ok || result.code !== "disabled") throw new Error("unexpected access");
 `);

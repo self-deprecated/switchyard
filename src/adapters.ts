@@ -8,9 +8,10 @@ import { PiAdapter } from "./pi/adapter.ts";
 import { piAgentDir } from "./pi/extension.ts";
 import { OpenCodeAdapter } from "./opencode/adapter.ts";
 import { CursorAdapter } from "./cursor/adapter.ts";
-import { AcpAdapter } from "./acp/adapter.ts";
+import { AcpAdapter, type Source } from "./acp/adapter.ts";
 import { GeminiSource } from "./gemini/source.ts";
 import { CopilotSource } from "./copilot/source.ts";
+import { AntigravitySource } from "./antigravity/source.ts";
 import { Local, type LocalAdapter } from "./local.ts";
 import { visible, type Policy } from "./policy.ts";
 import { describe } from "./util.ts";
@@ -55,7 +56,7 @@ export function createAdapters(opts: AdapterOptions) {
     claimGate: t3 ? (session, socket, command, matched) => t3.claimGate(session, socket, command, matched) : undefined,
     onUnheld: opts.onUnheld, onHolds: (held) => opts.onHolds?.("claude", held),
   }) : null;
-  const acp = (source: GeminiSource | CopilotSource) => new AcpAdapter({ ...settings(source.agent), source, entryScript });
+  const acp = (source: Source) => new AcpAdapter({ ...settings(source.agent), source, entryScript });
   const coding = [
     t3, claude,
     policy.codex && new CodexAdapter({ ...settings("codex"), codexHome: defaultCodexHome(), client: opts.client }),
@@ -63,6 +64,7 @@ export function createAdapters(opts: AdapterOptions) {
     policy.opencode && new OpenCodeAdapter(settings("opencode")),
     policy.gemini && acp(new GeminiSource()),
     policy.copilot && acp(new CopilotSource()),
+    policy.antigravity && acp(new AntigravitySource()),
     policy.cursor && new CursorAdapter(settings("cursor")),
   ].filter((a) => !!a);
   // Only T3 has backend command IDs. An uncertain native send must never be repeated.

@@ -46,7 +46,8 @@ export function project(messages: Msg[]): Projection {
       }
     }
   }
-  return { status, unanswered, updatedAt, lastRunAt, wroteAt, progress, first, replies: [...replies.values()].sort((a, b) => b.at.localeCompare(a.at)) };
+  // The later of two within one second first (Antigravity's times are whole seconds).
+  return { status, unanswered, updatedAt, lastRunAt, wroteAt, progress, first, replies: [...replies.values()].reverse().sort((a, b) => b.at.localeCompare(a.at)) };
 }
 
 export const iso = (v: unknown): string | null => {

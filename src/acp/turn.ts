@@ -5,8 +5,11 @@
 // soon as it has it, and when the words go; everything else the connector reads from the agent's own session files.
 import { AcpClient } from "./rpc.ts";
 
-/** The agent's own mode id, and its session options (`{allow_all: "off"}`), as a launch sets them. */
-export type Settings = { mode?: string; options?: Record<string, string> };
+/**
+ * The agent's own mode id, and its session options (`{allow_all: "off"}`), as a launch sets them. `args`: what its command
+ * is started with besides, for what no mode sets; only for a session run exactly as launched (acp/adapter.ts).
+ */
+export type Settings = { mode?: string; options?: Record<string, string>; args?: string[] };
 
 /**
  * What to run, read as one JSON line on stdin (so the words never show in a process list). `command`: the agent's ACP

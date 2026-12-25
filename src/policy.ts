@@ -12,7 +12,7 @@ import type { CheckKind, OwnChecks } from "./checks.ts";
 export type RuntimeMode = LaunchProfile["runtimeMode"];
 
 /** The coding agents a connector can read, each with its own adapter. */
-export const AGENTS = ["t3", "claude", "codex", "opencode", "pi", "gemini", "copilot", "cursor", "lovable", "v0"] as const;
+export const AGENTS = ["t3", "claude", "codex", "opencode", "pi", "gemini", "copilot", "cursor", "antigravity", "lovable", "v0"] as const;
 /** The app builders among them: hosted, reached through their own servers with the person's sign-in, not through folders here. */
 export const BUILDERS = ["lovable", "v0"] as const;
 export type BuilderAgent = (typeof BUILDERS)[number];
@@ -77,6 +77,8 @@ export type Policy = {
   copilot?: boolean;
   /** Whether Cursor's CLI agent (`cursor-agent`) chats are read here (absent: off). */
   cursor?: boolean;
+  /** Whether Antigravity CLI (`agy`) conversations are read here (absent: off). */
+  antigravity?: boolean;
   /** Whether Lovable's projects are read here, through its server with this computer's sign-in (absent: off). */
   lovable?: boolean;
   /** Whether v0's chats are read here, through its server with this computer's sign-in (absent: off). */
@@ -275,7 +277,7 @@ export function parsePolicy(text: string): Policy {
   if (raw.claude !== undefined && typeof raw.claude !== "boolean") throw bad("claude must be true or false");
   if (raw.t3 !== undefined && typeof raw.t3 !== "boolean") throw bad("t3 must be true or false");
   // Which agents are on: `agents` (true, false, or an object narrowing that agent), or the older top-level booleans.
-  const on: Record<Agent, boolean> = { t3: true, claude: false, codex: false, opencode: false, pi: false, gemini: false, copilot: false, cursor: false, lovable: false, v0: false };
+  const on: Record<Agent, boolean> = { t3: true, claude: false, codex: false, opencode: false, pi: false, gemini: false, copilot: false, cursor: false, antigravity: false, lovable: false, v0: false };
   const limits: Partial<Record<Agent, Limit>> = {};
   if (raw.agents !== undefined) {
     if (typeof raw.agents !== "object" || raw.agents === null || Array.isArray(raw.agents)) throw bad("agents must be an object");

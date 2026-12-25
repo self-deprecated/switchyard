@@ -77,7 +77,7 @@ export type LocalAdapter = {
 };
 
 /** Each work system's own name (agents.ts `NAMES`, which this file can't import without the adapters). */
-const SYSTEMS: Record<Agent, string> = { claude: "Claude Code", codex: "Codex", pi: "Pi", opencode: "OpenCode", gemini: "Gemini CLI", copilot: "Copilot CLI", cursor: "Cursor", t3: "T3 Code", lovable: "Lovable", v0: "v0" };
+const SYSTEMS: Record<Agent, string> = { claude: "Claude Code", codex: "Codex", pi: "Pi", opencode: "OpenCode", gemini: "Gemini CLI", copilot: "Copilot CLI", cursor: "Cursor", antigravity: "Antigravity", t3: "T3 Code", lovable: "Lovable", v0: "v0" };
 const target = (a: Action) => a.kind === "start_work" ? a.placeId : a.itemId;
 
 /**

@@ -97,6 +97,7 @@ export function agentDocRoots(ctx: ThreadDocContext, env: NodeJS.ProcessEnv = pr
       roots.push(join(geminiDir, "tmp"));
       break;
     case "copilot":
+    case "antigravity":
       if (ctx.sessionDir) roots.push(ctx.sessionDir);
       break;
     case "cursor":

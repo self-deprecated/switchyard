@@ -1,5 +1,5 @@
-// One adapter for the coding agents 10 & 2 reaches through their ACP mode (the Agent Client Protocol): Gemini CLI and
-// GitHub Copilot CLI. What differs between them is a `Source` (gemini/source.ts, copilot/source.ts): where their
+// One adapter for the coding agents 10 & 2 reaches through their ACP mode (the Agent Client Protocol): Gemini CLI,
+// GitHub Copilot CLI and Antigravity CLI. What differs between them is a `Source` (gemini/source.ts, copilot/source.ts, antigravity/source.ts): where their
 // sessions are and how to read them, which are open in a terminal or an editor, and which of their modes a launch
 // profile is. The rest is here: the list and reports, settle/snooze/archive (kept by the connector, as neither has its
 // own), and turns, a follow-up to a session nothing has open or new work, run by a detached `10and2 acp-turn`
@@ -39,7 +39,7 @@ export type Found = {
 };
 
 export interface Source {
-  readonly agent: "gemini" | "copilot";
+  readonly agent: "gemini" | "copilot" | "antigravity";
   /** As the user says it: "Gemini CLI". */
   readonly name: string;
   /** The agent's ACP mode, as its program and arguments. */
@@ -60,6 +60,8 @@ export interface Source {
   launch(runtime: RuntimeMode, plan: boolean): Settings;
   /** What a loaded session may keep at this ceiling; anything else is lowered to `launch(ceiling, false)`. */
   allowed(ceiling: RuntimeMode): { modes: string[]; options: Record<string, string[]> };
+  /** Why a run allowed only this much can't be kept to it here, by the user's own settings for the agent. */
+  exceeds?(runtime: RuntimeMode): string | null;
   /** The agent's environment for Driver's runs. */
   env(): NodeJS.ProcessEnv;
   /**
@@ -335,7 +337,7 @@ export class AcpAdapter implements Adapter {
       if (!withinCeiling(policy, action.profile, agent)) return ceilingRefusal(policy, action.profile, agent, name);
       const worktrees = join(this.roots.get(action.placeId)!, this.source.worktrees);
       if (action.profile.workspace === "worktree" && existsSync(worktrees) && !visible(policy, worktrees)) return "That project's worktree folder is outside 10 & 2's visible folders.";
-      return null;
+      return this.source.exceeds?.(action.profile.interactionMode === "plan" ? "approval-required" : action.profile.runtimeMode) ?? null;
     }
     const row = this.rows.get(action.itemId);
     if (!row) return "That session isn't visible to 10 & 2.";
@@ -369,7 +371,12 @@ export class AcpAdapter implements Adapter {
       : `It's open in ${name}, where 10 & 2 can't reach it. Say it there, or close it${hint ? `. ${hint}` : "."}`;
     if (this.store.run(id)) return "10 & 2 is already running that session, or can't yet tell that its last run ended.";
     if (!existsSync(row.found.cwd)) return "That session's folder isn't on this computer anymore.";
-    return null;
+    return this.source.exceeds?.(this.runtimeOf(id)) ?? null;
+  }
+  /** The most a follow-up to a session may run with: what Driver started it with, within the ceiling. */
+  private runtimeOf(id: string): RuntimeMode {
+    const ceiling = ceilingFor(this.opts.policy, this.source.agent), runtime = this.remembered(id).runtime;
+    return runtime ? lower(runtime, ceiling) : ceiling;
   }
   refusals(): Record<string, { follow_up?: string }> {
     if (!this.loaded || this.closed || !allows(this.opts.policy, "follow_up", this.source.agent)) return {};
@@ -464,9 +471,9 @@ export class AcpAdapter implements Adapter {
   private settingsFor(action: Extract<Action, { kind: "start_work" | "follow_up" }>): Pick<Turn, "settings" | "exact" | "allowed"> {
     const ceiling = ceilingFor(this.opts.policy, this.source.agent);
     if (action.kind === "start_work") return { settings: this.source.launch(action.profile.runtimeMode, action.profile.interactionMode === "plan"), exact: true };
-    const runtime = this.remembered(action.itemId).runtime;
+    const started = this.remembered(action.itemId).runtime !== null;
     // A session Driver started runs as it was started (out of plan mode: a follow-up to a plan is the go-ahead or a change).
-    if (runtime) return { settings: this.source.launch(lower(runtime, ceiling), false), exact: true };
+    if (started) return { settings: this.source.launch(this.runtimeOf(action.itemId), false), exact: true };
     return { settings: this.source.launch(ceiling, false), exact: false, allowed: this.source.allowed(ceiling) };
   }
 
@@ -484,8 +491,9 @@ export class AcpAdapter implements Adapter {
     }
     if (!cwd || (!starting && !row)) { this.store.ended(runId); return this.store.finish(key, { ok: false, error: "That session isn't visible to 10 & 2." }); }
     const model = starting ? (action as Extract<Action, { kind: "start_work" }>).model : undefined;
-    const turn: Turn = { command: this.source.command, cwd, message: promptText(action.message), ...(starting ? {} : { load: runId }),
-      ...this.settingsFor(action), ...(model ? { model } : {}) };
+    const run = this.settingsFor(action);
+    const turn: Turn = { command: [...this.source.command, ...(run.exact ? run.settings?.args ?? [] : [])], cwd, message: promptText(action.message), ...(starting ? {} : { load: runId }),
+      ...run, ...(model ? { model } : {}) };
     const before = row?.found.userCount ?? 0;
     const token = hash(key).slice(0, 24), stderrPath = join(this.opts.stateDir, `${token}.stderr.log`);
     let sessionId: string | null = starting ? null : runId;

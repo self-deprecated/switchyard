@@ -1,6 +1,6 @@
 # Switchyard
 
-A local Node.js SDK and CLI for Claude Code, Codex, Copilot CLI, Cursor, Gemini CLI,
+A local Node.js SDK and CLI for Antigravity CLI, Claude Code, Codex, Copilot CLI, Cursor, Gemini CLI,
 OpenCode, Pi and T3 Code. It uses the coding tools installed under the current user.
 No hosted service or 10 & 2 account is required.
 
