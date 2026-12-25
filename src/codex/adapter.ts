@@ -129,6 +129,11 @@ const NO_STEERING = "It's open in Codex, and this computer doesn't let 10 & 2 se
 const NO_ANSWERS = "Codex is asking a question, and this computer doesn't let 10 & 2 answer them. Answer it in Codex.";
 const NOT_CONNECTED = "Codex isn't connected right now.";
 const NO_SUCH_MODEL = "Codex doesn't offer that model now.";
+/**
+ * How many threads' turns are read at once. Codex's daemon answers calls side by side (measured on 0.180.0, small and
+ * 30 MB sessions): 8 at once take a fifth to a seventh of the time of one by one. 16 cost its CPU more than they gain.
+ */
+const TURNS_AT_ONCE = 8;
 /** How often Codex's models are read again besides at each connect. */
 const MODELS_MS = 3600_000;
 const REUSED = "That operation key was already used for different words or settings.";
@@ -508,14 +513,22 @@ export class CodexAdapter implements Adapter {
     for (const [id, t] of seen) this.threads.set(id, t);
     for (const id of [...this.threads.keys()]) if (!seen.has(id)) this.threads.delete(id);
     for (const id of [...this.turns.keys()]) if (!this.threads.has(id)) this.turns.delete(id);
-    for (const t of this.threads.values()) {
-      const cached = this.turns.get(t.id);
-      if ((!this.opts.only || t.id === this.opts.only) && this.listed(t) && (!cached || cached.at !== t.updatedAt || cached.status !== t.status.type)) await this.readTurns(t.id);
-    }
+    await this.readMany(this.unread());
     const first = !this.loaded;
     this.loaded = true;
     this.recompute(first);
     for (const row of this.rows.values()) if ((!this.opts.only || row.thread.id === this.opts.only) && this.waitingFlag(row.thread)) void this.watchQuestion(row.thread.id);
+  }
+  /** Listed threads whose turns aren't read as they are now: each looked at only when it's next, as it may change meanwhile. */
+  private *unread(): Generator<string> {
+    for (const t of this.threads.values()) {
+      const cached = this.turns.get(t.id);
+      if ((!this.opts.only || t.id === this.opts.only) && this.listed(t) && (!cached || cached.at !== t.updatedAt || cached.status !== t.status.type)) yield t.id;
+    }
+  }
+  /** Several threads' turns, a few at once, from one generator: a lost connection ends it, so nothing more is asked. */
+  private async readMany(ids: Generator<string>) {
+    await Promise.all(Array.from({ length: TURNS_AT_ONCE }, async () => { for (const id of ids) await this.readTurns(id); }));
   }
   private turnSummaries(rpc: CodexRpc, id: string) {
     return rpc.request<any>("thread/turns/list", { threadId: id, limit: 3, sortDirection: "desc", itemsView: "summary" });
