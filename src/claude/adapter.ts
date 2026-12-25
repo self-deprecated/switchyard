@@ -14,6 +14,7 @@ import { modelKey } from "../util.ts";
 import type { Live } from "./registry.ts";
 import { Transcript, projectFolder, t3Cwd, typedUser } from "./transcript.ts";
 import { Store } from "./store.ts";
+import { Cache } from "./cache.ts";
 import type { ThreadDocContext } from "../documents.ts";
 import { firstAsk, folderOf, gitRoot, group, lastActive, worktreeStart } from "../work.ts";
 import { ANSWERED, choicesOf, goAhead, promptRefusal } from "../util.ts";
@@ -86,6 +87,8 @@ export function resumeMode(session: string | null, ceiling: RuntimeMode): string
 
 /** How much of a new transcript is read before deciding whether it's one Driver lists at all. */
 const HEAD_BYTES = 512 * 1024;
+/** How much of it is read before that: its first records, which say whether it's T3's or an SDK app's. */
+const FIRST_BYTES = 64 * 1024;
 const UNKNOWN: Receipt = { ok: false, unknown: true, error: "I can't tell whether Claude received that. 10 & 2 won't send it again." };
 /** A live session without an inbox: Claude Code before 2.1.224, or one started bare. */
 const HELD = "It's open in a terminal in an older Claude Code, so 10 & 2 can't send to it. Updating Claude Code fixes that.";
@@ -222,6 +225,8 @@ export class ClaudeAdapter implements Adapter {
   readonly hookSecret = randomHex();
   private readonly opts: Options;
   private readonly store: Store;
+  /** What the listed transcripts were parsed to, for the next process (cache.ts). */
+  private readonly cache: Cache;
   private readonly now: () => number;
   private loaded = false;
   private closed = false;
@@ -272,7 +277,7 @@ export class ClaudeAdapter implements Adapter {
     this.configDir = resolve(opts.configDir ?? process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude"));
     this.socketPath = opts.hookSocketPath ?? (process.platform === "win32" ? `\\\\.\\pipe\\10and2-hooks-${randomBytes(16).toString("hex")}`
       : join(process.env.XDG_RUNTIME_DIR ? join(process.env.XDG_RUNTIME_DIR, "10and2") : opts.stateDir, "hooks.sock"));
-    this.store = new Store(opts.db);
+    this.store = new Store(opts.db); this.cache = new Cache(join(opts.stateDir, "transcripts.db"), HEAD_BYTES);
     this.gates = new Gates({ log: (m) => opts.log(`claude: ${m}`), now: this.now, timeoutMs: opts.gateMs,
       // Scanned at once (not on the debounce), so the view says it's held, or no longer, the moment it changes.
       changed: () => { this.opts.onHolds?.(this.gates.summary()); if (!this.closing && this.loaded) this.safeScan(); } });
@@ -392,6 +397,7 @@ export class ClaudeAdapter implements Adapter {
     const paths = new Set<string>();
     const projectDir = join(this.configDir, "projects");
     const cutoff = this.now() - (this.opts.days ?? 14) * 86_400_000;
+    let complete = false;
     try {
       for (const dir of readdirSync(projectDir, { withFileTypes: true })) {
         if (!dir.isDirectory()) continue;
@@ -410,25 +416,37 @@ export class ClaudeAdapter implements Adapter {
           paths.add(path); wanted.add(path);
         }
       }
+      complete = true;
     } catch { /* A first launch may not have created projects yet. The periodic scan discovers it. */ }
     for (const path of this.readers.keys()) if (!paths.has(path)) this.readers.delete(path);
     const candidates = new Map<string, Transcript>();
     for (const path of this.skipped.keys()) if (!existsSync(path)) this.skipped.delete(path);
     for (const path of paths) {
+      const id = basename(path, ".jsonl");
       let reader = this.readers.get(path);
+      const known = !!reader;
       if (!reader) {
+        // Never listed again, and never cached (cache.ts), so it isn't read.
+        if (this.store.overlay(id).archived) { paths.delete(path); wanted.delete(path); continue; }
         // Most transcripts are other programs' (T3's, headless runs, SDK apps), and some are hundreds of MB. Their
-        // first records say so, so a new one is read that far first, and no further if it's left out.
-        reader = new Transcript(path, this.opts.log, this.opts.policy.checks);
-        reader.read(HEAD_BYTES);
-        if (this.leftOut(reader, basename(path, ".jsonl"))) {
+        // first records say so, so a new one is read that far first, and no further if it's left out. T3's mark or an
+        // SDK's settles it at once; its folder only there, since it can still change.
+        reader = this.cache.load(path, this.opts.log, this.opts.policy.checks) ?? new Transcript(path, this.opts.log, this.opts.policy.checks);
+        if (!reader.offset) reader.read(FIRST_BYTES);
+        if (reader.offset < HEAD_BYTES && !reader.t3 && !reader.entrypoint?.startsWith("sdk-")) {
+          reader.read(HEAD_BYTES);
+          if (reader.offset >= HEAD_BYTES) reader.head = reader.cwd;
+        }
+        if (this.leftOut(reader, id, reader.head)) {
           try { this.skipped.set(path, statSync(path).ino); } catch { /* gone: the next scan drops it */ }
           paths.delete(path); wanted.delete(path);
           continue;
         }
       }
       this.readers.set(path, reader); reader.read();
-      const id = basename(path, ".jsonl"), prior = candidates.get(id);
+      // Kept as each is parsed, so a first start that's cut short has less to parse next time.
+      if (!known && !reader.sidechain && Date.parse(reader.updatedAt ?? reader.mtime) >= cutoff && !this.leftOut(reader, id)) this.cache.save(reader);
+      const prior = candidates.get(id);
       if (!prior || reader.mtime > prior.mtime) candidates.set(id, reader);
     }
     for (const holder of live) if (!candidates.has(holder.sessionId)) candidates.set(holder.sessionId, new Transcript(""));
@@ -466,6 +484,9 @@ export class ClaudeAdapter implements Adapter {
       next.set(id, { transcript: t, cwd, live: holders, item });
     }
     this.rows = next; this.refreshPlaces(); this.releaseAnswered();
+    for (const row of next.values()) this.cache.save(row.transcript);
+    // A one-shot read (`only`) looked at no other session, so it says nothing of theirs.
+    this.cache.sweep((id) => next.has(id) || (!!this.opts.only && id !== this.opts.only), !this.loaded, complete || !existsSync(projectDir));
     const changed: string[] = []; let urgent = false;
     for (const [id, row] of next) {
       const w = row.item, reply = row.transcript.reply;
@@ -483,12 +504,13 @@ export class ClaudeAdapter implements Adapter {
   }
   /**
    * Whether a transcript's first records already rule it out, as the listing below would: T3's own, a headless run or
-   * an SDK app's that Driver didn't start, or in a folder Driver may not see. Unknown so far means read on.
+   * an SDK app's that Driver didn't start, or in a folder Driver may not see. Unknown so far means read on. `cwd`: its
+   * folder at that point, for one read further since.
    */
-  private leftOut(t: Transcript, id: string): boolean {
+  private leftOut(t: Transcript, id: string, cwd: string | null = t.cwd): boolean {
     if (this.store.startedByDriver(id)) return false;
     if (t.t3 || t.entrypoint?.startsWith("sdk-")) return true;
-    return t.cwd !== null && (t3Cwd(t.cwd) || !visible(this.opts.policy, t.cwd));
+    return cwd !== null && (t3Cwd(cwd) || !visible(this.opts.policy, cwd));
   }
   private watchPaths(wanted: Set<string>) {
     for (const [path, watcher] of this.watchers) if (!wanted.has(path)) { watcher.close(); this.watchers.delete(path); }
@@ -591,7 +613,13 @@ export class ClaudeAdapter implements Adapter {
       ...(last && t.checksOf(last) ? { checks: t.checksOf(last) } : {}),
       ...(r.item.status === "running" && t.soFar ? { running: t.soFar, ...(t.runId ? { runningId: t.runId } : {}), ...(t.wroteAt ? { runningSince: t.wroteAt } : {}) } : {}) };
   }
-  async replies(id: string): Promise<PastReply[]> { this.fresh(); return this.row(id).transcript.replies().map((r) => ({ ...r })); }
+  async replies(id: string): Promise<PastReply[]> {
+    this.fresh();
+    const { transcript } = this.row(id);
+    // The cache keeps only the latest reply, so the first ask reads this one transcript whole, and judges it again.
+    if (transcript.partial) { transcript.whole(); this.scan(); }
+    return this.row(id).transcript.replies().map((r) => ({ ...r }));
+  }
   /** Read from the transcript's start, so it's complete. */
   async firstAsk(id: string): Promise<FirstAsk | null> { this.fresh(); const f = this.row(id).transcript.first; return f ? firstAsk(f.text, f.at, true) : null; }
   async markRead(): Promise<"unsupported"> { return "unsupported"; }
@@ -1155,6 +1183,8 @@ export class ClaudeAdapter implements Adapter {
     for (const watcher of this.watchers.values()) watcher.close(); this.watchers.clear();
     // Finish acceptance bookkeeping; the child itself stays detached and keeps its log descriptors.
     await Promise.allSettled([...this.writes]);
+    if (this.loaded) for (const row of this.rows.values()) this.cache.save(row.transcript, true);
+    this.cache.close();
     this.closed = true; this.loaded = false; this.listeners.clear();
     for (const ask of this.asks.values()) ask.socket.end(); this.asks.clear();
     this.gates.close();

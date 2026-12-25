@@ -1,7 +1,7 @@
 import { openSync, closeSync, readSync, fstatSync } from "node:fs";
 import { homedir } from "node:os";
 import { posix, win32 } from "node:path";
-import type { Checks, ItemStatus, PastReply } from "../contract.ts";
+import type { Checks, ItemStatus, PastReply, ReplyRef } from "../contract.ts";
 import { checksIn, fold, receipts, stepsOf, type OwnChecks, type Places, type Ran, type Step } from "../checks.ts";
 import { iso, knownVersion } from "./registry.ts";
 import { limited } from "../work.ts";
@@ -154,7 +154,14 @@ export class Transcript {
    * plan it edited (Edit, in a `plans` folder); an edit elsewhere (a README's typo) isn't a document it means for you.
    */
   writtenDocs: string[] = [];
-  private past = new Map<string, PastReply>();
+  private past = new Map<string, PastReply | ReplyRef>();
+  /** Restored (`restore`): the older replies' text and the prompts are still only in the transcript (`whole`). */
+  partial = false;
+  /**
+   * The working folder after the part of a long transcript that decides whether it's listed (adapter.ts `HEAD_BYTES`), so
+   * a restored one is judged by the same folder as one read from its start; undefined for one shorter than that.
+   */
+  head: string | null | undefined = undefined;
   /**
    * Tests passed or failed (docs/launch/engine.md §11 stage 3.10): the current run's checks and edits in order (from its
    * Bash commands' exit codes, `checks.ts`), the Bash and edit calls still waiting for their results (only what they
@@ -169,8 +176,34 @@ export class Transcript {
   private calls = new Map<string, Ran | "edit">();
   private ran = new Map<string, Checks>();
   private readonly log: ((s: string) => void) | undefined;
-  private readonly own: OwnChecks;
+  readonly own: OwnChecks;
   constructor(path: string, log?: (s: string) => void, own: OwnChecks = {}) { this.path = path; this.log = log; this.own = own; }
+
+  /** How far the file is parsed: up to its last complete line, or into one being dropped. */
+  get parsed(): number { return this.dropping ? this.offset : this.offset - this.tail.length; }
+  /**
+   * Its state, for another process to read on from `parsed` (cache.ts): everything but an unfinished last line, which is
+   * read again, and of the replies, only the latest one's text. The older ones' and every finished run's prompt stay in
+   * the transcript, so they aren't kept in a second place.
+   */
+  save(): object {
+    const latest = this.reply;
+    const { path: _path, log: _log, own: _own, tail: _tail, past, ran, calls, ...rest } = this;
+    return { ...rest, offset: this.parsed, partial: true, prompt: null, calls: [...calls],
+      past: [...past].map(([key, r]) => [key, { runId: r.runId, messageId: r.messageId, at: r.at, ...(r === latest ? { text: latest.text, prompt: null } : {}) }]),
+      ran: [...ran].filter(([key]) => past.get(key) === latest) };
+  }
+  static restore(path: string, state: any, log?: (s: string) => void, own: OwnChecks = {}): Transcript {
+    const { past, ran, calls, ...rest } = state;
+    return Object.assign(new Transcript(path, log, own), rest, { past: new Map(past), ran: new Map(ran), calls: new Map(calls) });
+  }
+  /** Reads a restored transcript from its start, for what `save` left out. One that's gone stays as it was. */
+  whole(): void {
+    if (!this.partial) return;
+    const whole = new Transcript(this.path, this.log, this.own);
+    whole.read();
+    if (whole.offset) Object.assign(this, whole, { head: this.head });
+  }
 
   /** Reads what's new since the last read; with `limit`, stops once that many bytes of the file have been read. */
   read(limit = Infinity): void {
@@ -358,6 +391,11 @@ export class Transcript {
   get soFar(): Checks | undefined { return receipts(this.steps, this.tested); }
   /** The checks of the run `reply` ended, if it ran any. */
   checksOf(reply: Pick<PastReply, "runId" | "messageId">): Checks | undefined { return this.ran.get(reply.runId ?? reply.messageId); }
-  replies(): PastReply[] { return [...this.past.values()].sort((a, b) => b.at.localeCompare(a.at)); }
-  get reply(): PastReply | null { return this.replies()[0] ?? null; }
+  private newestFirst() { return [...this.past.values()].sort((a, b) => b.at.localeCompare(a.at)); }
+  replies(): PastReply[] { this.whole(); return this.newestFirst().filter((r) => "text" in r); }
+  get reply(): PastReply | null {
+    const latest = this.newestFirst()[0];
+    // One without its text is the latest again only when a run's reply was replaced by one with an earlier time.
+    return !latest ? null : "text" in latest ? latest : this.replies()[0] ?? null;
+  }
 }
