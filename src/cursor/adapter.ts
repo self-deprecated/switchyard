@@ -2,14 +2,15 @@
 // (chat.ts): `meta.json` for where and when, the transcript for what was said. A chat a Cursor process has open (its
 // `store.db` held by `cursor-agent`, open.ts) can't be reached from outside, so it's listed but not sent to. A chat
 // nothing has open is continued, and new work started, by a detached `cursor-agent -p --resume <id>` of 10 & 2's own,
-// within this computer's ceiling. Settle, snooze and archive are kept here (cursor.db), as Cursor has none.
+// within this computer's ceiling. Settle, snooze and archive are kept here (cursor.db), as Cursor has none. The Cursor
+// editor's own chats are listed too once 10 & 2's hook is installed there (editor.ts), and take words once they're done.
 import { watch, existsSync, readdirSync, statSync, mkdirSync, openSync, closeSync, unlinkSync } from "node:fs";
 import type { FSWatcher } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import type { ChildProcess } from "node:child_process";
 import type { Action, Adapter, CodingModel, FirstAsk, PastReply, Place, Receipt, Report, WorkItem } from "../contract.ts";
-import { allows, ceilingFor, ceilingRefusal, registeredPlaces, visible, withinCeiling } from "../policy.ts";
+import { allows, ceilingFor, ceilingRefusal, registeredPlaces, steers, visible, withinCeiling } from "../policy.ts";
 import type { Policy, RuntimeMode } from "../policy.ts";
 import { Store } from "../claude/store.ts";
 import { pidState, procStart, sessionId } from "../claude/registry.ts";
@@ -20,6 +21,7 @@ import { CursorChat, PROMPT_CHARS } from "./chat.ts";
 import { bucketOf, cursorConfigDir, cursorDataDir } from "./paths.ts";
 import { openChats } from "./open.ts";
 import { chatSettings, createChat, listModels, runArgs } from "./cli.ts";
+import { CursorEditor, cursorHookStatus, type EditorChat } from "./editor.ts";
 
 export type Options = {
   policy: Policy; db: string; stateDir: string; log: (m: string) => void; now?: () => number;
@@ -46,7 +48,11 @@ const OPEN = "It's open in Cursor, which 10 & 2 can't send to yet. Say it there,
 const NO_ASK = "Cursor runs edits without asking when 10 & 2 runs it, so this computer's settings don't allow it. Run `10and2 agents` on this computer and raise the permission ceiling to accept edits or higher (or update `maxRuntimeMode` in connector.json).";
 const MODELS_MS = 6 * 3600_000;
 
-type Row = { chat: CursorChat; cwd: string; open: boolean; item: WorkItem };
+type Row = { chat: CursorChat; editor?: undefined; cwd: string; open: boolean; item: WorkItem } | { chat?: undefined; editor: EditorChat; cwd: string; open: boolean; item: WorkItem };
+const WORKING = "It's still working in Cursor, which takes nothing from 10 & 2 until it's done. Ask again then, or say it there.";
+const UNREACHED = "10 & 2 can't reach that chat in Cursor now. Say something in it there first.";
+/** The replies and asks a chat holds, whichever way it was read. */
+const projectionOf = (r: Row) => (r.editor ?? r.chat).projection;
 
 /** Cursor's own permission settings for a run, from the most a run may have here: `--force` runs every command, `--auto-review` lets Cursor's classifier run safe ones, and its default runs edits in the folder and allowlisted commands. */
 export function modeFlags(mode: RuntimeMode): string[] | null {
@@ -69,6 +75,7 @@ export class CursorAdapter implements Adapter {
   private closing = false;
   private shutdown: Promise<void> | null = null;
   private chats = new Map<string, CursorChat>();
+  private readonly editor: CursorEditor;
   private rows = new Map<string, Row>();
   private roots = new Map<string, string>();
   private keys = new Map<string, string>();
@@ -85,6 +92,7 @@ export class CursorAdapter implements Adapter {
     this.opts = opts; this.now = opts.now ?? Date.now;
     this.configDir = resolve(opts.configDir ?? cursorConfigDir());
     this.dataDir = resolve(opts.dataDir ?? cursorDataDir());
+    this.editor = new CursorEditor(this.dataDir);
     this.store = new Store(opts.db);
   }
   private get chatsDir() { return join(this.configDir, "chats"); }
@@ -115,7 +123,7 @@ export class CursorAdapter implements Adapter {
     }
   }
   get isLoaded(): boolean { return this.loaded; }
-  connected(): boolean { return this.loaded && !this.closed && !this.closing && !!this.opts.policy.cursor && (existsSync(this.chatsDir) || this.roots.size > 0); }
+  connected(): boolean { return this.loaded && !this.closed && !this.closing && !!this.opts.policy.cursor && (existsSync(this.chatsDir) || this.roots.size > 0 || cursorHookStatus(this.dataDir) !== "missing"); }
 
   /** What `cursor-agent models` offers: Cursor's servers say, for the signed-in account. */
   private async readModels(): Promise<void> {
@@ -188,6 +196,11 @@ export class CursorAdapter implements Adapter {
       // Its folder: Cursor rewrites meta.json there as the chat changes, and its WAL comes and goes as it's opened.
       wanted.add(chat.dir);
     }
+    for (const chat of policy.cursor ? this.editor.scan(cutoff) : []) {
+      const row = next.has(chat.id) ? null : this.editorRow(chat);
+      if (row) next.set(chat.id, row);
+    }
+    for (const dir of this.editor.dirs()) if (existsSync(dir)) wanted.add(dir);
     this.rows = next;
     this.roots.clear();
     for (const row of next.values()) {
@@ -200,7 +213,7 @@ export class CursorAdapter implements Adapter {
     }
     const changed: string[] = [];
     for (const [id, row] of next) {
-      const w = row.item, reply = row.chat.projection.replies[0];
+      const w = row.item, reply = projectionOf(row).replies[0];
       const key = JSON.stringify([w.status, w.title, w.settled, w.snoozedUntil, w.lastRunAt, row.open, reply?.messageId]);
       if (this.keys.get(id) !== key) changed.push(id);
       this.keys.set(id, key);
@@ -208,6 +221,18 @@ export class CursorAdapter implements Adapter {
     for (const id of this.keys.keys()) if (!next.has(id)) { changed.push(id); this.keys.delete(id); }
     if (!this.closing) this.watchPaths(wanted);
     if (changed.length) for (const listener of this.listeners) listener(changed, false);
+  }
+  /** A chat of the editor's: open there by nature, and reached only while its hook waits. */
+  private editorRow(chat: EditorChat): Row | null {
+    const cwd = chat.cwd, p = chat.projection, overlay = this.store.overlay(chat.id);
+    if (!cwd || !p.first || overlay.archived || !visible(this.opts.policy, cwd)) return null;
+    const newer = (at: string | null) => !!at && !!p.lastRunAt && p.lastRunAt > at;
+    return { editor: chat, cwd, open: !chat.closed, item: {
+      id: chat.id, title: shortTitle(p.first.text) || `a Cursor chat in ${group(cwd)}`, group: group(cwd), status: chat.busy ? "running" : p.status, updatedAt: chat.updatedAt,
+      settled: !!overlay.settledAt && !newer(overlay.settledAt),
+      snoozedUntil: overlay.snoozedUntil && Date.parse(overlay.snoozedUntil) > this.now() && !newer(overlay.snoozedAt) ? overlay.snoozedUntil : null,
+      parentId: null, pendingQuestion: false, questionId: null, lastRunAt: p.lastRunAt, wroteAt: p.wroteAt, createdAt: chat.createdAt,
+    } };
   }
   private watchPaths(wanted: Set<string>) {
     for (const [path, watcher] of this.watchers) if (!wanted.has(path)) { watcher.close(); this.watchers.delete(path); }
@@ -248,21 +273,23 @@ export class CursorAdapter implements Adapter {
   async report(id: string, purpose?: "setup"): Promise<Report> {
     if (purpose === "setup") {
       // A chat can still be listed from its metadata after the transcript disappears.
-      const { chat, cwd } = this.row(id);
+      const { chat, cwd, editor } = this.row(id);
+      if (editor) { editor.read(); return { text: editor.projection.replies[0]?.text ?? "", question: null }; }
       const fresh = new CursorChat(id, chat.dir);
       fresh.read(this.dataDir, cwd);
       if (!fresh.path) throw new Error("Cursor's transcript couldn't be read.");
       return { text: fresh.projection.replies[0]?.text ?? "", question: null };
     }
     this.fresh();
-    const r = this.row(id), p = r.chat.projection, last = p.replies[0] ?? null;
+    const r = this.row(id), p = projectionOf(r), last = p.replies[0] ?? null;
     return { text: last?.text ?? "", progress: r.item.status === "running" ? p.progress : null, question: null,
       reply: last ? { runId: last.runId, messageId: last.messageId, at: last.at } : null };
   }
-  async replies(id: string): Promise<PastReply[]> { this.fresh(); return this.row(id).chat.projection.replies.map((r) => ({ ...r })); }
+  async replies(id: string): Promise<PastReply[]> { this.fresh(); return projectionOf(this.row(id)).replies.map((r) => ({ ...r })); }
   async firstAsk(id: string): Promise<FirstAsk | null> {
     this.fresh();
     const r = this.row(id);
+    if (r.editor) { const f = r.editor.projection.first; return f ? firstAsk(f.text, f.at, true) : null; }
     return r.chat.first ? firstAsk(r.chat.first, new Date(r.chat.meta!.createdAtMs).toISOString(), true) : null;
   }
   async markRead(): Promise<"unsupported"> { return "unsupported"; }
@@ -292,6 +319,7 @@ export class CursorAdapter implements Adapter {
     return null;
   }
   private stopRefusal(id: string, row: Row): string | null {
+    if (row.editor) return row.item.status === "running" ? "It's open in Cursor, where 10 & 2 can't stop it. Stop it there." : "That chat isn't running right now.";
     const run = this.store.run(id);
     if (run && run.pid !== null && pidState(run.pid, run.procStart) === "verified") return null;
     if (row.item.status !== "running" && row.item.status !== "waiting") return "That chat isn't running right now.";
@@ -299,6 +327,7 @@ export class CursorAdapter implements Adapter {
     return "10 & 2 can't stop that Cursor chat.";
   }
   private followUpRefusal(id: string, row: Row): string | null {
+    if (row.editor) return !steers(this.opts.policy, "cursor") ? "It's open in Cursor, and this computer doesn't let 10 & 2 send to open chats." : row.item.status === "running" ? WORKING : this.editor.reachable(id) ? null : UNREACHED;
     if (this.store.run(id)) return "10 & 2 is already running that chat, or can't yet tell that its last run ended.";
     if (row.open) return OPEN;
     if (!modeFlags(ceilingFor(this.opts.policy, "cursor"))) return NO_ASK;
@@ -326,6 +355,8 @@ export class CursorAdapter implements Adapter {
     }
     if (action.kind === "stop") return this.tracked(this.stopChat(action.itemId, key, digest));
     if (action.kind === "follow_up") {
+      const { editor } = this.rows.get(action.itemId)!;
+      if (editor) return this.tracked(this.tell(editor, action.message, key, digest));
       if (!this.store.begin(key, digest, action.itemId)) return this.repeat(key, digest) ?? { ok: false, error: "10 & 2 is already running that chat." };
       return this.tracked(this.launch(action, key, action.itemId, this.rows.get(action.itemId)!.cwd));
     }
@@ -339,6 +370,15 @@ export class CursorAdapter implements Adapter {
   private async tracked(pending: Promise<Receipt>): Promise<Receipt> {
     this.writes.add(pending);
     try { return await pending; } finally { this.writes.delete(pending); }
+  }
+
+  /** Words to a finished chat in the editor, as its next message. */
+  private async tell(chat: EditorChat, message: string, key: string, digest: string): Promise<Receipt> {
+    if (!this.store.begin(key, digest)) return this.repeat(key, digest) ?? UNKNOWN;
+    const sent = await this.editor.send(chat, message, this.opts.acceptanceTimeoutMs ?? 30_000);
+    const receipt = this.store.finish(key, sent === "ok" ? { ok: true } : sent === "unknown" ? UNKNOWN : { ok: false, error: sent === "unreachable" ? UNREACHED : "That chat has moved on in Cursor. Nothing was sent. Check it before replying." });
+    this.scan();
+    return receipt;
   }
 
   /** Stops a running Cursor chat started by 10 & 2. */

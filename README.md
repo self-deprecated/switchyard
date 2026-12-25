@@ -69,7 +69,9 @@ Subpath exports are for connector integration and can change between minor versi
 version cannot establish compatibility. T3 requires orchestration protocol 2 and
 a compatible local CLI. Standalone requests prefer `t3-running` when available. Set `T3_CLI` to the executable matching the running server
 and, if needed, `T3_URL` to its local origin. Some live sessions require the matching
-Pi or Copilot extension or OpenCode plugin. The compatible extensions ship under
+Pi or Copilot extension or OpenCode plugin. Chats in the Cursor editor
+need the hook in `extensions/cursor` (`installCursorHook`), which keeps a private
+log of them under `~/.cursor/10and2`. The compatible extensions ship under
 their existing 10and2 filenames to avoid installing two competing listeners.
 Switchyard does not install hooks or extensions automatically.
 
