@@ -2,7 +2,7 @@
 // (fixtures/acp/agent.mjs) continuing and starting sessions through the detached runner, and what a launch sets.
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, truncateSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -70,6 +70,41 @@ test("a Gemini session file: its edits, rewinds and patches applied; Gemini's ow
     messages: [{ id: "a", timestamp: at(1), type: "user", content: "Hello" }, { id: "b", timestamp: at(2), type: "gemini", content: "Hi." }] }));
   const o = new GeminiSession(old); o.read();
   assert.equal(o.projection.replies[0]?.text, "Hi.");
+  removeDir(dir);
+});
+
+test("an old-format Gemini file is parsed again only when it changed, or might have", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "gemini-old-")), chats = join(dir, "tmp", "app", "chats"), id = "11111111-0000-4000-8000-000000000000";
+  mkdirSync(chats, { recursive: true }); writeFileSync(join(dir, "tmp", "app", ".project_root"), dir);
+  const path = join(chats, "session-2026-01-01T00-00-11111111.json");
+  const file = (reply: string) => JSON.stringify({ sessionId: id, projectHash: "h", startTime: at(0), lastUpdated: at(2),
+    messages: [{ id: "a", timestamp: at(1), type: "user", content: "Hello" }, { id: "b", timestamp: at(2), type: "gemini", content: reply }] });
+  // An old time, whole seconds: put back below exactly, so only the file's change time tells of the rewrite.
+  const old = new Date(at(0));
+  writeFileSync(path, file("One.")); utimesSync(path, old, old);
+  const real = JSON.parse, parse = t.mock.method(JSON, "parse").mock, source = new GeminiSource({ dir, processes: () => [] });
+  /** The reply a scan finds, and how many times it parsed the file. */
+  const scan = () => { const n = parse.callCount(); return [source.sessions(0, new Set())[0]?.projection.replies[0]?.text, parse.callCount() - n]; };
+  // Just written: a second write could look the same to a coarse clock, so it's read every time.
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  assert.deepEqual(scan(), ["One.", 1]); assert.deepEqual(scan(), ["One.", 1]);
+  now += 60_000;
+  assert.deepEqual(scan(), ["One.", 1]); assert.deepEqual(scan(), ["One.", 0]); assert.deepEqual(scan(), ["One.", 0]);
+  // A setup read is a fresh one, whatever the scans remember.
+  const n = parse.callCount();
+  assert.equal(source.find(id, "setup")?.projection.replies[0]?.text, "One."); assert.equal(parse.callCount() - n, 1);
+  // Rewritten in place, as long as before and with its old time put back.
+  await pause(50); // past the clock tick of the first write
+  writeFileSync(path, file("Two.")); utimesSync(path, old, old);
+  assert.deepEqual(scan(), ["Two.", 1]); assert.deepEqual(scan(), ["Two.", 0]);
+  // Caught half-written: what was read before stays, and it's tried again even while it looks the same.
+  truncateSync(path, 100);
+  assert.deepEqual(scan(), ["Two.", 1]); assert.deepEqual(scan(), ["Two.", 1]);
+  writeFileSync(path, file("Three."));
+  // Rewritten while it's being read: this scan has the words it read, the next one the new ones.
+  parse.mockImplementationOnce((s: string) => { writeFileSync(path, file("Four, and longer.")); return real(s); });
+  assert.deepEqual(scan(), ["Three.", 1]); assert.deepEqual(scan(), ["Four, and longer.", 1]); assert.deepEqual(scan(), ["Four, and longer.", 0]);
   removeDir(dir);
 });
 
