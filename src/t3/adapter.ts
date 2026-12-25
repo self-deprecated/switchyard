@@ -971,6 +971,8 @@ const outputChecks = (items: any[], runId: string, parse: (input: string) => Ran
 
 /** One page of a thread's turn items, and the cursor to the page before it. */
 export type Page = { items: any[]; cursor: string | null };
+/** How many checks' outputs are asked for at once: each is a round trip, and a long run has dozens. */
+const CHECKS_AT_ONCE = 8;
 /** How many of T3's history pages (75 items each) a run's receipts read back at most: about 3,000 items. */
 export const HISTORY_PAGES = 40;
 
@@ -1624,13 +1626,21 @@ export class T3Adapter implements Adapter {
   private async verdictsFor(threadId: string, items: any[], runId: string, parse: CheckReader): Promise<boolean> {
     const own = this.opts.policy?.checks ?? {};
     let all = true;
-    for (const i of outputChecks(items, runId, parse(own))) {
-      if (this.verdicts.has(i.id)) continue;
-      const got = await this.rpc().request<any>(M.getTurnItem, { threadId, itemId: i.id }).catch(() => null);
-      if (!got) { all = false; continue; }
-      const output = typeof got.item?.output === "string" ? got.item.output : "";
-      this.verdicts.set(i.id, outputVerdict(i, own, output));
-      if (this.verdicts.size > 2000) this.verdicts.delete(this.verdicts.keys().next().value!);
+    const unread = outputChecks(items, runId, parse(own)).filter((i) => !this.verdicts.has(i.id));
+    for (let n = 0; n < unread.length; n += CHECKS_AT_ONCE) {
+      const some = unread.slice(n, n + CHECKS_AT_ONCE);
+      const got = await Promise.all(some.map(async (i) => this.rpc().request<any>(M.getTurnItem, { threadId, itemId: i.id }).catch(() => null)));
+      // Kept in the run's order, whichever came first.
+      for (const [k, i] of some.entries()) {
+        if (!got[k]) continue;
+        const output = typeof got[k].item?.output === "string" ? got[k].item.output : "";
+        this.verdicts.set(i.id, outputVerdict(i, own, output));
+        if (this.verdicts.size > 2000) this.verdicts.delete(this.verdicts.keys().next().value!);
+      }
+      const missed = got.filter((g) => !g).length;
+      if (missed) all = false;
+      // A connection lost with more than its last check to read ends the report: those before it are kept for the next.
+      if (missed > 1) this.rpc();
     }
     return all;
   }

@@ -1827,6 +1827,47 @@ test("receipts: a check that failed after a cd is a failure only when its output
   } finally { await adapter.close(); t3.close(); }
 });
 
+test("receipts: a run's checks are read eight at a time, kept in its order; one that fails is read again alone, and a dropped connection ends the report", async () => {
+  // Each counts once its output is read (its status alone tells no exit). The label tells which came last.
+  const cmd = (ordinal: number, runId: string) => ({ id: `${runId}-${ordinal}`, runId, ordinal, type: "command_execution", input: `${ordinal % 2 ? "npm" : "pnpm"} test`, status: "completed" });
+  const of = (runId: string, n: number) => ({
+    runs: [{ id: runId, ordinal: 2, status: "completed", completedAt: "2026-11-16T09:00:00Z" }], messages: [{ id: "m", role: "assistant", runId, text: "Done.", streaming: false }],
+    turnItems: [{ id: "u", runId: "r0", ordinal: 0, type: "user_message" }, ...Array.from({ length: n }, (_, k) => cmd(k + 1, runId))],
+  });
+  let projection = of("r1", 20), asked: string[] = [], waiting: (() => void)[] = [], most = 0, broken = "r1-3", silent = false;
+  const t3 = await fakeT3({ onRequest: (f, ws) => {
+    if (f.tag === "orchestration.subscribeShell") ws.send(JSON.stringify({ _tag: "Chunk", requestId: f.id, values: [{ kind: "snapshot", snapshot: { projects: [{ id: "p1", title: "api", workspaceRoot: "/work/api" }], threads: [thread("t1")] } }] }));
+    if (f.tag === "orchestration.getThreadProjection") exit(ws, f.id, projection);
+    if (f.tag !== "orchestration.getTurnItem") return;
+    const id = f.payload.itemId;
+    asked.push(id);
+    if (silent && Number(id.split("-")[1]) > 8) return void setTimeout(() => ws.terminate(), 20);
+    waiting.push(() => (id === broken ? fail(ws, f.id, "couldn't load it") : exit(ws, f.id, { item: { output: `ℹ tests 1\nℹ fail ${id === "r1-20" ? 1 : 0}\n` } })));
+    most = Math.max(most, waiting.length);
+    // Answered together, newest first, once nothing more is asked.
+    if (waiting.length === 1) setTimeout(() => { for (const answer of waiting.splice(0).reverse()) answer(); }, 20);
+  } });
+  const adapter = new T3Adapter({ baseUrl: t3.base, cli: ["t3"], label: "test", log: () => {}, auth: { issue: async () => ({ token: "good", sessionId: "s", expiresAt: new Date(Date.now() + 86400000).toISOString() }), revoke: async () => {} } });
+  try {
+    await adapter.start();
+    const first = await adapter.report("t1");
+    assert.equal(most, 8);
+    assert.deepEqual(asked, projection.turnItems.slice(1).map((i) => i.id), "each once, in the run's order");
+    assert.deepEqual(first.checks?.tests, { ok: false, runs: 19, failed: 1, label: "pnpm test" }, "the last one failed; the one not read isn't counted");
+    asked = []; broken = "";
+    assert.deepEqual((await adapter.report("t1")).checks?.tests, { ok: false, runs: 20, failed: 1, label: "pnpm test" });
+    assert.deepEqual(asked, ["r1-3"], "only what wasn't read is asked for again");
+
+    projection = of("r2", 10); asked = []; silent = true;
+    await assert.rejects(adapter.report("t1"), /T3 is not connected/);
+    asked = []; silent = false;
+    while (!adapter.connected()) await new Promise((r) => setTimeout(r, 20));
+    // All ten pass, the first beside r1's `pnpm test` still failing, so it isn't counted.
+    assert.deepEqual((await adapter.report("t1")).checks?.tests, { ok: true, runs: 9, failed: 0, label: "pnpm test" });
+    assert.deepEqual(asked, ["r2-9", "r2-10"], "what was read before the drop is kept");
+  } finally { await adapter.close(); t3.close(); }
+});
+
 // The review's finding on 3.10: a long run whose history T3 wouldn't give back said only what the window held, nothing
 // when that was none, which the brain took for "no test ran". It says its checks weren't read (`checksUnread`).
 test("receipts: a long run whose history can't be read says its checks weren't read, not that none ran", async () => {
