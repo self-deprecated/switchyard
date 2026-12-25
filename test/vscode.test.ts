@@ -30,7 +30,7 @@ test("an endpoint is used only when VS Code wrote it, for a host on this compute
   for (const over of [{ schemaVersion: 1 }, { pid: 0 }, { pid: 13 }, { connectionToken: "" }, { type: "other" }, { endpoint: { type: "tcp", host: "10.0.0.5", port: 4000 } }, { endpoint: { type: "tcp", host: "127.0.0.1", port: 0 } }, { endpoint: null }]) assert.equal(parse(over), null, JSON.stringify(over));
   assert.equal(parse({}, "0".repeat(64) + ".json"), null, "not under its own name");
   assert.equal(parseEntry(name, "{"), null);
-  assert.deepEqual(userDataDirs({}, "darwin", "/Users/me"), ["/Users/me/Library/Application Support/Code", "/Users/me/Library/Application Support/Code - Insiders"]);
+  assert.deepEqual(userDataDirs({}, "darwin", "/Users/me"), ["Code", "Code - Insiders"].map((name) => join("/Users/me", "Library", "Application Support", name)));
   assert.deepEqual(userDataDirs({ VSCODE_PORTABLE: "/p" }, "linux", "/home/me"), [join("/p", "user-data")]);
 });
 

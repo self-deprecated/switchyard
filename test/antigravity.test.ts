@@ -79,11 +79,13 @@ function home(t: TestContext, over: Partial<Policy> = {}) {
   const db = new DatabaseSync(join(dir, "conversation_summaries.db"));
   db.exec("CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, title text, workspace_uris text, last_modified_time datetime, status text, step_count integer, parent_conversation_id text)");
   const procs: Proc[] = [];
+  /** Databases a test has open: closed before the folder goes, which Windows won't remove otherwise. */
+  const opened: DatabaseSync[] = [];
   const source = new AntigravitySource({ dir, processes: () => procs, command: [process.execPath, "-e", ""] });
   const policy: Policy = { brain: "wss://brain.invalid/connector", projects: [cwd], actions: ["follow_up", "start_work"], maxRuntimeMode: "full-access",
     claude: false, t3: false, codex: false, opencode: false, pi: false, antigravity: true, steer: true, answer: true, limits: {}, worktreeBase: "HEAD", ...over };
   const adapter = new AcpAdapter({ policy, source, db: join(root, "agy.db"), stateDir: join(root, "state"), readCacheMs: 0, log: () => {} });
-  t.after(async () => { db.close(); await adapter.close(); removeDir(root); });
+  t.after(async () => { for (const d of [db, ...opened]) if (d.isOpen) d.close(); await adapter.close(); removeDir(root); });
   function conversation(records: object[], o: { parent?: string; status?: string; steps?: number; folder?: string } = {}) {
     const id = randomUUID(), logs = join(dir, "brain", id, ".system_generated", "logs");
     mkdirSync(logs, { recursive: true }); writeFileSync(join(logs, "transcript.jsonl"), lines(...records));
@@ -94,11 +96,12 @@ function home(t: TestContext, over: Partial<Policy> = {}) {
   /** Something has it open: its database, with its newest step's status, and the file SQLite keeps meanwhile. */
   function hold(id: string, status = 3) {
     const file = join(dir, "conversations", `${id}.db`), held = new DatabaseSync(file);
+    opened.push(held);
     held.exec("PRAGMA journal_mode=WAL; CREATE TABLE steps (idx integer, status integer)");
     held.prepare("INSERT INTO steps VALUES(1, ?)").run(status);
     return { wal: `${file}-wal`, release: () => held.close() };
   }
-  return { dir, cwd, root, source, adapter, conversation, hold, procs };
+  return { dir, cwd, root, source, adapter, conversation, hold, procs, opened };
 }
 const agy: Proc = { pid: 999_999, args: ["agy"], cwd: null, startMs: 0 };
 
@@ -137,7 +140,7 @@ test("while agy holds its list locked, conversations are as last read, and a set
   const h = home(t), id = h.conversation([user(0, "Fix it"), says(1, "Fixed.")]);
   await h.adapter.start();
   const agyDb = new DatabaseSync(join(h.dir, "conversation_summaries.db"));
-  t.after(() => agyDb.close());
+  h.opened.push(agyDb);
   agyDb.exec("BEGIN EXCLUSIVE");
   assert.equal(h.source.find(id)?.id, id);
   assert.equal((await h.adapter.list()).length, 1);
@@ -149,8 +152,7 @@ test("while agy holds its list locked, conversations are as last read, and a set
 test("a permission it waits on is read out and can't be answered from here", async (t) => {
   const h = home(t), id = h.conversation([user(0, "Ship it"), says(1, "", ["run_command", { toolSummary: "Deploy the site" }])], { status: "CASCADE_RUN_STATUS_RUNNING" });
   h.procs.push(agy);
-  const held = h.hold(id, 9);
-  t.after(held.release);
+  h.hold(id, 9);
   await h.adapter.start();
   const [item] = await h.adapter.list();
   assert.equal(item?.status, "waiting"); assert.equal(item?.pendingQuestion, true);
