@@ -690,17 +690,21 @@ const HISTORY_RETRY_MS = 60_000;
 const REPLIES_BYTES = 4 << 20;
 
 /** Every finished run's reply in a thread's projection, newest first. */
-function pastReplies(p: any): PastReply[] {
+export function pastReplies(p: any): PastReply[] {
   const messages: any[] = p.messages ?? [];
+  // Looked up by run and by id, not searched for each run: a long thread has thousands of both.
+  const byRun = Map.groupBy(messages, (m) => m.runId), byId = Map.groupBy(messages, (m) => m.id);
   const out: PastReply[] = [];
   // A run the user rolled back isn't in T3's thread any more (its window leaves it out), though the whole snapshot keeps it.
   for (const run of (p.runs ?? []).filter((r: any) => FINISHED.has(r.status) && r.status !== "rolled_back")) {
-    const said = messages.filter((m) => m.runId === run.id && m.role === "assistant" && !m.streaming && m.text?.trim());
-    const last = said.at(-1);
-    const ref = last ? replyRef(last, p.runs, messages) : null;
+    const own = byRun.get(run.id) ?? [];
+    const last = own.findLast((m) => m.role === "assistant" && !m.streaming && m.text?.trim());
+    // The run's own messages, and the one it names as its start, which may be filed under another run or none.
+    const near = run.userMessageId ? [...(byId.get(run.userMessageId) ?? []), ...own] : own;
+    const ref = last ? replyRef(last, [run], near) : null;
     if (!ref) continue;
     // The agent's own note isn't anything the user asked: not read as what they asked, nor matched as their words.
-    out.push({ ...ref, text: last.text, prompt: ref.byAgent ? null : startedBy(run, messages)?.text?.trim() || null });
+    out.push({ ...ref, text: last.text, prompt: ref.byAgent ? null : startedBy(run, near)?.text?.trim() || null });
   }
   return out.sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
 }
