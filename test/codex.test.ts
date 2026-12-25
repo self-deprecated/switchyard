@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -612,6 +613,56 @@ test("a thread that changes while the first load runs is read as it is then", as
   await until(async () => (await adapter.report(last)).text === "Changed midway.");
   assert.equal((await adapter.list()).find((i) => i.id === last)!.status, "completed");
   void fake;
+});
+
+test("a burst of notifications makes the rows again a few times, not once each, and reads what's settled in one query a time", async (t) => {
+  const ids: string[] = [];
+  const { fake, adapter } = await setup(t, { before: (fake, cwd) => { for (let i = 0; i < 20; i++) ids.push(fake.thread(cwd, { status: { type: "idle" } }).id); } });
+  const told = new Set<string>();
+  adapter.watch((changed) => { for (const id of changed) told.add(id); });
+  let queries = 0;
+  const prepare = DatabaseSync.prototype.prepare;
+  t.after(() => { DatabaseSync.prototype.prepare = prepare; });
+  DatabaseSync.prototype.prepare = function (...args) { if (args[0].includes("claude_overlay")) queries++; return prepare.apply(this, args); };
+  for (const id of ids) { fake.begin(id, "Go"); fake.finish(id, `Done ${id}.`); }
+  await until(() => ids.every((id) => told.has(id)));
+  await until(async () => (await adapter.list()).every((i) => i.status === "completed"));
+  // 40 notifications about 20 threads: one query each for every one was 800. How many arrive together is the system's.
+  assert.ok(queries < 40, `${queries} queries`);
+});
+
+test("rows read straight after a notification are never the ones before it, and a wait on the user is told at once", async (t) => {
+  let busy = "", gone = "", asks = "";
+  const { adapter } = await setup(t, { before: (fake, cwd) => {
+    [busy, gone, asks] = [0, 1, 2].map(() => fake.thread(cwd, { status: { type: "idle" } }).id) as [string, string, string];
+  } });
+  const seen: { ids: string[]; urgent: boolean }[] = [];
+  adapter.watch((ids, urgent) => seen.push({ ids, urgent }));
+  // As the connection hands them over, so that nothing else runs in between.
+  const notify = (method: string, params: object) => (adapter as any).onNotification(method, params);
+  const status = (threadId: string, type: string, activeFlags: string[] = []) => notify("thread/status/changed", { threadId, status: { type, activeFlags } });
+
+  assert.notEqual(adapter.workFolder("follow_up", gone), null);
+  notify("thread/archived", { threadId: gone });
+  assert.equal(adapter.workFolder("follow_up", gone), null);
+
+  status(busy, "active");
+  const stop = adapter.check({ kind: "stop", itemId: busy }), list = adapter.list();
+  assert.equal(await stop, null, "it runs, so it can be stopped");
+  assert.equal((await list).find((i) => i.id === busy)!.status, "running");
+  status(busy, "systemError");
+  assert.match(adapter.refusals()[busy]!.follow_up!, /hit an error/);
+
+  seen.length = 0;
+  status(asks, "active", ["waitingOnUserInput"]);
+  assert.deepEqual(seen, [{ ids: [asks], urgent: true }], "told before anything else runs");
+
+  // What's due when it closes is still told, as it was when each notification was told by itself.
+  seen.length = 0;
+  notify("thread/name/updated", { threadId: busy, threadName: "Renamed" });
+  assert.deepEqual(seen, []);
+  await adapter.close();
+  assert.deepEqual(seen, [{ ids: [busy], urgent: false }]);
 });
 
 test("with no daemon (and starting one off), it isn't connected and refuses in words", async (t) => {

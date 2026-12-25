@@ -14,9 +14,9 @@ import { basename, isAbsolute, join, resolve } from "node:path";
 import { Duplex } from "node:stream";
 import type { Action, ActionKind, Adapter, Checks, FirstAsk, ItemStatus, CodingModel, PastReply, Place, Receipt, Report, WorkItem } from "../contract.ts";
 import { checksIn, receipts, stepsOf, Tested, type OwnChecks, type Step } from "../checks.ts";
-import { allows, answers, ceilingFor, ceilingRefusal, registeredPlaces, RUNTIME_MODES, steers, visible, withinCeiling } from "../policy.ts";
-import type { Policy, RuntimeMode } from "../policy.ts";
-import { Store } from "../claude/store.ts";
+import { allows, answers, ceilingFor, ceilingRefusal, registeredPlaces, RUNTIME_MODES, steers, viewCheck, visible, withinCeiling } from "../policy.ts";
+import type { Policy, ProjectCheck, RuntimeMode } from "../policy.ts";
+import { NO_OVERLAY, Store } from "../claude/store.ts";
 import { t3Cwd } from "../claude/transcript.ts";
 import { titleFrom } from "../t3/adapter.ts";
 import type { ThreadDocContext } from "../documents.ts";
@@ -277,8 +277,11 @@ export class CodexAdapter implements Adapter {
   private readonly held = new Map<string, Held>();
   /** Threads this connection subscribed to (`thread/resume`), and why: a question to watch, or a write. */
   private readonly subscribed = new Map<string, Set<string>>();
-  private rows = new Map<string, Row>();
-  private readonly roots = new Map<string, string>();
+  /** What the last rebuild made of the threads. Read through `rows` and `roots`, which first do one that's due. */
+  private readonly built = { rows: new Map<string, Row>(), roots: new Map<string, string>() };
+  private due: NodeJS.Immediate | null = null;
+  private get rows() { this.flush(); return this.built.rows; }
+  private get roots() { this.flush(); return this.built.roots; }
   private readonly keys = new Map<string, string>();
   private readonly questions = new Map<string, string | null>();
   private readonly listeners = new Set<(ids: string[], urgent: boolean) => void>();
@@ -561,21 +564,32 @@ export class CodexAdapter implements Adapter {
   }
 
   /** Whether a thread is the user's own Codex work that Driver lists: not T3 Code's, not an internal one, in a visible folder. */
-  private listed(t: Thread): boolean {
+  private listed(t: Thread, seen: ProjectCheck = visible): boolean {
     if (!this.opts.policy.codex || t.ephemeral || !t.cwd || typeof t.id !== "string") return false;
     if (t.threadSource === "thread_title" || t.parentThreadId) return false;
     if (typeof t.source === "object" && t.source !== null && ("subAgent" in t.source || "subagent" in t.source)) return false;
     // T3 Code runs its own app-server, so its threads carry its name as originator; its worktrees are under ~/.t3 or
     // a workspace's t3-* folders. T3's adapter lists those.
     if (/^t3\b/i.test(t.originator ?? "") || t3Cwd(t.cwd)) return false;
-    return visible(this.opts.policy, t.cwd);
+    return seen(this.opts.policy, t.cwd);
   }
   private waitingFlag(t: Thread): string | null {
     const flags = t.status.type === "active" ? t.status.activeFlags ?? [] : [];
     return flags.includes("waitingOnUserInput") ? "question" : flags.includes("waitingOnApproval") ? "approval" : null;
   }
 
+  /**
+   * The rows made again once this turn of the event loop has taken in everything that arrived with it: each rebuild goes
+   * through every thread, so a burst of notifications would otherwise hold the loop for one apiece.
+   */
+  private soon() { if (!this.closed) this.due ??= setImmediate(() => this.flush()); }
+  /** A rebuild that's due, done now. As in a notification's own handler (rpc.ts), its failure leaves the last rows. */
+  private flush() {
+    if (!this.due) return;
+    try { this.recompute(); } catch (e) { this.opts.log(`codex: couldn't update the threads (${(e as Error).message})`); }
+  }
   private recompute(connectionChanged = false) {
+    if (this.due) { clearImmediate(this.due); this.due = null; }
     if (this.closed) return;
     const cutoff = (this.now() - (this.opts.days ?? 14) * 86_400_000) / 1000;
     // Active subagents keep their ancestor thread running even when the parent's own turn is idle.
@@ -593,13 +607,16 @@ export class CodexAdapter implements Adapter {
         cur = p ? parentOf(p) : null;
       }
     }
-    const next = new Map<string, Row>();
+    // Many threads share a folder: each is looked up once a rebuild, and nothing is kept for the next.
+    const next = new Map<string, Row>(), seen = viewCheck(this.opts.policy), groups = new Map<string, string>(), overlays = this.store.overlays();
     for (const t of this.threads.values()) {
-      if (!this.listed(t)) continue;
+      if (!this.listed(t, seen)) continue;
       const subagents = activeSubagents.get(t.id) ?? [];
       if (t.status.type === "notLoaded" && !subagents.length && t.updatedAt < cutoff) continue;
-      const overlay = this.store.overlay(t.id);
+      const overlay = overlays.get(t.id) ?? NO_OVERLAY;
       if (overlay.archived) continue;
+      let project = groups.get(t.cwd);
+      if (project === undefined) groups.set(t.cwd, project = group(t.cwd));
       const turns = this.turns.get(t.id)?.turns ?? [];
       const finished = turns.find((x) => x.status !== "inProgress");
       const lastRunAt = iso(finished?.completedAt ?? null);
@@ -612,7 +629,7 @@ export class CodexAdapter implements Adapter {
       const newer = (at: string | null) => !!at && !!lastRunAt && lastRunAt > at;
       const wrote = turns.flatMap((x) => x.items.filter((i) => i.type === "userMessage").map((i) => i.startedAtMs ?? 0)).sort((a, b) => b - a)[0];
       const item: WorkItem = {
-        id: t.id, title: t.name?.trim() || (t.preview?.trim() ? titleFrom(t.preview) : `a Codex session in ${group(t.cwd)}`), group: group(t.cwd),
+        id: t.id, title: t.name?.trim() || (t.preview?.trim() ? titleFrom(t.preview) : `a Codex session in ${project}`), group: project,
         status, updatedAt: iso(t.updatedAt) ?? new Date(this.now()).toISOString(),
         settled: !!overlay.settledAt && !newer(overlay.settledAt), settledAt: overlay.settledAt,
         snoozedUntil: overlay.snoozedUntil && Date.parse(overlay.snoozedUntil) > this.now() && !pending && !newer(overlay.snoozedAt) ? overlay.snoozedUntil : null,
@@ -622,8 +639,8 @@ export class CodexAdapter implements Adapter {
       };
       next.set(t.id, { thread: t, item, turns, subagents });
     }
-    this.rows = next;
-    this.refreshPlaces();
+    this.built.rows = next;
+    this.refreshPlaces(seen);
     const changed: string[] = []; let urgent = false;
     for (const [id, row] of next) {
       const w = row.item, reply = this.lastReply(row.turns);
@@ -669,20 +686,21 @@ export class CodexAdapter implements Adapter {
   }
   /** A project folder as a place's key: on Windows a folder is the same whatever its case (Codex lower-cases those it trusts). */
   private placeKey(root: string) { return this.platform === "win32" ? root.toLowerCase() : root; }
-  private refreshPlaces() {
-    this.roots.clear();
+  private refreshPlaces(seen: ProjectCheck) {
+    const { rows, roots } = this.built;
+    roots.clear();
     if (!allows(this.opts.policy, "start_work", "codex")) return;
     // Threads' folders first, so a place is named as the user spelled it rather than as Codex's trust list keeps it.
-    for (const cwd of [...[...this.rows.values()].map((r) => r.thread.cwd), ...this.trustedFolders()]) {
+    for (const cwd of new Set([...[...rows.values()].map((r) => r.thread.cwd), ...this.trustedFolders()])) {
       const root = gitRoot(cwd);
-      if (!root || !visible(this.opts.policy, root) || t3Cwd(root)) continue;
+      if (!root || !seen(this.opts.policy, root) || t3Cwd(root)) continue;
       const id = hash(this.placeKey(root)).slice(0, 12);
-      if (!this.roots.has(id)) this.roots.set(id, root);
+      if (!roots.has(id)) roots.set(id, root);
     }
     for (const root of registeredPlaces(this.opts.policy)) {
       if (t3Cwd(root)) continue;
       const id = hash(this.placeKey(root)).slice(0, 12);
-      if (!this.roots.has(id)) this.roots.set(id, root);
+      if (!roots.has(id)) roots.set(id, root);
     }
   }
   /** Where a process 10 & 2 starts for this would work: new work's project, or any session's folder, since every turn runs in Codex's daemon, which this connector may have started (local.ts). */
@@ -847,7 +865,7 @@ export class CodexAdapter implements Adapter {
         if (p?.thread?.id) {
           this.threads.set(p.thread.id, p.thread);
           if (!p.thread.ephemeral) this.touch(p.thread.id);
-          if (parentOf(p.thread) && p.thread.status?.type === "active") this.recompute();
+          if (parentOf(p.thread) && p.thread.status?.type === "active") this.soon();
         }
         return;
       case "thread/status/changed": {
@@ -855,7 +873,7 @@ export class CodexAdapter implements Adapter {
         if (!t || !p.status) { if (id && p.status?.type !== "notLoaded") void this.refresh(); return; }
         if (t.ephemeral) {
           this.threads.set(id!, { ...t, status: p.status });
-          if (parentOf(t)) this.recompute();
+          if (parentOf(t)) this.soon();
           return;
         }
         const was = this.waitingFlag(t);
@@ -870,21 +888,22 @@ export class CodexAdapter implements Adapter {
           if (was) void this.release(id!, "question");
         }
         this.touch(id!);
-        this.recompute();
+        // Waiting on the user is told at once; the rest with whatever else arrived.
+        if (now && now !== was) this.recompute(); else this.soon();
         return;
       }
       case "thread/name/updated":
-        if (id && this.threads.has(id)) { this.threads.set(id, { ...this.threads.get(id)!, name: p.threadName ?? null }); this.recompute(); }
+        if (id && this.threads.has(id)) { this.threads.set(id, { ...this.threads.get(id)!, name: p.threadName ?? null }); this.soon(); }
         return;
       case "thread/archived":
-        if (id) { this.threads.delete(id); this.held.delete(id); this.tested.forget(id); this.recompute(); }
+        if (id) { this.threads.delete(id); this.held.delete(id); this.tested.forget(id); this.soon(); }
         return;
       case "thread/unarchived":
         void this.refresh();
         return;
       case "serverRequest/resolved": {
         const h = id ? this.held.get(id) : undefined;
-        if (h && h.id === p.requestId && h.rpc === this.rpc) { this.held.delete(id!); this.resolved.get(id!)?.(); this.recompute(); }
+        if (h && h.id === p.requestId && h.rpc === this.rpc) { this.held.delete(id!); this.resolved.get(id!)?.(); this.soon(); }
         return;
       }
       case "turn/completed": case "turn/started":
@@ -1224,6 +1243,7 @@ export class CodexAdapter implements Adapter {
   async close(): Promise<void> {
     if (this.closed) return;
     await Promise.allSettled([...this.writes]);
+    this.flush();
     this.closed = true; this.loaded = false;
     if (this.retryTimer) clearTimeout(this.retryTimer);
     if (this.refreshTimer) clearInterval(this.refreshTimer);
