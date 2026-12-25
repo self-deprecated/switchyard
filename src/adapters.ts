@@ -32,6 +32,11 @@ export type AdapterOptions = {
   log: (message: string) => void;
   extra?: LocalAdapter[];
   entryScript?: string;
+  /**
+   * The one session a one-shot read is for, by its agent's own id: the others are left unread where they can be, so
+   * they're missing or half told. Never for a list or a send. T3 Code and VS Code read as they always do.
+   */
+  only?: string;
   hooks?: { path?: string; configDir: string };
   onHolds?: (agent: "t3" | "claude", held: HeldSummary[]) => void;
   onUnheld?: () => void;
@@ -42,7 +47,7 @@ export function createAdapters(opts: AdapterOptions) {
   const { directory, policy, ledger, log } = opts;
   const entryScript = opts.entryScript ?? join(import.meta.dirname, import.meta.url.endsWith(".ts") ? "cli.ts" : "cli.js");
   const settings = (name: string) => ({
-    policy, log, db: join(directory, name + ".db"), stateDir: join(directory, name),
+    policy, log, only: opts.only, db: join(directory, name + ".db"), stateDir: join(directory, name),
   });
   const t3 = policy.t3 ? new T3Adapter({
     ...(process.env.T3_URL ? { baseUrl: process.env.T3_URL } : {}), cli: [opts.t3Cli ?? process.env.T3_CLI ?? "t3"],

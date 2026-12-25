@@ -35,6 +35,8 @@ export type Options = {
   configDir?: string;
   /** How OpenCode is run: `opencode` on PATH, or a program and its first arguments (tests). */
   opencodeCommand?: string[];
+  /** A one-shot read's session: no other's messages are read (adapters.ts `AdapterOptions`). */
+  only?: string;
   now?: () => number;
   /** How long inactive sessions remain in the briefing. Ones a process is running are always included. */
   days?: number;
@@ -290,7 +292,7 @@ export class OpenCodeAdapter implements Adapter {
         const v2 = v2Only(db);
         if (!v2) ancestors = childAncestors(db, liveIds);
         const rootIds = [...new Set([...liveIds, ...[...ancestors.values()].map((a) => a.rootId)])];
-        const found = v2 ? driverSessions(db, cutoff, liveIds, (id) => this.store.startedByDriver(id)) : sessions(db, cutoff, rootIds);
+        const found = v2 ? driverSessions(db, cutoff, liveIds, (id) => this.store.startedByDriver(id), this.opts.only) : sessions(db, cutoff, rootIds, this.opts.only);
         for (const s of found) {
           const cached = this.cache.get(s.id);
           if (cached?.signature === s.signature) {

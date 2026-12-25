@@ -48,8 +48,8 @@ export interface Source {
   readonly worktrees: string;
   /** Folders whose changes mean the sessions should be read again. */
   dirs(): string[];
-  /** Sessions changed since `sinceMs`, and those in `also` whenever they changed. */
-  sessions(sinceMs: number, also: Set<string>): Found[];
+  /** Sessions changed since `sinceMs`, and those in `also` whenever they changed. With `only`, others may be left out. */
+  sessions(sinceMs: number, also: Set<string>, only?: string): Found[];
   /** One session, wherever it is (new work's, once the agent has named it). */
   find(id: string, purpose?: "setup"): Found | null;
   /** Which of these are open in the agent itself now (a terminal, an editor), apart from Driver's own runs (`own` pids). */
@@ -78,6 +78,8 @@ export type Reach = { status: "idle" | "busy" | "waiting"; questions: Question[]
 
 export type Options = {
   policy: Policy; source: Source; db: string; stateDir: string; log: (m: string) => void; now?: () => number;
+  /** A one-shot read's session: `Source.sessions` is asked for no other (adapters.ts `AdapterOptions`). */
+  only?: string;
   /** How long inactive sessions remain in the briefing. Open ones are always included. */
   days?: number;
   acceptanceTimeoutMs?: number;
@@ -218,7 +220,7 @@ export class AcpAdapter implements Adapter {
     for (const run of runs) if (run.pid && pidState(run.pid, run.procStart) === "dead") { this.ran(run.sessionId, this.now()); this.store.ended(run.sessionId, run.pid); }
     const running = new Map(this.store.runs().filter((r) => r.pid).map((r) => [r.sessionId, r.pid!]));
     const cutoff = this.now() - (this.opts.days ?? 14) * 86_400_000;
-    const found = this.source.sessions(cutoff, new Set(running.keys())).filter((f) => f.started && visible(policy, f.cwd));
+    const found = this.source.sessions(cutoff, new Set(running.keys()), this.opts.only).filter((f) => f.started && visible(policy, f.cwd));
     const open = this.source.open(found, new Set(running.values()));
     const lives = this.source.live?.() ?? new Map<string, Reach>();
     const next = new Map<string, Row>();

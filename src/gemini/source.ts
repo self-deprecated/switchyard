@@ -37,6 +37,8 @@ export class GeminiSource implements Source {
   readonly dir: string;
   private readonly readers = new Map<string, GeminiSession>();
   private readonly roots = new Map<string, string>();
+  /** No file named for `only` held it: every file is read, as without it. */
+  private wide = false;
   private readonly procs: (match: (args: string[]) => boolean) => Proc[];
 
   constructor(opts: { dir?: string; command?: string[]; processes?: (match: (args: string[]) => boolean) => Proc[] } = {}) {
@@ -80,7 +82,7 @@ export class GeminiSource implements Source {
       started: s.started, question: null, userCount: s.userCount, says: (w, after) => session.says(w, after) };
   }
 
-  sessions(sinceMs: number, also: Set<string>): Found[] {
+  sessions(sinceMs: number, also: Set<string>, only?: string): Found[] {
     const out = new Map<string, Found>(), seen = new Set<string>();
     let folders: string[] = [];
     try { folders = readdirSync(this.tmp); } catch { return []; }
@@ -93,12 +95,15 @@ export class GeminiSource implements Source {
         const path = join(this.tmp, folder, "chats", f);
         // `session-<time>-<first 8 of the id>.jsonl`: one Driver runs is read whatever its age.
         const prefix = /-([0-9a-f]{8})\.jsonl?$/.exec(f)?.[1];
+        // Only part of the id: enough to say it's another session's, and one it fits is known by the id inside.
+        if (only && !this.wide && prefix && !only.startsWith(prefix)) continue;
         try { if (statSync(path).mtimeMs < sinceMs && ![...also].some((id) => id.startsWith(prefix ?? "-"))) continue; } catch { continue; }
         seen.add(path);
         const found = this.read(path, root);
         if (found && (!out.has(found.id) || out.get(found.id)!.mtimeMs < found.mtimeMs)) out.set(found.id, found);
       }
     }
+    if (only && !this.wide && !out.has(only)) { this.wide = true; return this.sessions(sinceMs, also, only); }
     // Deleted, or too old to list by now: read again from the start if it's ever needed.
     for (const path of this.readers.keys()) if (!seen.has(path)) this.readers.delete(path);
     return [...out.values()];

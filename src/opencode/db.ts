@@ -75,12 +75,12 @@ export function withDb<T>(path: string, read: (db: DatabaseSync) => T): T {
   try { db.exec("PRAGMA busy_timeout=2000"); return read(db); } finally { db.close(); }
 }
 
-/** Top-level, unarchived sessions changed since `since`, plus any in `also` (ones a process says it's running). */
-export function sessions(db: DatabaseSync, since: number, also: string[] = []): SessionRow[] {
+/** Top-level, unarchived sessions changed since `since`, plus any in `also` (ones a process says it's running). With `only`, that one at most. */
+export function sessions(db: DatabaseSync, since: number, also: string[] = [], only: string | null = null): SessionRow[] {
   const rows = db.prepare(`SELECT s.id, s.project_id, s.directory, s.title, s.agent, s.permission, s.time_created, s.time_updated, s.version,
       (SELECT max(time_updated) FROM message m WHERE m.session_id = s.id) AS m, (SELECT max(time_updated) FROM part p WHERE p.session_id = s.id) AS p
     FROM session s WHERE s.parent_id IS NULL AND s.time_archived IS NULL AND (s.time_updated >= ? OR s.id IN (SELECT value FROM json_each(?)))
-    ORDER BY s.time_updated DESC`).all(since, JSON.stringify(also)) as any[];
+      AND (? IS NULL OR s.id = ?) ORDER BY s.time_updated DESC`).all(since, JSON.stringify(also), only, only) as any[];
   return rows.map((r) => {
     const permission = json(r.permission);
     return { id: r.id, projectId: r.project_id, directory: fromStorage(r.directory), title: r.title ?? "", agent: r.agent ?? null,

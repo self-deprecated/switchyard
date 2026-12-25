@@ -25,6 +25,8 @@ import { CursorEditor, cursorHookStatus, type EditorChat } from "./editor.ts";
 
 export type Options = {
   policy: Policy; db: string; stateDir: string; log: (m: string) => void; now?: () => number;
+  /** A one-shot read's session: no other chat is read (adapters.ts `AdapterOptions`). */
+  only?: string;
   /** Cursor's config folder (chats) and data folder (transcripts); both ~/.cursor unless moved. */
   configDir?: string;
   dataDir?: string;
@@ -146,7 +148,7 @@ export class CursorAdapter implements Adapter {
     this.scannedAt = Date.now();
     const policy = this.opts.policy;
     for (const run of this.store.runs()) if (run.pid && pidState(run.pid, run.procStart) === "dead") this.store.ended(run.sessionId, run.pid);
-    const open = (this.opts.openChats ?? openChats)(this.chatsDir);
+    const open = this.opts.openChats?.(this.chatsDir) ?? openChats(this.chatsDir, undefined, this.opts.only);
     const cutoff = this.now() - (this.opts.days ?? 14) * 86_400_000;
     const wanted = new Set<string>([this.configDir, this.chatsDir]);
     const seen = new Set<string>();
@@ -158,7 +160,7 @@ export class CursorAdapter implements Adapter {
       try { ids = readdirSync(bucket); } catch { continue; }
       wanted.add(bucket);
       for (const id of ids) {
-        if (!sessionId(id)) continue;
+        if (!sessionId(id) || (this.opts.only && id !== this.opts.only)) continue;
         const dir = join(bucket, id);
         const ours = !!this.store.run(id);
         try { if (statSync(join(dir, "meta.json")).mtimeMs < cutoff && !open.has(id) && !ours) continue; } catch { if (!ours) continue; }
@@ -196,7 +198,7 @@ export class CursorAdapter implements Adapter {
       // Its folder: Cursor rewrites meta.json there as the chat changes, and its WAL comes and goes as it's opened.
       wanted.add(chat.dir);
     }
-    for (const chat of policy.cursor ? this.editor.scan(cutoff) : []) {
+    for (const chat of policy.cursor ? this.editor.scan(cutoff, this.opts.only) : []) {
       const row = next.has(chat.id) ? null : this.editorRow(chat);
       if (row) next.set(chat.id, row);
     }
