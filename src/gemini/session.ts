@@ -5,7 +5,7 @@
 // the metadata (`summary`, the session's title, among others), `{"$patch": {id | updates, removeIds, orderIds}}` changes
 // messages, `{"$rewindTo": id}` drops that message and everything after it. Releases before JSON lines wrote one JSON
 // object, `session-….json`, with the metadata and a `messages` list; that's read too.
-import { readFileSync, statSync } from "node:fs";
+import { readFileSync, statSync, type BigIntStats } from "node:fs";
 import { iso, JsonLines, project, type Msg, type Projection } from "../acp/session.ts";
 
 /** A message's text: a string, or its parts' text joined. */
@@ -33,6 +33,8 @@ export class GeminiSession {
   private meta: Partial<Record<typeof META[number], unknown>> = {};
   private messages = new Map<string, Kept>();
   private cached: { asks: string[]; projection: Projection } | null = null;
+  /** Which version of an old-format file `messages` came from; "" while that isn't certain. */
+  private stamp = "";
   mtime = "";
   /** Whether the last read got all there was: not when the system refused a file for a moment, which the next one tries again. */
   whole = false;
@@ -49,10 +51,17 @@ export class GeminiSession {
 
   read(): void {
     this.whole = false;
-    let size: number;
-    try { const st = statSync(this.path); size = st.size; this.mtime = st.mtime.toISOString(); } catch { return; }
+    // As bigints: a Windows file id is too big for a number. The time is rounded as a plain stat's `mtime` is.
+    const asked = Date.now();
+    let st: BigIntStats;
+    try { st = statSync(this.path, { bigint: true }); } catch { return; }
+    const size = Number(st.size);
+    this.mtime = new Date(Math.round(Number(st.mtimeNs / 1_000_000_000n) * 1000 + Number(st.mtimeNs % 1_000_000_000n) / 1e6)).toISOString();
     if (!this.lines) {
-      // A whole JSON file, written at once: read again when it changes.
+      // A whole JSON file, written at once: read again when it changes. Its version was taken before it's read, so a
+      // write during the read shows as a change next time.
+      const stamp = `${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+      if (stamp === this.stamp) { this.whole = true; return; }
       try {
         const text = readFileSync(this.path, "utf8"); this.whole = true;
         const o = JSON.parse(text);
@@ -60,6 +69,10 @@ export class GeminiSession {
         this.setMeta(Object(o));
         for (const m of Array.isArray(o?.messages) ? o.messages : []) if (typeof m?.id === "string") this.messages.set(m.id, kept(m));
         this.cached = null;
+        // Changed in the last 2 s, the coarsest clock a file system has (FAT's): another write could leave the same
+        // stamp, so the next read reads it again.
+        const changed = Number(st.mtimeMs > st.ctimeMs ? st.mtimeMs : st.ctimeMs);
+        this.stamp = asked - changed > 2000 ? stamp : "";
       } catch { /* half-written: the next read gets it */ }
       return;
     }
