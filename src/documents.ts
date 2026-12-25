@@ -154,8 +154,48 @@ export function normalizeCandidate(raw: string): string | null {
     s = s.split(/[?#]/)[0]!;
     try { s = decodeURIComponent(s); } catch { /* keep literal */ }
   }
-  s = s.replace(/:\d+(?:[:\-]\d+)*$/, "").replace(/[.,;:'")]+$/, "");
+  // Each run of digits or of marks is tried from its start alone: a link can be all dots, or all `:1:1`.
+  s = s.replace(/(?<!:\d+(?:-\d+)*):\d+(?:[:\-]\d+)*$/, "").replace(/(?<![.,;:'")])[.,;:'")]+$/, "");
   return s || null;
+}
+
+/**
+ * The targets of `text`'s markdown links, as /(?<!!)\[[^\]]+\]\(([^)\s]+(?:\s+[^)"]+)?)(?:\s+"[^"]*")?\)/g reads them, spaces in
+ * one and a title after it included. By hand, as each `[` or `](` with no end would have that pattern read all the text
+ * after it again. A link that fails leaves how far it was read: one after it that comes to the same place fails there too.
+ */
+function linkTargets(text: string): string[] {
+  const out: string[] = [];
+  // Every `[` before a `]` leads to the same `](`, so the first stands for them all.
+  const label = /(?<!!)\[[^\]]+\]?(\(?)/g, word = /[^)\s]*/y, stop = /[)"]/g;
+  let wordEnd = -1; // of the last word that ended in a space, or in nothing
+  let stopAt = -1; // the first `)` or `"` after that space
+  let badTitle = -1; // a `"` that opens no title
+  for (let m = label.exec(text); m; m = label.exec(text)) {
+    const at = label.lastIndex;
+    if (!m[1] || at < wordEnd) continue;
+    word.lastIndex = at;
+    word.test(text);
+    const end = word.lastIndex;
+    if (end === at) continue;
+    if (text[end] === ")") { out.push(text.slice(at, end)); label.lastIndex = end + 1; continue; }
+    wordEnd = end;
+    if (stopAt <= end) {
+      stop.lastIndex = end + 1;
+      const next = stop.exec(text);
+      if (!next) break; // no link after this one ends either
+      stopAt = next.index;
+    }
+    if (text[stopAt] === ")") {
+      if (stopAt > end + 1) { out.push(text.slice(at, stopAt)); label.lastIndex = stopAt + 1; }
+    } else if (stopAt !== badTitle) {
+      const close = /\s/.test(text[stopAt - 1]!) ? text.indexOf('"', stopAt + 1) : -1;
+      if (close < 0 || text[close + 1] !== ")") { badTitle = stopAt; continue; }
+      out.push(text.slice(at, stopAt > end + 2 ? stopAt - 1 : end));
+      label.lastIndex = close + 2;
+    }
+  }
+  return out;
 }
 
 /** Extracts candidate file references from reply prose (markdown links, backtick prose paths, bare abs/tilde prose paths). */
@@ -170,7 +210,7 @@ export function extractCandidates(text: string): { raw: string; normalized: stri
     found.push({ raw, normalized });
   };
 
-  for (const m of clean.matchAll(/(?<!!)\[[^\]]+\]\(([^)\s]+(?:\s+[^)"]+)?)(?:\s+"[^"]*")?\)/g)) add(m[1]!);
+  for (const target of linkTargets(clean)) add(target);
   for (const m of clean.matchAll(/`([^`\n]{2,300})`/g)) {
     const inner = m[1]!.trim();
     if (!/\s{2,}/.test(inner) && /\.(?:md|markdown|mdx|txt|rst|adoc|org)(?:[:#][^\s]*)?$/i.test(inner)) add(inner);
@@ -343,9 +383,11 @@ export function safeReadTextFile(canonicalPath: string, maxBytes = MAX_DOC_BYTES
 export function extractHeadings(text: string, max = 6): string[] {
   const out: string[] = [];
   for (const line of stripCodeFences(text).split("\n")) {
-    const m = /^\s{0,3}#{1,3}\s+(.+?)\s*#*\s*$/.exec(line);
-    if (m) {
-      const h = m[1]!.replace(/[*_`~]/g, "").trim();
+    // The marks after a heading come off one kind at a time: one pattern for them all tries every split of its spaces.
+    const m = /^\s{0,3}#{1,3}\s+(\S[^]*)$/.exec(line);
+    const title = m && (m[1]!.trimEnd().replace(/(?<!#)#+$/, "").trimEnd() || "#");
+    if (title && /^.+$/.test(title)) {
+      const h = title.replace(/[*_`~]/g, "").trim();
       if (h) out.push(h.slice(0, 80));
       if (out.length >= max) break;
     }
