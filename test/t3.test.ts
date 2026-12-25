@@ -9,7 +9,7 @@ import type { AddressInfo } from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import type { TestContext } from "node:test";
 import { WebSocketServer, type WebSocket } from "ws";
-import { answersFor, folderOf, HISTORY_PAGES, instanceOn, mapStatus, newThreadModel, offeredModels, outputVerdict, runItems, providerLabel, snoozedUntil, t3Home, t3Origin, t3Starting, T3Adapter, titleFrom, toCommand, toLaunch, toWorkItem, type ShellThread, type T3Config, type T3Provider, type T3Settings } from "../src/t3/adapter.ts";
+import { answersFor, folderOf, HISTORY_PAGES, instanceOn, mapStatus, newThreadModel, offeredModels, outputVerdict, pastReplies, runItems, providerLabel, snoozedUntil, t3Home, t3Origin, t3Starting, T3Adapter, titleFrom, toCommand, toLaunch, toWorkItem, type ShellThread, type T3Config, type T3Provider, type T3Settings } from "../src/t3/adapter.ts";
 import { CONNECTOR_SCOPES, issueSession, revokeSession } from "../src/t3/auth.ts";
 import { resolveCommand } from "../src/command.ts";
 import { Local } from "../src/local.ts";
@@ -404,6 +404,33 @@ test("T3Adapter: a run longer than the projection's window still has the replies
     await adapter.close();
     t3.close();
   }
+});
+
+test("a long thread's past replies are found reading each message a few times, however many runs it has", () => {
+  let reads = 0;
+  const said = (id: string, runId: string | null, role: string, text: string, over: object = {}) =>
+    ({ id, get runId() { reads++; return runId; }, role, text, streaming: false, ...over });
+  const at = (n: number) => new Date(Date.parse("2026-11-18T09:00:00Z") + n * 60_000).toISOString();
+  const runs = Array.from({ length: 300 }, (_, n) => ({ id: `r${n}`, ordinal: n + 1, status: "completed", completedAt: at(n), userMessageId: `u${n}` as string | undefined }));
+  const messages: any[] = runs.flatMap((r, n) => [said(`u${n}`, r.id, "user", `Ask ${n}`), said(`n${n}`, r.id, "assistant", "Looking."), said(`a${n}`, r.id, "assistant", `Done ${n}`), said(`e${n}`, r.id, "assistant", " ")]);
+  // Started by a message filed under no run; by the agent's own note; by one that isn't there, so its first user message.
+  messages[4] = said("u1", null, "user", "Steered in");
+  messages[8] = said("u2", "r2", "user", "A task finished", { createdBy: "agent" });
+  runs[3].userMessageId = "gone";
+  runs[4].userMessageId = undefined;
+  runs[5].status = "rolled_back";
+  runs[6].status = "running";
+  const got = pastReplies({ runs, messages });
+  assert.ok(reads <= messages.length * 4, `${reads} reads of ${messages.length} messages`);
+  assert.equal(got.length, 298);
+  assert.deepEqual(got[0], { runId: "r299", messageId: "a299", at: at(299), text: "Done 299", prompt: "Ask 299" });
+  assert.deepEqual(got.slice(-5), [
+    { runId: "r4", messageId: "a4", at: at(4), text: "Done 4", prompt: "Ask 4" },
+    { runId: "r3", messageId: "a3", at: at(3), text: "Done 3", prompt: "Ask 3" },
+    { runId: "r2", messageId: "a2", at: at(2), byAgent: true, text: "Done 2", prompt: null },
+    { runId: "r1", messageId: "a1", at: at(1), text: "Done 1", prompt: "Steered in" },
+    { runId: "r0", messageId: "a0", at: at(0), text: "Done 0", prompt: "Ask 0" },
+  ]);
 });
 
 test("T3Adapter: whole reads at once share one renewed session, and a long thread's replies are cut to what the link carries", async () => {
