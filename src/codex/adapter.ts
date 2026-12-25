@@ -130,10 +130,14 @@ const NO_ANSWERS = "Codex is asking a question, and this computer doesn't let 10
 const NOT_CONNECTED = "Codex isn't connected right now.";
 const NO_SUCH_MODEL = "Codex doesn't offer that model now.";
 /**
- * How many threads' turns are read at once. Codex's daemon answers calls side by side (measured on 0.180.0, small and
+ * The most threads' turns read at once. Codex's daemon answers calls side by side (measured on 0.180.0, small and
  * 30 MB sessions): 8 at once take a fifth to a seventh of the time of one by one. 16 cost its CPU more than they gain.
  */
 const TURNS_AT_ONCE = 8;
+/** An answer slower than this has the reads go one by one again: a daemon that's behind mustn't hold up a send too. */
+const QUICK_MS = 250;
+/** How long one read of a thread's turns may take on its own. */
+const TURNS_MS = 20_000;
 /** How often Codex's models are read again besides at each connect. */
 const MODELS_MS = 3600_000;
 const REUSED = "That operation key was already used for different words or settings.";
@@ -529,20 +533,46 @@ export class CodexAdapter implements Adapter {
       if ((!this.opts.only || t.id === this.opts.only) && this.listed(t) && (!cached || cached.at !== t.updatedAt || cached.status !== t.status.type)) yield t.id;
     }
   }
-  /** Several threads' turns, a few at once, from one generator: a lost connection ends it, so nothing more is asked. */
-  private async readMany(ids: Generator<string>) {
-    await Promise.all(Array.from({ length: TURNS_AT_ONCE }, async () => { for (const id of ids) await this.readTurns(id); }));
+  /** The reads of several threads' turns, one lot after another, so that `TURNS_AT_ONCE` is the most there are. */
+  private reads: Promise<void> = Promise.resolve();
+  private readMany(ids: Iterator<string>): Promise<void> {
+    const run = this.reads.then(() => this.readSome(ids));
+    this.reads = run.catch(() => {});
+    return run;
   }
-  private turnSummaries(rpc: CodexRpc, id: string) {
-    return rpc.request<any>("thread/turns/list", { threadId: id, limit: 3, sortDirection: "desc", itemsView: "summary" });
+  /**
+   * One at first, one more with each quick answer, and one again after a slow one. A read with others beside it may be
+   * answered after all of them, so it has as long as they'd have one by one: a daemon that would answer each in time on
+   * its own never runs out of it here. A lost connection ends the lot: nothing more is asked.
+   */
+  private async readSome(ids: Iterator<string>) {
+    const reading = new Set<Promise<void>>();
+    let width = 1;
+    for (;;) {
+      while (reading.size < width) {
+        const { value: id, done } = ids.next();
+        if (done) break;
+        const from = performance.now();
+        const one: Promise<void> = this.readTurns(id, width === 1 ? TURNS_MS : TURNS_MS * TURNS_AT_ONCE).then(() => {
+          reading.delete(one);
+          width = performance.now() - from < QUICK_MS ? Math.min(width + 1, TURNS_AT_ONCE) : 1;
+        });
+        reading.add(one);
+      }
+      if (!reading.size) return;
+      await Promise.race(reading);
+    }
+  }
+  private turnSummaries(rpc: CodexRpc, id: string, timeoutMs = TURNS_MS) {
+    return rpc.request<any>("thread/turns/list", { threadId: id, limit: 3, sortDirection: "desc", itemsView: "summary" }, timeoutMs);
   }
   /** The newest turns of a thread, kept for its status, reply and last run. A thread with no turns yet has none. */
-  private async readTurns(id: string) {
+  private async readTurns(id: string, timeoutMs?: number) {
     const rpc = this.rpc, t = this.threads.get(id);
     if (!rpc || !t) return;
     let turns: Turn[] = [];
     try {
-      const r = await this.turnSummaries(rpc, id);
+      const r = await this.turnSummaries(rpc, id, timeoutMs);
       turns = r?.data ?? [];
     } catch (e) {
       if (e instanceof ConnectionError) throw e;
@@ -557,7 +587,7 @@ export class CodexAdapter implements Adapter {
     this.turnsTimer = setTimeout(async () => {
       this.turnsTimer = null;
       const ids = [...this.stale]; this.stale.clear();
-      try { for (const id of ids) if (this.threads.has(id)) await this.readTurns(id); } catch { /* reconnect rereads */ }
+      try { await this.readMany(ids.values()); } catch { /* reconnect rereads */ }
       this.recompute();
     }, 150);
     this.turnsTimer.unref();
