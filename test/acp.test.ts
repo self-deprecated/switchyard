@@ -419,20 +419,19 @@ test("closing stops an agent still being asked for its models, so nothing of the
 
 test("closing also stops a worker the agent's launcher started, as Gemini's does on Windows", async () => {
   const home = realpathSync(mkdtempSync(join(tmpdir(), "acp-close-")));
-  const pidFile = join(home, "worker.pid");
-  // A launcher that runs the agent as a process of its own, sharing its input, and writes the worker's pid.
-  const worker = `process.stdin.resume(); process.stdin.on("end", () => process.exit(0)); setInterval(() => {}, 1000);`;
-  const launcher = `const w = require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(worker)}], { stdio: "inherit" }); require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(w.pid)); w.on("exit", (c) => process.exit(c ?? 0));`;
+  // A launcher that runs the agent as a process of its own, sharing its input. The worker is told by what it writes while
+  // it runs, never by its pid, which Windows soon gives to another process.
+  const beats = join(home, "beats");
+  const worker = `process.stdin.resume(); process.stdin.on("end", () => process.exit(0)); setInterval(() => require("node:fs").appendFileSync(${JSON.stringify(beats)}, "."), 25);`;
+  const launcher = `const w = require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(worker)}], { stdio: "inherit" }); w.on("exit", (c) => process.exit(c ?? 0));`;
   const policy: Policy = { brain: "wss://brain.invalid/connector", projects: [home], actions: [], maxRuntimeMode: "approval-required",
     claude: false, t3: false, codex: false, opencode: false, pi: false, copilot: true, steer: false, answer: false, limits: {}, worktreeBase: "HEAD" };
   const adapter = new AcpAdapter({ policy, source: new CopilotSource({ dir: home, command: [NODE, "-e", launcher] }), db: join(home, "c.db"), stateDir: join(home, "state"), log: () => {}, readCacheMs: 0 });
   await adapter.start();
-  for (let i = 0; i < 100 && !existsSync(pidFile); i++) await new Promise((r) => setTimeout(r, 50));
-  const pid = Number(readFileSync(pidFile, "utf8"));
+  await until(() => existsSync(beats));
   await adapter.close();
-  const gone = () => { try { process.kill(pid, 0); return false; } catch { return true; } };
-  for (let i = 0; i < 40 && !gone(); i++) await new Promise((r) => setTimeout(r, 50));
-  assert.ok(gone(), "the worker has exited");
+  const count = () => readFileSync(beats, "utf8").length;
+  await until(async () => { const before = count(); await pause(400); return count() === before; });
   removeDir(home);
 });
 
