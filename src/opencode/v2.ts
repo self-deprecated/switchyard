@@ -8,12 +8,13 @@ export function v2Only(db: DatabaseSync): boolean {
   return tables.length === 1 && tables[0]?.name === "session_v2";
 }
 
-export function driverSessions(db: DatabaseSync, since: number, active: string[], started: (id: string) => boolean): SessionRow[] {
+export function driverSessions(db: DatabaseSync, since: number, active: string[], started: (id: string) => boolean, only: string | null = null): SessionRow[] {
   const rows = db.prepare(`SELECT id, project_id, directory, title, agent, time_created, time_updated, version,
       (SELECT max(time_updated) FROM session_message WHERE session_id=s.id) AS m,
       (SELECT max(time_updated) FROM session_part WHERE session_id=s.id) AS p
     FROM session_v2 s WHERE parent_id IS NULL AND time_archived IS NULL
-      AND (time_updated >= ? OR id IN (SELECT value FROM json_each(?))) ORDER BY time_updated DESC`).all(since, JSON.stringify(active));
+      AND (time_updated >= ? OR id IN (SELECT value FROM json_each(?)))
+      AND (? IS NULL OR id = ?) ORDER BY time_updated DESC`).all(since, JSON.stringify(active), only, only);
   return rows.filter((s) => started(String(s.id))).map((s) => ({
     id: String(s.id), projectId: String(s.project_id), directory: fromStorage(String(s.directory)), title: String(s.title ?? ""),
     agent: typeof s.agent === "string" ? s.agent : null, permission: null, version: String(s.version),

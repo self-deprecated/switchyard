@@ -33,6 +33,8 @@ export type Options = {
   policy: Policy;
   /** Codex's home ($CODEX_HOME, else ~/.codex). */
   codexHome?: string;
+  /** A one-shot read's session: no other thread's turns or question are read (adapters.ts `AdapterOptions`). */
+  only?: string;
   /** How Codex is run: `codex` on PATH, or a program and its first arguments (tests). */
   codexCommand?: string[];
   /**
@@ -508,12 +510,12 @@ export class CodexAdapter implements Adapter {
     for (const id of [...this.turns.keys()]) if (!this.threads.has(id)) this.turns.delete(id);
     for (const t of this.threads.values()) {
       const cached = this.turns.get(t.id);
-      if (this.listed(t) && (!cached || cached.at !== t.updatedAt || cached.status !== t.status.type)) await this.readTurns(t.id);
+      if ((!this.opts.only || t.id === this.opts.only) && this.listed(t) && (!cached || cached.at !== t.updatedAt || cached.status !== t.status.type)) await this.readTurns(t.id);
     }
     const first = !this.loaded;
     this.loaded = true;
     this.recompute(first);
-    for (const row of this.rows.values()) if (this.waitingFlag(row.thread)) void this.watchQuestion(row.thread.id);
+    for (const row of this.rows.values()) if ((!this.opts.only || row.thread.id === this.opts.only) && this.waitingFlag(row.thread)) void this.watchQuestion(row.thread.id);
   }
   private turnSummaries(rpc: CodexRpc, id: string) {
     return rpc.request<any>("thread/turns/list", { threadId: id, limit: 3, sortDirection: "desc", itemsView: "summary" });

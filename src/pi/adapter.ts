@@ -27,6 +27,8 @@ export type Options = {
   policy: Policy; db: string; stateDir: string; log: (m: string) => void; now?: () => number;
   /** Pi's agent folder ($PI_CODING_AGENT_DIR, else ~/.pi/agent). */
   agentDir?: string;
+  /** A one-shot read's session: no other is read past its header (adapters.ts `AdapterOptions`). */
+  only?: string;
   /** Where Pi keeps sessions ($PI_CODING_AGENT_SESSION_DIR, the `sessionDir` setting, else <agentDir>/sessions). */
   sessionsDir?: string;
   /** How long inactive sessions remain in the briefing. Open ones are always included. */
@@ -62,6 +64,8 @@ export function shortTitle(text: string): string {
   return `${cut.slice(0, Math.max(cut.lastIndexOf(" "), 30))}…`;
 }
 
+/** A session file's name as Pi writes it: when it was made, then the session's id. */
+const PI_NAME = /^\d{4}-\d\d-\d\dT[\d-]+Z?_/;
 /** How much of a new session file is read before deciding whether it's one Driver lists (its header says where it ran). */
 const HEAD_BYTES = 64 * 1024;
 const UNKNOWN: Receipt = { ok: false, unknown: true, error: "I can't tell whether Pi received that. 10 & 2 won't send it again." };
@@ -105,6 +109,8 @@ export class PiAdapter implements Adapter {
   /** Sends that answered a question, which is no message at all (`sendLeftOut`). */
   private answered = new Set<string>();
   private extension = false;
+  /** No file named for `only` held it: every file is read, as without it. */
+  private wide = false;
   private scannedAt = 0;
 
   constructor(opts: Options) {
@@ -187,10 +193,13 @@ export class PiAdapter implements Adapter {
     this.extension = (() => { try { return readFileSync(installedPath(this.agentDir), "utf8").startsWith(MARKER); } catch { return false; } })();
     const wanted = new Set<string>([this.agentDir, this.sessionsDir, join(this.agentDir, "10and2")]);
     const cutoff = this.now() - (this.opts.days ?? 14) * 86_400_000;
+    const only = this.wide ? undefined : this.opts.only;
     const paths = new Set<string>();
     for (const path of this.sessionFiles(wanted)) {
       // `<timestamp>_<id>.jsonl`: the timestamp has no underscore.
       const name = basename(path, ".jsonl"), id = name.slice(name.indexOf("_") + 1);
+      // Another session's by a name of Pi's own form. A copy's ("<id> copy") or any other says less: its header is read.
+      if (only && !id.startsWith(only) && PI_NAME.test(name)) continue;
       try {
         const st = statSync(path, { bigint: true });
         if (Number(st.mtimeMs) < cutoff && !live.has(id) && !this.store.run(id)) continue;
@@ -199,7 +208,7 @@ export class PiAdapter implements Adapter {
       paths.add(path);
     }
     // An open session's file can be somewhere else (`--session-dir`); it's read wherever it is.
-    for (const l of live.values()) if (l.sessionFile && existsSync(l.sessionFile)) paths.add(l.sessionFile);
+    for (const l of live.values()) if ((!only || l.sessionId === only) && l.sessionFile && existsSync(l.sessionFile)) paths.add(l.sessionFile);
     for (const path of this.readers.keys()) if (!paths.has(path)) this.readers.delete(path);
     for (const path of this.skipped.keys()) if (!existsSync(path)) this.skipped.delete(path);
     const candidates = new Map<string, PiSession>();
@@ -213,12 +222,15 @@ export class PiAdapter implements Adapter {
           try { this.skipped.set(path, statSync(path, { bigint: true }).ino); } catch { /* gone: the next scan drops it */ }
           continue;
         }
+        if (only && reader.id !== null && reader.id !== only) continue;
       }
       this.readers.set(path, reader); reader.read();
       if (!reader.id || !piSessionId(reader.id)) continue;
       const prior = candidates.get(reader.id);
       if (!prior || reader.mtime > prior.mtime) candidates.set(reader.id, reader);
     }
+    // Too old, hidden, open with no file yet, or in a file named for another: only reading them all says which.
+    if (only && !candidates.has(only)) { this.wide = true; return this.scan(); }
     const ids = new Set<string>([...candidates.keys(), ...live.keys()]);
     const next = new Map<string, Row>();
     for (const id of ids) {

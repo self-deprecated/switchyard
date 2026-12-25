@@ -33,6 +33,8 @@ export type Options = {
   configDir?: string; policy: Policy; db: string; stateDir: string; log: (m: string) => void; now?: () => number;
   /** How to run Claude Code: `claude` on PATH, or a program and its first arguments (`[node, fake.mjs]` in tests). */
   claudeCommand?: string[];
+  /** A one-shot read's session: no other transcript is opened (adapters.ts `AdapterOptions`). */
+  only?: string;
   /** How long inactive sessions remain in the briefing. Live holders are always included. */
   days?: number;
   /** Tests and slow machines can adjust the bounded acceptance wait; never causes a resend. */
@@ -397,6 +399,8 @@ export class ClaudeAdapter implements Adapter {
         for (const file of readdirSync(folder, { withFileTypes: true })) {
           if (!file.isFile() || !file.name.endsWith(".jsonl") || !sessionId(file.name.slice(0, -6))) continue;
           const path = join(folder, file.name), id = file.name.slice(0, -6);
+          // A session is known by its file's name, whatever its records say.
+          if (this.opts.only && id !== this.opts.only) continue;
           try {
             const st = statSync(path);
             if (st.mtimeMs < cutoff && !live.some((l) => l.sessionId === id) && !this.store.run(id)) continue;

@@ -91,9 +91,10 @@ export class AntigravitySource implements Source {
       question: s.pending(() => this.waiting(row.id)), userCount: s.userCount, says: (w, after) => session.says(w, after) };
   }
 
-  sessions(sinceMs: number, also: Set<string>): Found[] {
+  sessions(sinceMs: number, also: Set<string>, only?: string): Found[] {
     const rows = this.rows(), out: Found[] = [];
     for (const row of rows) {
+      if (only && row.id !== only) continue;
       if (time(row.changed) < sinceMs && !also.has(row.id) && !(uuid.test(row.id) && this.wal(row.id))) continue;
       const found = this.read(row);
       if (found) out.push(found);

@@ -135,9 +135,9 @@ export class CursorEditor {
   constructor(cursorDir: string) { this.dir = hookDir(cursorDir); }
   /** Folders whose changes mean the chats should be read again. */
   dirs(): string[] { return [join(this.dir, "chats"), join(this.dir, "waiting")]; }
-  scan(sinceMs: number): EditorChat[] {
+  scan(sinceMs: number, only?: string): EditorChat[] {
     let files: string[];
-    try { files = readdirSync(join(this.dir, "chats")).filter((f) => f.endsWith(".jsonl")); } catch { files = []; }
+    try { files = readdirSync(join(this.dir, "chats")).filter((f) => f.endsWith(".jsonl") && (!only || f === `${only}.jsonl`)); } catch { files = []; }
     const seen = new Set<string>();
     for (const f of files) {
       const id = f.slice(0, -6), path = join(this.dir, "chats", f);

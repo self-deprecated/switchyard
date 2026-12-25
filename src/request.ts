@@ -55,6 +55,8 @@ export async function request(input: Request, policyFile: string, state: string)
       directory, policy, ledger, log: () => {},
       // Prefer the CLI matching the running server after a T3 upgrade.
       t3Cli: agent === "t3" ? process.env.T3_CLI ?? which("t3-running") ?? "t3" : undefined,
+      // Not for a send: its checks see every session, as the connector's do.
+      only: request.action === "read" ? request.id.slice(agent.length + 1) : undefined,
     });
     try {
       await start();

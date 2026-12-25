@@ -25,15 +25,15 @@ function lookRunning(platform: NodeJS.Platform): boolean {
 /** A command line that's Cursor's agent (its launcher, or the Node it runs, both under a `cursor-agent` folder or named so). */
 export const isCursor = (command: string) => /(?:^|[/\\\s])cursor-agent(?:[/\\\s]|$)/.test(command);
 
-/** Chat ids under `chatsDir` (`<bucket>/<id>/store.db-wal`) that Cursor has open. */
-export function openChats(chatsDir: string, running: () => boolean = cursorRunning): Set<string> {
+/** Chat ids under `chatsDir` (`<bucket>/<id>/store.db-wal`) that Cursor has open; with `only`, whether that one is. */
+export function openChats(chatsDir: string, running: () => boolean = cursorRunning, only?: string): Set<string> {
   const out = new Set<string>();
   let buckets: string[];
   try { buckets = readdirSync(chatsDir); } catch { return out; }
   for (const b of buckets) {
     let ids: string[];
     try { ids = readdirSync(join(chatsDir, b)); } catch { continue; }
-    for (const id of ids) if (existsSync(join(chatsDir, b, id, "store.db-wal"))) out.add(id);
+    for (const id of ids) if ((!only || id === only) && existsSync(join(chatsDir, b, id, "store.db-wal"))) out.add(id);
   }
   return out.size && running() ? out : new Set();
 }

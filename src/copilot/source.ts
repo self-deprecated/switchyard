@@ -57,9 +57,9 @@ export class CopilotSource implements Source {
       question: s.question, userCount: s.userCount, says: (w, after) => session.says(w, after), holders: s.holders() };
   }
 
-  sessions(sinceMs: number, also: Set<string>): Found[] {
+  sessions(sinceMs: number, also: Set<string>, only?: string): Found[] {
     let ids: string[];
-    try { ids = readdirSync(this.state).filter((d) => uuid.test(d)); } catch { return []; }
+    try { ids = readdirSync(this.state).filter((d) => uuid.test(d) && (!only || d === only)); } catch { return []; }
     const out: Found[] = [];
     for (const id of ids) {
       let recent = also.has(id);
