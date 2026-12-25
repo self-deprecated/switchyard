@@ -5,7 +5,7 @@ import { readFileSync, readlinkSync, realpathSync, lstatSync, statSync } from "n
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve, sep, dirname, basename } from "node:path";
 import { windowsFolders } from "./windows-folders.ts";
-import type { ActionKind, LaunchProfile } from "./contract.ts";
+import { REACH_MODES, type ReachAccess, type ActionKind, type LaunchProfile } from "./contract.ts";
 import { configDirectory } from "./paths.ts";
 import type { CheckKind, OwnChecks } from "./checks.ts";
 
@@ -19,9 +19,10 @@ export type BuilderAgent = (typeof BUILDERS)[number];
 export const isBuilder = (a: string): a is BuilderAgent => (BUILDERS as readonly string[]).includes(a);
 export type Agent = (typeof AGENTS)[number];
 /**
- * Whether this connector may read prose documents linked by an agent's reply (opt-in, off by default):
+ * Whether this connector may read prose documents an agent's reply links, or the user asks for by name in a thread's
+ * workspace (opt-in, off by default):
  * - "off": never inspect or serve linked documents.
- * - "project": only prose documents inside visible project folders (and a visible thread's worktree).
+ * - "project": only prose documents inside visible project folders, a visible thread's worktree, and a visible repository its replies link into.
  * - "all": project folders plus the fixed allowlist of coding-agent plan/artifact folders outside projects.
  */
 export const DOCUMENT_MODES = ["off", "project", "all"] as const;
@@ -30,8 +31,7 @@ export type DocumentAccess = (typeof DOCUMENT_MODES)[number];
  * Local lower-only ceiling for agent CLI signals (`10and2 ask|tell|done`, docs/launch/agent-cli.md §1):
  * can only restrict what this machine sends; ring authority always lives in the brain.
  */
-export const REACH_MODES = ["off", "notify", "ask", "call"] as const;
-export type ReachAccess = (typeof REACH_MODES)[number];
+export { REACH_MODES, type ReachAccess };
 /**
  * What one agent may do, narrower than the machine's own: an agent's entry in `agents` may switch off steering or
  * answering, keep fewer actions, or lower the ceiling. It never grants more than the top level.
@@ -43,6 +43,8 @@ export type Policy = {
   brain: string;
   /** Seconds between local checks for changes no work system announced. */
   pollSeconds?: number;
+  /** Days a settled thread stays listed after its last activity, or "all". An open thread is always listed. */
+  settledDays?: SettledDays;
   /** Folders whose work Driver may see, or "*" for everything. A project or session is visible when its folder is one of these or inside one. */
   projects: string[] | "*";
   /**
@@ -128,6 +130,12 @@ export const reachOf = (policy: Pick<Policy, "reach">): ReachAccess => policy.re
 export const DEFAULT_POLL_SECONDS = 30;
 // Node turns a delay above the signed 32-bit millisecond limit into a one-millisecond timer.
 export const MAX_POLL_SECONDS = Math.floor(0x7fff_ffff / 1000);
+export type SettledDays = number | "all";
+export const DEFAULT_SETTLED_DAYS = 14;
+export const MAX_SETTLED_DAYS = 3650;
+/** At least a day, so a thread just settled can still be brought back from the phone. */
+export const validSettledDays = (n: unknown): n is SettledDays =>
+  n === "all" || (typeof n === "number" && Number.isInteger(n) && n >= 1 && n <= MAX_SETTLED_DAYS);
 export const validPollSeconds = (n: unknown): n is number =>
   typeof n === "number" && Number.isInteger(n) && n >= 1 && n <= MAX_POLL_SECONDS;
 
@@ -239,6 +247,8 @@ export function parsePolicy(text: string): Policy {
   if (endpoint.protocol === "ws:" && !["127.0.0.1", "localhost", "[::1]"].includes(endpoint.hostname)) throw bad("brain must use wss:// unless it's on this machine");
   const { pollSeconds = DEFAULT_POLL_SECONDS } = raw;
   if (!validPollSeconds(pollSeconds)) throw bad(`pollSeconds must be a whole number of seconds from 1 to ${MAX_POLL_SECONDS}`);
+  const { settledDays = DEFAULT_SETTLED_DAYS } = raw;
+  if (!validSettledDays(settledDays)) throw bad(`settledDays must be a whole number of days from 1 to ${MAX_SETTLED_DAYS}, or "all"`);
   let projects: Policy["projects"] = [];
   const unresolved: string[] = [];
   if (raw.projects === "*") projects = "*";
@@ -332,7 +342,7 @@ export function parsePolicy(text: string): Policy {
   const rawReach = raw.reach === undefined ? "call" : raw.reach;
   if (!REACH_MODES.includes(rawReach)) throw bad(`reach must be one of ${REACH_MODES.join(", ")}`);
   const reach = rawReach as ReachAccess;
-  return { brain: raw.brain, pollSeconds, projects, ...(registeredProjects ? { registeredProjects } : {}), actions: [...new Set(actions as ActionKind[])], maxRuntimeMode, ...on,
+  return { brain: raw.brain, pollSeconds, settledDays, projects, ...(registeredProjects ? { registeredProjects } : {}), actions: [...new Set(actions as ActionKind[])], maxRuntimeMode, ...on,
     steer: raw.steer ?? true, answer: raw.answer ?? true, limits, worktreeBase, ...(checks ? { checks } : {}), rules, guard, documents, reach, ...(unresolved.length ? { unresolved } : {}) };
 }
 

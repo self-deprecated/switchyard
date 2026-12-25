@@ -188,7 +188,7 @@ export class CursorAdapter implements Adapter {
       const title = m.title ?? (chat.first ? shortTitle(chat.first) : null) ?? `a Cursor chat in ${group(cwd)}`;
       const item: WorkItem = {
         id, title, group: group(cwd), status: running ? "running" : p.open ? "idle" : p.status,
-        updatedAt, settled: !!overlay.settledAt && !newer(overlay.settledAt),
+        updatedAt, settled: !!overlay.settledAt && !newer(overlay.settledAt), settledAt: overlay.settledAt,
         snoozedUntil: overlay.snoozedUntil && Date.parse(overlay.snoozedUntil) > this.now() && !newer(overlay.snoozedAt) ? overlay.snoozedUntil : null,
         parentId: null, pendingQuestion: false, questionId: null, lastRunAt, wroteAt: p.prompt ? updatedAt : null, createdAt: new Date(m.createdAtMs).toISOString(),
       };
@@ -229,7 +229,7 @@ export class CursorAdapter implements Adapter {
     const newer = (at: string | null) => !!at && !!p.lastRunAt && p.lastRunAt > at;
     return { editor: chat, cwd, open: !chat.closed, item: {
       id: chat.id, title: shortTitle(p.first.text) || `a Cursor chat in ${group(cwd)}`, group: group(cwd), status: chat.busy ? "running" : p.status, updatedAt: chat.updatedAt,
-      settled: !!overlay.settledAt && !newer(overlay.settledAt),
+      settled: !!overlay.settledAt && !newer(overlay.settledAt), settledAt: overlay.settledAt,
       snoozedUntil: overlay.snoozedUntil && Date.parse(overlay.snoozedUntil) > this.now() && !newer(overlay.snoozedAt) ? overlay.snoozedUntil : null,
       parentId: null, pendingQuestion: false, questionId: null, lastRunAt: p.lastRunAt, wroteAt: p.wroteAt, createdAt: chat.createdAt,
     } };

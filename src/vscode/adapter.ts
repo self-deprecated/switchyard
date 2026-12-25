@@ -216,7 +216,7 @@ export class VSCodeAdapter implements Adapter {
     const title = typeof s.title === "string" && s.title.trim() ? s.title.trim() : `a ${NAME} session in ${group(session.root)}`;
     return { session, chat, item: {
       id: session.id, title, group: group(session.root), status: p?.status ?? (s.status & BUSY ? "running" : s.status & ERROR ? "failed" : "completed"),
-      updatedAt: s.modifiedAt, settled: !!overlay.settledAt && !newer(overlay.settledAt),
+      updatedAt: s.modifiedAt, settled: !!overlay.settledAt && !newer(overlay.settledAt), settledAt: overlay.settledAt,
       snoozedUntil: overlay.snoozedUntil && Date.parse(overlay.snoozedUntil) > this.now() && !asked && !newer(overlay.snoozedAt) ? overlay.snoozedUntil : null,
       parentId: null, pendingQuestion: !!asked, questionId: asked ? hash(session.id + asked.id).slice(0, 16) : null, ...(asked ? { questionKind: asked.kind } : {}),
       lastRunAt, wroteAt: p?.wroteAt ?? null, createdAt: typeof s.createdAt === "string" ? s.createdAt : null,

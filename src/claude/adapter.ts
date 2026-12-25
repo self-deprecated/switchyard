@@ -247,6 +247,8 @@ export class ClaudeAdapter implements Adapter {
   private readonly gates: Gates;
   /** Transcripts left out on their first records, by path, with the inode they had (a new file is read again). */
   private skipped = new Map<string, number | bigint>();
+  /** Local replaces the project roots when the organization updates its policy. */
+  private scannedProjects?: Policy["projects"];
   /** What a new session can start on (`claudeModels`), as Claude Code last said. */
   private models: CodingModel[] = [];
   private modelsTimer: NodeJS.Timeout | null = null;
@@ -359,12 +361,21 @@ export class ClaudeAdapter implements Adapter {
   };
   private scannedAt = 0;
   /** Reads use the last scan when it's under a second old; file events and the periodic rescan keep it current. */
-  private fresh() { if (Date.now() - this.scannedAt >= (this.opts.readCacheMs ?? 1000)) this.scan(); }
+  private fresh() {
+    if (this.scannedProjects !== this.opts.policy.projects || Date.now() - this.scannedAt >= (this.opts.readCacheMs ?? 1000)) this.scan();
+  }
   private safeScan() { if (!this.closed) { try { this.scan(); } catch { this.opts.log("claude: local scan failed; will retry"); } } }
 
   /** Synchronous projection updates keep filesystem events and concurrent action checks on one consistent snapshot. */
   private scan(): void {
     if (this.closed) return;
+    if (this.scannedProjects !== this.opts.policy.projects) {
+      // The inode of a session in a newly allowed folder hasn't changed. Reconsider its first
+      // records, and discard readers for folders that are no longer in scope.
+      this.skipped.clear();
+      for (const [path, reader] of this.readers) if (this.leftOut(reader, basename(path, ".jsonl"))) this.readers.delete(path);
+      this.scannedProjects = this.opts.policy.projects;
+    }
     this.scannedAt = Date.now();
     const live = readRegistry(this.configDir, this.opts.log, this.images);
     for (const run of this.store.runs()) {
@@ -440,7 +451,7 @@ export class ClaudeAdapter implements Adapter {
       const item: WorkItem = {
         id, title: t.title ?? holders.find((l) => l.name)?.name ?? `a Claude session in ${group(cwd)}`, group: group(cwd),
         status: pending ? "waiting" : busy ? "running" : t.unknown || holders.some((l) => l.status === null) ? "idle" : t.outcome,
-        updatedAt, settled: !!overlay.settledAt && !newer(overlay.settledAt),
+        updatedAt, settled: !!overlay.settledAt && !newer(overlay.settledAt), settledAt: overlay.settledAt,
         snoozedUntil: overlay.snoozedUntil && Date.parse(overlay.snoozedUntil) > this.now() && !pending && !newer(overlay.snoozedAt) ? overlay.snoozedUntil : null,
         parentId: null, pendingQuestion: pending, questionId, lastRunAt: t.lastRunAt, wroteAt: t.wroteAt, createdAt: t.createdAt,
         // Asking the user (a question, a plan to go ahead with), or waiting for a tool's permission; unknown otherwise,

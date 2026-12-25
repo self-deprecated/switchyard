@@ -169,6 +169,8 @@ test("installing keeps the user's own hooks, twice is once, and uninstalling lea
   assert.ok(lstatSync(join(dir, "hooks.json")).isSymbolicLink(), "a linked file stays linked");
   writeFileSync(join(dir, "10and2", "hook.mjs"), MARKER + "\nold");
   assert.equal(cursorHookStatus(dir), "outdated");
+  installCursorHook(dir, join(dir, "old-node"));
+  assert.equal(cursorHookStatus(dir), "outdated", "the Node it names is gone");
   uninstallCursorHook(dir);
   assert.deepEqual(JSON.parse(readFileSync(join(dir, "hooks.json"), "utf8")), own);
   assert.ok(!existsSync(join(dir, "10and2")));

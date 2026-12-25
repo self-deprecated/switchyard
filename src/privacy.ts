@@ -7,6 +7,7 @@
 import { execFile } from "node:child_process";
 import { homedir } from "node:os";
 import { basename, posix } from "node:path";
+import { inMacApp, MAC_APP } from "./paths.ts";
 
 /** The folders macOS asks about, under the home folder, and the name System Settings gives each. Paths are macOS's (POSIX) wherever this runs. */
 const PROTECTED: [string, string][] = [
@@ -53,7 +54,7 @@ export async function privacyRefusal(dir: string | null | undefined, opts: { hom
 }
 
 /** What to allow, in System Settings' words, for a protected folder closed to this program (`node`, as macOS names it). */
-export function privacyHelp(name: string, program = basename(process.execPath)): string {
+export function privacyHelp(name: string, program = inMacApp() ? MAC_APP : basename(process.execPath)): string {
   return `macOS hasn't let 10 & 2 into your ${name.replace(/ Folder$/, " folder")} on this Mac. To allow it, on the Mac open System Settings, then Privacy & Security, then Files & Folders, and turn on ${name} under “${program}”.`;
 }
 

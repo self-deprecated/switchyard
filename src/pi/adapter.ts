@@ -240,7 +240,7 @@ export class PiAdapter implements Adapter {
       const item: WorkItem = {
         id, title: title || `a Pi session in ${group(cwd)}`, group: group(cwd),
         status: pending ? "waiting" : busy ? "running" : p?.status ?? "idle",
-        updatedAt, settled: !!overlay.settledAt && !newer(overlay.settledAt),
+        updatedAt, settled: !!overlay.settledAt && !newer(overlay.settledAt), settledAt: overlay.settledAt,
         snoozedUntil: overlay.snoozedUntil && Date.parse(overlay.snoozedUntil) > this.now() && !pending && !newer(overlay.snoozedAt) ? overlay.snoozedUntil : null,
         parentId: null, pendingQuestion: pending, questionId, lastRunAt, wroteAt: p?.wroteAt ?? null, createdAt: session?.createdAt ?? null,
         // The extension's question is the user's to answer; another extension's yes-or-no dialog ("Allow rm -rf build?")

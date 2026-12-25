@@ -4,10 +4,11 @@
 import { createHash } from "node:crypto";
 import { closeSync, constants as fsConst, existsSync, fstatSync, lstatSync, openSync, readlinkSync, readSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
+import { readdir } from "node:fs/promises";
 import { basename, dirname, extname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import type { DocSummary, DocumentText } from "./contract.ts";
 import type { Agent, DocumentAccess } from "./policy.ts";
-import { privacyRefusal } from "./privacy.ts";
+import { privacyRefusal, protectedFolder } from "./privacy.ts";
 import { redactText } from "./redact.ts";
 
 /** Maximum bytes read from any linked document (200 KB). */
@@ -33,6 +34,13 @@ const FORBIDDEN_BASENAMES = [
 /** Maximum documents indexed per thread report, and maximum threads retained in the registry. */
 const MAX_DOCS_PER_THREAD = 10;
 const MAX_REGISTRY_ENTRIES = 2000;
+/** Folders a search by name stays out of: what tools install or build, never what a thread wrote. */
+const BUILT_SEGMENTS = new Set(["node_modules", "target", "dist", "build", "out", "vendor", "venv", "__pycache__", "coverage"]);
+/** Most folders one search by name looks in, and how deep below a root. */
+const MAX_SEARCHED = 3000;
+const MAX_DEPTH = 8;
+/** What a spoken name for a file has around the name itself ("the mechanics file"). */
+const FILLER = new Set(["the", "a", "an", "my", "its", "that", "this", "file", "files", "doc", "docs", "document", "documents", "markdown", "text", "in", "from", "for", "of", "md", "mdx", "txt", "rst", "adoc", "org"]);
 /** A Windows network share or device path, or a POSIX `//host` path, whichever slashes it's written with. */
 const NETWORK_PATH = /^[\\/]{2}/;
 
@@ -171,6 +179,57 @@ export function extractCandidates(text: string): { raw: string; normalized: stri
   return found;
 }
 
+/** The words of a file's name or path, or of what someone calls it: "docs/GAME_Mechanics.md" says "game", "mechanics". */
+const nameWords = (s: string) => s.normalize("NFKC").replace(/([a-z])(?=[A-Z][a-z])/g, "$1 ").toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w && !FILLER.has(w));
+
+/** How well `query` ("the mechanics file") names the file at `path`: 2 its whole name, 1 part of it, 0 not at all. */
+export function namesFile(query: string, path: string): 0 | 1 | 2 {
+  const said = nameWords(query);
+  if (!said.length) return 0;
+  const file = nameWords(basename(path));
+  if (said.join("") === file.join("")) return 2;
+  const has = (words: string[], w: string) => words.some((x) => x === w || (w.length > 3 && x.startsWith(w)) || (x.length > 3 && w.startsWith(x)));
+  // Its folders tell two files apart ("the readme in connector"), but never name one by themselves.
+  return said.some((w) => has(file, w)) && said.every((w) => has(nameWords(path), w)) ? 1 : 0;
+}
+
+/** Every prose file below `root`, the nearest first. No link is followed, and hidden, installed and built folders are left out. */
+async function proseFiles(root: string): Promise<string[]> {
+  const found: string[] = [];
+  let level = [root];
+  for (let depth = 0, seen = 0; level.length && depth <= MAX_DEPTH; depth++) {
+    const next: string[] = [];
+    for (const dir of level) {
+      if (++seen > MAX_SEARCHED) return found;
+      const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+      for (const e of entries.sort((a, b) => (a.name < b.name ? -1 : 1))) {
+        if (e.name.startsWith(".")) continue;
+        if (e.isDirectory()) { if (!BUILT_SEGMENTS.has(e.name.toLowerCase())) next.push(join(dir, e.name)); }
+        else if (e.isFile() && PROSE_EXTS.has(extname(e.name).toLowerCase())) found.push(join(dir, e.name));
+      }
+    }
+    level = next;
+  }
+  return found;
+}
+
+/**
+ * The repository a path a reply gave is in, below the home folder: a thread in no project, or one that made a repository
+ * of its own, writes there (24 December: "Wanderwall", made by a thread whose own folder was empty). Null for a path in
+ * none, in a hidden folder (`~/.password-store`), reached through a link out of the home folder, or closed by macOS.
+ */
+async function repositoryOf(path: string, home: string, privacyCheck: (dir: string) => Promise<string | null>): Promise<{ root: string; path: string } | null> {
+  const plainHome = resolve(home);
+  if (NETWORK_PATH.test(path) || !isInside(path, plainHome) || (await privacyCheck(dirname(path))) || !linksStayInside(path, [plainHome])) return null;
+  const real = safeReal(path, home), realHome = safeReal(home, home);
+  if (!real || !realHome || !isInside(real, realHome) || (await privacyCheck(dirname(real)))) return null;
+  for (let dir = real; dir !== realHome && isInside(dir, realHome); dir = dirname(dir)) {
+    if (!existsSync(join(dir, ".git")) && !existsSync(join(dir, ".jj"))) continue;
+    return relative(realHome, dir).split(sep).some((s) => s.startsWith(".")) ? null : { root: dir, path: real };
+  }
+  return null;
+}
+
 /**
  * Whether a symlink's target climbs (`..`) after going down into a folder (`sub/../x`): that folder may be a link itself,
  * so the filesystem climbs out of wherever it points, not to the folder the target reads as. A leading run of `..`
@@ -303,7 +362,9 @@ export const contentHashOf = (text: string) =>
 export const toSummary = ({ canonicalPath: _, allowedRoot: __, ...summary }: DiscoveredDoc): DocSummary => summary;
 
 /**
- * Discovers, authorizes, inspects, and scores prose documents for one thread's reply.
+ * Discovers, authorizes, inspects, and scores prose documents for one thread's reply: those it links, in the thread's
+ * own folders or another repository the policy lets 10 & 2 see. With `query`, the ones that name says, best first, among
+ * those `replyText` (the thread's replies, newest first) links and every prose file in the same folders and repositories.
  * Returns internal DiscoveredDoc entries (which the caller registers and strips to DocSummary before sending).
  */
 export async function discoverDocuments(opts: {
@@ -315,8 +376,14 @@ export async function discoverDocuments(opts: {
   privacyCheck?: (dir: string) => Promise<string | null>;
   env?: NodeJS.ProcessEnv;
   home?: string;
+  query?: string;
+  /**
+   * Where a repository of its own, outside the thread's folders, may be looked for: the policy's `projects`. A path not
+   * already inside one of these as written is never touched. Absent: nowhere.
+   */
+  repositories?: string[] | "*";
 }): Promise<DiscoveredDoc[]> {
-  const { threadId, replyText, ctx, access, visibleProject, privacyCheck = (d) => privacyRefusal(d), env = process.env, home = homedir() } = opts;
+  const { threadId, replyText, ctx, access, visibleProject, privacyCheck = (d) => privacyRefusal(d), env = process.env, home = homedir(), query, repositories = [] } = opts;
   if (access === "off") return [];
 
   const projectRoots: string[] = [];
@@ -337,9 +404,20 @@ export async function discoverDocuments(opts: {
   const cwdRoot = addProjectRoot(ctx.cwd, ctx.worktreeTrusted === true);
   const projectRoot = addProjectRoot(ctx.projectRoot, false);
   const agentRoots = access === "all" ? agentDocRoots(ctx, env, home) : [];
-  if (!projectRoots.length && !agentRoots.length) return [];
   if (access === "all") plainRoots.push(...agentDocRoots(ctx, env, home, false));
   const allRoots = [...projectRoots, ...agentRoots, ...plainRoots];
+  /** A path outside every root, once its repository is taken as one (`addProjectRoot` still decides): its real path. */
+  const inRepository = async (path: string): Promise<string | null> => {
+    if (repositories !== "*" && !repositories.some((r) => isInside(path, r))) return null;
+    // An agent's link never makes macOS ask for a folder none of the thread's own are in.
+    const closed = protectedFolder(path, home);
+    if (closed && !plainRoots.some((r) => isInside(r, closed.root))) return null;
+    const repo = await repositoryOf(path, home, privacyCheck);
+    const root = repo && addProjectRoot(repo.root);
+    if (!root) return null;
+    if (!allRoots.includes(root)) allRoots.push(root);
+    return repo.path;
+  };
 
   // Relative links are read from a folder taken as a project root, never from a refused one (the home folder).
   const baseDir = cwdRoot ?? projectRoot;
@@ -365,6 +443,22 @@ export async function discoverDocuments(opts: {
     if (existsSync(implicitPlan)) push(implicitPlan, false, true);
   }
 
+  if (query !== undefined) {
+    // The folders the replies speak of, their files' included ("It's in `~/projects/wanderwall`"), are the thread's too.
+    const spoken = [...replyText.matchAll(/`((?:~|\/|[A-Za-z]:)[^`\n]{1,300})`/g)].map((m) => normalizeCandidate(m[1]!)).filter((p) => p !== null);
+    for (const p of new Set([...candidates.map((c) => c.normalized), ...spoken])) {
+      const path = expandTilde(p, home);
+      if (isAbsolute(path) && !NETWORK_PATH.test(path) && !allRoots.some((r) => isInside(resolve(path), r))) await inRepository(resolve(path));
+    }
+    for (const root of projectRoots) if (!(await privacyCheck(root))) for (const f of await proseFiles(root)) push(f, false, false);
+    const named = candidates.map((c) => {
+      const root = projectRoots.find((r) => isInside(c.normalized, r));
+      return { c, fit: namesFile(query, root ? join(basename(root), relative(root, c.normalized)) : c.normalized) };
+    });
+    const best = Math.max(...named.map((n) => n.fit), 0);
+    candidates.splice(0, Infinity, ...(best ? named.filter((n) => n.fit === best).map((n) => n.c) : []));
+  }
+
   const accepted: (DiscoveredDoc & { _fromWait: boolean; _implicit: boolean })[] = [];
   const seenCanonical = new Set<string>();
 
@@ -374,10 +468,15 @@ export async function discoverDocuments(opts: {
     // A network or device path (`\\host\share`, `//host/share`, `\\?\…`) is never touched: opening one can reach
     // another computer (on Windows, handing it the user's sign-in) or hang on an automount.
     if (NETWORK_PATH.test(expanded)) continue;
-    const resolved = isAbsolute(expanded) ? resolve(expanded) : baseDir ? resolve(baseDir, expanded) : null;
+    let resolved = isAbsolute(expanded) ? resolve(expanded) : baseDir ? resolve(baseDir, expanded) : null;
     if (!resolved || !PROSE_EXTS.has(extname(resolved).toLowerCase()) || windowsDevice(resolved)) continue;
-    // Nothing outside the allowed roots is looked at, not even to resolve its symlinks or check its privacy.
-    if (NETWORK_PATH.test(resolved) || !allRoots.some((r) => isInside(resolved, r))) continue;
+    // Outside the allowed roots, only a repository below the home folder is looked for; nothing else is touched.
+    if (NETWORK_PATH.test(resolved)) continue;
+    const at = resolved;
+    if (!allRoots.some((r) => isInside(at, r))) resolved = await inRepository(at);
+    if (!resolved) continue;
+    // Said by name, two files of one name are told apart by their folder, or the nearest is meant.
+    if (query !== undefined && accepted.some((d) => d.name.toLowerCase() === basename(at).toLowerCase())) continue;
 
     // On macOS, avoid touching a TCC-protected folder until privacyRefusal approves it.
     if (await privacyCheck(dirname(resolved))) continue;

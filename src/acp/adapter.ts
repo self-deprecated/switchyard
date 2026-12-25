@@ -244,7 +244,7 @@ export class AcpAdapter implements Adapter {
       const item: WorkItem = {
         id: f.id, title, group: group(f.cwd),
         status: pending ? "waiting" : busy ? "running" : p.status,
-        updatedAt, settled: !!overlay.settledAt && !newer(overlay.settledAt),
+        updatedAt, settled: !!overlay.settledAt && !newer(overlay.settledAt), settledAt: overlay.settledAt,
         snoozedUntil: overlay.snoozedUntil && Date.parse(overlay.snoozedUntil) > this.now() && !pending && !newer(overlay.snoozedAt) ? overlay.snoozedUntil : null,
         parentId: null, pendingQuestion: pending, questionId: pending ? hash(questionKey).slice(0, 16) : null,
         lastRunAt, wroteAt: p.wroteAt, createdAt: f.createdAt,

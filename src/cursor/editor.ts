@@ -55,9 +55,11 @@ export function cursorHookStatus(cursorDir: string): HookState {
   const copy = read(installedPath(cursorDir));
   let set: any;
   try { set = settings(cursorDir); } catch { return "missing"; }
-  const on = EVENTS.filter((e) => Array.isArray(set.hooks?.[e]) && set.hooks[e].some(ours)).length;
+  const mine = EVENTS.map((e) => Array.isArray(set.hooks?.[e]) ? set.hooks[e].find(ours) : undefined), on = mine.filter(Boolean).length;
+  // It names the Node that installed it, which an upgrade can remove.
+  const runs = mine.every((h) => !h || existsSync(/^"([^"]+)"/.exec(h.command)?.[1] ?? ""));
   if (!copy?.startsWith(MARKER) || !on) return "missing";
-  return copy === hookSource() && on === EVENTS.length ? "installed" : "outdated";
+  return copy === hookSource() && on === EVENTS.length && runs ? "installed" : "outdated";
 }
 /** Adds 10 & 2's hook beside whatever hooks are there. Cursor takes it up by itself. */
 export function installCursorHook(cursorDir: string, node = process.execPath): void {

@@ -1,8 +1,8 @@
 // What one link's brain has been given of `tenandtwo://work`, so the connector can say when to read again and answer a
 // read with only what changed. Pure bookkeeping: no I/O, no timers.
 import { createHash, randomBytes } from "node:crypto";
-import type { ActionKind, CliSignal, GroupCapability, LaunchProfile, CodingModel, Place, WirePlace, WorkItem } from "./contract.ts";
-import type { Rules } from "./policy.ts";
+import type { ActionKind, CliSignal, GroupCapability, LaunchProfile, CodingModel, Place, WirePlace, WorkItem, Older } from "./contract.ts";
+import { DEFAULT_SETTLED_DAYS, type ReachAccess, type Rules, type SettledDays } from "./policy.ts";
 import { redactOutbound } from "./redact.ts";
 import type { Held } from "./held.ts";
 
@@ -13,7 +13,7 @@ export type Connection = { prefix: string; name: string; connected: boolean; thr
  * `rules`: what sends and starts set up for later may do here; `schedules`: what this computer holds for later, always
  * whole (docs/launch/engine.md §5; stage 4a). An older brain ignores both.
  */
-export type View = { limitedProjects?: true; org?: string[]; items: WorkItem[]; places: Place[]; icons?: Record<string, string>; connections: Connection[]; refusals: Refusals; ceiling: LaunchProfile["runtimeMode"]; rules?: Rules; schedules?: Held[]; signals?: CliSignal[]; signalsRev?: number };
+export type View = { limitedProjects?: true; org?: string[]; items: WorkItem[]; places: Place[]; icons?: Record<string, string>; connections: Connection[]; refusals: Refusals; ceiling: LaunchProfile["runtimeMode"]; rules?: Rules; schedules?: Held[]; reach?: ReachAccess; signals?: CliSignal[]; signalsRev?: number; older?: Older };
 type WireItem = WorkItem & { threadGroupFrom?: number };
 /** On the wire, repeated groups refer to the first such row, and places share model catalogs. */
 export type Read = Omit<View, "items" | "places"> & { items: WireItem[]; places: WirePlace[]; catalogs: Record<string, CodingModel[]>; rev: string; full: boolean; removed: string[]; groupOnly?: string[] };
@@ -25,17 +25,20 @@ function maskFields(copy: Record<string, unknown>) {
 }
 
 /** A delta replaces a whole item, so absent optional times and question ids also clear old values.
- * Omit just these nulls to keep large reconnects under 8 MiB. Other nulls (e.g. group membership
- * and schedule guards) carry information. Leave the rows Sent uses for comparisons untouched. */
+ * The brain treats a missing typed pair as two unknown times. Omit it only when both are null.
+ * Other nulls (e.g. group membership and schedule guards) carry information. Leave the rows
+ * Sent uses for comparisons untouched. */
 export function encodeRead(read: Read): string {
   const wire = maskFields({ ...read, items: undefined });
   wire.items = read.items.map((i) => maskFields({
     ...i,
+    settledAt: undefined,
     lastRunAt: i.lastRunAt ?? undefined,
     questionId: i.questionId ?? undefined,
     visitedAt: i.visitedAt ?? undefined,
     wroteAt: i.wroteAt ?? undefined,
     createdAt: i.createdAt ?? undefined,
+    typed: i.typed?.at === null && i.typed.desk === null ? undefined : i.typed,
   }));
   return JSON.stringify(wire);
 }
@@ -142,7 +145,87 @@ function sameJson(a: unknown, b: unknown): boolean {
   }
   return true;
 }
-const rest = (v: View) => JSON.stringify([v.limitedProjects, v.connections, v.refusals, v.ceiling, v.rules ?? null, v.schedules ?? null, v.signalsRev ?? 0]);
+/**
+ * How far a place's `activeAt` may move before that alone is worth a notice. It moves all the time an agent works, and
+ * each notice keeps the account's brain awake; it only orders projects, and every other notice's read brings it up to date.
+ */
+const ACTIVE_AT_MS = 10 * 60_000;
+function samePlaces(sent: Place[], now: Place[]): boolean {
+  return sent.length === now.length && sent.every((a, k) => {
+    const b = now[k]!;
+    if (a === b) return true;
+    const near = a.activeAt === b.activeAt || Math.abs(Date.parse(b.activeAt ?? "") - Date.parse(a.activeAt ?? "")) < ACTIVE_AT_MS;
+    return near && sameJson(a, { ...b, activeAt: a.activeAt });
+  });
+}
+/** When anything last happened in a thread: a message, a reply, you opening it, or it being settled. Never when it was made. */
+function activeAt(i: WorkItem): number {
+  let at = active.get(i);
+  if (at === undefined) {
+    at = 0;
+    for (const t of [i.updatedAt, i.lastRunAt, i.wroteAt, i.typed?.at, i.visitedAt, i.settledAt]) {
+      const ms = t ? Date.parse(t) : NaN;
+      if (ms > at) at = ms;
+    }
+    if (Object.isFrozen(i)) active.set(i, at);
+  }
+  return at;
+}
+const active = new WeakMap<WorkItem, number>();
+
+const DAY_MS = 24 * 3600_000;
+export type Listed = { items: WorkItem[]; left: number };
+
+/**
+ * The threads the brain is told of, and how many top-level ones aren't among them (docs/launch/connector-threads.md):
+ * - every open thread, however old;
+ * - a settled one for `days` after anything last happened in it, so work in an old thread brings it back;
+ * - never a settled subagent, which nothing there names or acts on. They were 13,381 of a busy T3's 14,593 threads.
+ * One with an unsettled subagent somewhere below stays, so that one's root is still found.
+ */
+export function listed(items: WorkItem[], days: SettledDays = DEFAULT_SETTLED_DAYS, now = Date.now()): Listed {
+  const known = lists.get(items);
+  // The same snapshot gives the same list, so a quiet check still compares one reference, until a thread's days are up.
+  if (known && known.days === days && now >= known.at && now < known.until) return known;
+  const parents = new Set<string>();
+  const byId = new Map(items.map((i) => [i.id, i]));
+  for (const i of items) {
+    if (i.settled) continue;
+    for (let up = i.parentId; up !== null && !parents.has(up); up = byId.get(up)?.parentId ?? null) parents.add(up);
+  }
+  const kept = days === "all" ? Infinity : days * DAY_MS;
+  let left = 0, until = Infinity;
+  const out = items.filter((i) => {
+    if (!i.settled || parents.has(i.id)) return true;
+    if (i.parentId !== null) return false;
+    const ends = activeAt(i) + kept;
+    if (ends <= now) { left++; return false; }
+    if (ends < until) until = ends;
+    return true;
+  });
+  const list = { items: out, left, days, at: now, until };
+  if (Object.isFrozen(items)) { Object.freeze(out); lists.set(items, list); }
+  return list;
+}
+const lists = new WeakMap<WorkItem[], Listed & { days: SettledDays; at: number; until: number }>();
+
+/**
+ * At most `most` rows of a list too big to send, in their order: open threads before settled ones, then the most
+ * recently active. A computer with too much to say stays connected and says the most useful part.
+ */
+export function newest(list: Listed, most: number): Listed {
+  if (list.items.length <= most) return list;
+  const known = shorter.get(list.items);
+  if (known?.most === most) return { items: known.items, left: list.left + known.dropped };
+  const keep = new Set([...list.items].sort((a, b) => Number(a.settled) - Number(b.settled) || activeAt(b) - activeAt(a)).slice(0, most));
+  const items = list.items.filter((i) => keep.has(i));
+  const dropped = list.items.filter((i) => i.parentId === null && !keep.has(i)).length;
+  if (Object.isFrozen(list.items)) shorter.set(list.items, { most, items: Object.freeze(items) as WorkItem[], dropped });
+  return { items, left: list.left + dropped };
+}
+const shorter = new WeakMap<WorkItem[], { most: number; items: WorkItem[]; dropped: number }>();
+
+const rest = (v: View) => JSON.stringify([v.limitedProjects, v.connections, v.refusals, v.ceiling, v.rules ?? null, v.schedules ?? null, v.reach, v.signalsRev ?? 0, v.older]);
 
 // A check and its following read often compare the very same two snapshots. Remember which rows
 // Local replaced, inserted or removed, without keeping any earlier snapshot alive. A link
@@ -273,7 +356,7 @@ export class Sent {
         if (s.state === "open" && (s.verb === "ask" || s.wantsCall) && !this.openAskSignals.has(s.id)) { urgent = true; break; }
       }
     }
-    if (!any) any = !sameJson(this.places, v.places) || rest(v) !== this.others;
+    if (!any) any = !samePlaces(this.places, v.places) || rest(v) !== this.others;
     if (this.items === v.items) return { any, urgent };
     const rows = align(this.items, v.items);
     for (let k = 0; k < rows.items.length; k++) {
@@ -338,6 +421,7 @@ export class Sent {
     this.touched.clear();
     this.rev = `${this.prefix}-${++this.n}`;
     return { ...(v.limitedProjects ? { limitedProjects: true } : {}), ...(v.org?.length ? { org: v.org } : {}), rev: this.rev, full: !delta, items: packGroups(items), removed, ...(groupOnly.length ? { groupOnly } : {}), ...packed, ...(Object.keys(icons).length ? { icons } : {}), connections: v.connections, refusals: v.refusals, ceiling: v.ceiling,
-      ...(v.rules ? { rules: v.rules } : {}), ...(v.schedules ? { schedules: v.schedules } : {}), ...(v.signals?.length || v.signalsRev ? { signals: v.signals ?? [], signalsRev: v.signalsRev ?? 0 } : {}) };
+      ...(v.rules ? { rules: v.rules } : {}), ...(v.schedules ? { schedules: v.schedules } : {}), ...(v.reach ? { reach: v.reach } : {}), ...(v.older ? { older: v.older } : {}),
+      ...(v.signals?.length || v.signalsRev ? { signals: v.signals ?? [], signalsRev: v.signalsRev ?? 0 } : {}) };
   }
 }

@@ -9,8 +9,14 @@ export function appName(env = process.env): string {
   const config = managed(env);
   return config ? `${APP}-${config.namespace ?? "business"}` : APP;
 }
+/** 10 & 2 for Mac (mac/): the menu bar app that carries this connector and its own Node, so nothing is installed from npm. */
+export const MAC_APP = "10 & 2 for Mac";
+/** Its bundle ID (mac/project.yml), so System Settings' Login Items shows the connector under the app's name and icon. */
+export const MAC_APP_ID = "ai.selfdeprecated.driver.mac";
+/** Whether `script` is the copy inside that app: it's laid out there as an installed package, in the app's Resources. */
+export const inMacApp = (script: string = process.argv[1] ?? "") => /\.app\/Contents\/Resources\/node_modules\/10and2\//.test(script);
 export const configDirectory = (env: NodeJS.ProcessEnv = process.env) => join(env.XDG_CONFIG_HOME || join(homedir(), ".config"), appName(env));
-export const stateDirectory = (env: NodeJS.ProcessEnv = process.env) => join(env.XDG_STATE_HOME || join(homedir(), ".local", "state"), appName(env));
+export const stateDirectory = (env: NodeJS.ProcessEnv = process.env, name = appName(env)) => join(env.XDG_STATE_HOME || join(homedir(), ".local", "state"), name);
 /**
  * A database's path as SQLite can open it. On Windows SQLite passes the path on as it is, and Windows refuses one of
  * 260 characters or more (unless long paths are turned on), the files SQLite keeps beside it (`-journal`) included, where

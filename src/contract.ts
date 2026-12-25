@@ -33,6 +33,8 @@ export type WorkItem = {
   status: ItemStatus;
   updatedAt: string;
   settled: boolean;
+  /** When it was settled, for a connector choosing which settled threads to list. Never sent to the brain. */
+  settledAt?: string | null;
   /** Set only while the snooze is in effect. */
   snoozedUntil: string | null;
   /** The item this one was spawned by (a subagent's parent), or null for top-level work. */
@@ -80,6 +82,14 @@ export type WorkItem = {
   /** Content-hash key into the adapter's project `icons` map (T3-style repo favicon discovery). Absent when none found. */
   icon?: string;
 };
+
+/**
+ * Which settled threads a computer leaves out of its list: those with no activity for `days` (null: none for that
+ * reason). `left`: how many top-level threads aren't listed, for any reason.
+ */
+export type Older = { days: number | null; left: number };
+/** The top-level threads a computer lists, open (Later's too) and settled, and what it leaves out. */
+export type ListedThreads = Older & { open: number; settled: number };
 
 /**
  * A command a computer holds (Commands that wait; connector/src/gate.ts): the whole Bash call as the phone shows it
@@ -485,6 +495,10 @@ export type SignalAnswer = {
   by: "tap" | "reply" | "voice" | "cancel";
 };
 
+/** In increasing order. The computer can restrict requests, never grant permission to ring. */
+export const REACH_MODES = ["off", "notify", "ask", "call"] as const;
+export type ReachAccess = (typeof REACH_MODES)[number];
+
 /** One computer's signal channel, as an adapter spanning machines exposes it to the brain. */
 export type SignalLink = {
   /** Authenticated device id (used for authorization & state keys, never display label). */
@@ -492,6 +506,8 @@ export type SignalLink = {
   machine: string;
   prefix: string;
   tool: boolean;
+  /** Last reported local setting, including organization limits. Missing means unknown. */
+  reach?: ReachAccess;
   signals: CliSignal[];
   signalsRev: number;
   linked(): boolean;
@@ -526,13 +542,15 @@ export interface Adapter {
   readonly actions: readonly ActionKind[];
   /** What the machine holding `itemId` can do, when this adapter spans machines that may differ (an older connector). */
   actionsFor?(itemId: string): readonly ActionKind[];
+  /** Why a missing action on this thread or place is disabled by the organization, if it is. */
+  orgRefusalFor?(target: string, kind: ActionKind): string | null;
   /** Whether the current connection has loaded live data, for one item or the local adapter. */
   connected(itemId?: string): boolean;
   /** The work system holding `itemId` by its own name ("T3 Code"), as its machine last said, or null when it hasn't. */
   appOf?(itemId: string): string | null;
   /** Composite adapters identify local items for local health checks. Single adapters are local. */
   isLocal?(itemId: string): boolean;
-  connectionStatus?(): { name: string; connected: boolean }[];
+  connectionStatus?(): { name: string; connected: boolean; threads?: ListedThreads }[];
   /**
    * The computer holding `itemId` and whether it's reporting (`Link`), or null when this adapter can't tell (Lattice's
    * own threads): `list()` keeps a silent computer's last view, so its threads read as they were then.
@@ -553,6 +571,11 @@ export interface Adapter {
   firstAsk?(id: string): Promise<FirstAsk | null>;
   /** A linked document's redacted text, by thread and opaque doc id, or null when unsupported or unavailable. */
   readDocument?(itemId: string, docId: string): Promise<DocumentText | null>;
+  /**
+   * The documents `query` names ("the mechanics file"), among those any of the thread's replies link and the files in its
+   * workspace; `readDocument` reads one. Null when unsupported (a connector before 0.17.0) or turned off there.
+   */
+  findDocuments?(itemId: string, query: string): Promise<DocSummary[] | null>;
   /** Coding-agent token spend and/or live provider quota limits across connected machines, or null when unsupported. */
   readUsage?(query: UsageQuery): Promise<UsageSnapshot[] | null>;
   /**

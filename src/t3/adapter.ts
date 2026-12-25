@@ -602,6 +602,7 @@ export function toWorkItem(t: ShellThread, projects: Map<string, string>, now: n
     status,
     updatedAt: t.updatedAt,
     settled: t.settledAt != null && t.settledOverride !== "active",
+    settledAt: t.settledAt ?? null,
     snoozedUntil: snoozedUntil(t, now),
     parentId: t.lineage?.relationshipToParent === "subagent" ? (t.lineage.parentThreadId ?? null) : null,
     pendingQuestion: Boolean(t.pendingRuntimeRequest),

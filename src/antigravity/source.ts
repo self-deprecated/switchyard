@@ -18,7 +18,7 @@ import type { Settings } from "../acp/turn.ts";
 import { recentProcesses, type Proc } from "../acp/processes.ts";
 import { AntigravitySession } from "./session.ts";
 
-export const antigravityDir = () => join(homedir(), ".gemini", "antigravity-cli");
+export const antigravityDir = (home = homedir()) => join(home, ".gemini", "antigravity-cli");
 /** A process that's Antigravity's CLI: `agy …`, however it was started. */
 export const isAntigravity = (args: string[]) => /(?:^|[/\\])\.?agy(?:-wrapped|\.exe)?$/i.test(args[0] ?? "");
 

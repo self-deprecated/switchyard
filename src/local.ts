@@ -1,14 +1,14 @@
 // Several work systems on this machine. T3 keeps its old ids; the others own a prefix, so adding an adapter never
 // changes existing stars or operation keys. Policy is checked here even when a caller skips the voice-side check.
 import { checkReport, type SetupResult } from "./contract.ts";
-import type { Action, ActionKind, Adapter, DocumentText, FirstAsk, GroupCapability, PastReply, Place, Receipt, Report, UsageQuery, UsageSnapshot, WorkItem } from "./contract.ts";
-import { allows, answers, applyCeiling, ceilingRefusal, DEFAULT_POLL_SECONDS, isBuilder, ORG_REFUSAL, reachOf, rulesOf, steers, visible, viewCheck, withinCeiling, type Agent, type Policy, type PolicyCeiling, type ProjectCheck } from "./policy.ts";
+import type { Action, ActionKind, Adapter, DocSummary, DocumentText, FirstAsk, GroupCapability, PastReply, Place, Receipt, Report, UsageQuery, UsageSnapshot, WorkItem } from "./contract.ts";
+import { allows, answers, applyCeiling, ceilingRefusal, DEFAULT_POLL_SECONDS, isBuilder, ORG_REFUSAL, reachOf, rulesOf, steers, visible, viewCheck, withinCeiling, type Agent, type Policy, type PolicyCeiling, type ProjectCheck, DEFAULT_SETTLED_DAYS } from "./policy.ts";
 import { NAMES } from "./agents.ts";
 import { ANSWERED, promptRefusal } from "./util.ts";
 import { indexSends, typedOf, type Found, type Sent, type Write } from "./typed.ts";
 import { discoverDocuments, DocumentRegistry, toSummary, type ThreadDocContext } from "./documents.ts";
 import { ProjectIcons, type DiscoveredIcon } from "./icon.ts";
-import { replaceRows, spliceIndex, spliceRow, type Refusals, type View } from "./view.ts";
+import { replaceRows, spliceIndex, spliceRow, type Refusals, type View, listed, newest } from "./view.ts";
 import { privacyRefusal } from "./privacy.ts";
 
 /**
@@ -79,6 +79,9 @@ export type LocalAdapter = {
 /** Each work system's own name (agents.ts `NAMES`, which this file can't import without the adapters). */
 const SYSTEMS: Record<Agent, string> = { claude: "Claude Code", codex: "Codex", pi: "Pi", opencode: "OpenCode", gemini: "Gemini CLI", copilot: "Copilot CLI", cursor: "Cursor", antigravity: "Antigravity", vscode: "VS Code", t3: "T3 Code", lovable: "Lovable", v0: "v0" };
 const target = (a: Action) => a.kind === "start_work" ? a.placeId : a.itemId;
+
+/** How many of a thread's replies a search for a document by name looks through for what they link. */
+const SEARCHED_REPLIES = 20;
 
 /**
  * Why a start can't run on the model it names, said as "<place> said: …": Pi and OpenCode offer none through 10 & 2
@@ -260,14 +263,15 @@ export class Local implements Adapter {
     // Ordinary callers can reorder their list without disturbing the snapshot used by a link.
     return this.collect((items) => Object.isFrozen(items) ? [...items] : items);
   }
-  /** One snapshot for a linked check or read. No folder decision survives this synchronous callback. */
-  view(): Promise<View & { nextSnooze: number }> {
-    return this.collect((items, check, nextSnooze) => ({
-      items, nextSnooze, places: this.places(check), icons: this.icons(), connections: this.connections(),
+  /** One snapshot for a linked check or read: the threads `listed` picks, at most `most`. No folder decision survives this synchronous callback. */
+  view(most = Infinity): Promise<View & { nextSnooze: number }> {
+    const days = this.policy.settledDays ?? DEFAULT_SETTLED_DAYS;
+    return this.collect((all, check, nextSnooze) => { const { items, left } = newest(listed(all, days), most); return {
+      items, older: { days: days === "all" ? null : days, left }, nextSnooze, places: this.places(check), icons: this.icons(), connections: this.connections(),
       // A setup hint only. No path, count of excluded rows or probe outside the allowed folders.
       ...((this.original.projects !== "*" || this.blocked.has("projects")) && this.entries.some((e) => !isBuilder(e.prefix)) ? { limitedProjects: true as const } : {}),
       org: this.orgRestrictions, refusals: this.refusals(items, check), ceiling: this.ceiling, rules: this.rules,
-    }));
+    }; });
   }
   private async collect<T>(finish: (items: WorkItem[], check: ProjectCheck, nextSnooze: number) => T): Promise<T> {
     // Finish slow reads before taking any synchronous snapshot. This also lets a shell event finish
@@ -470,11 +474,34 @@ export class Local implements Adapter {
       ctx,
       access,
       visibleProject: (folder) => visible(this.policy, folder),
+      repositories: this.policy.projects,
     });
     if (docs !== this.docs) throw new Error(ORG_REFUSAL);
     if (!found.length) return rep;
     this.docs.register(id, found);
     return { ...rep, docs: found.map(toSummary) };
+  }
+  /** The thread's documents `query` names ("the mechanics file"), linked by any reply or in its workspace (documents.ts). */
+  async findDocuments(id: string, query: string): Promise<DocSummary[]> {
+    const access = this.policy.documents ?? "off";
+    if (access === "off") throw new Error(this.orgDocumentsOff ? ORG_REFUSAL : "Document reading is turned off on this computer.");
+    const r = this.thread(id);
+    const docs = this.docs;
+    const ctx = r.e.adapter.docContext?.(r.id);
+    if (!ctx) throw new Error("That thread isn't visible to 10 & 2.");
+    const [latest, past] = await Promise.all([r.e.adapter.report(r.id), r.e.adapter.replies?.(r.id) ?? []]);
+    const found = await discoverDocuments({
+      threadId: id,
+      replyText: [latest.text, ...past.slice(0, SEARCHED_REPLIES).map((p) => p.text)].join("\n\n"),
+      ctx,
+      access,
+      visibleProject: (folder) => visible(this.policy, folder),
+      repositories: this.policy.projects,
+      query,
+    });
+    if (docs !== this.docs) throw new Error(ORG_REFUSAL);
+    this.docs.register(id, found);
+    return found.map(toSummary);
   }
   async readDocument(id: string, docId: string): Promise<DocumentText> {
     const access = this.policy.documents ?? "off";

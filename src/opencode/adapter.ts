@@ -357,7 +357,7 @@ export class OpenCodeAdapter implements Adapter {
       const newer = (at: string | null) => !!at && !!v.lastRunAt && v.lastRunAt > at;
       const item: WorkItem = {
         id: s.id, title: untitled(s.title) ? `an OpenCode session in ${group(s.directory)}` : s.title, group: group(s.directory), status, updatedAt,
-        settled: !!overlay.settledAt && !newer(overlay.settledAt),
+        settled: !!overlay.settledAt && !newer(overlay.settledAt), settledAt: overlay.settledAt,
         snoozedUntil: overlay.snoozedUntil && Date.parse(overlay.snoozedUntil) > this.now() && !waiting && !newer(overlay.snoozedAt) ? overlay.snoozedUntil : null,
         parentId: null, pendingQuestion: waiting, questionId: pending?.id ?? (waiting ? v.asking?.partId ?? null : null), lastRunAt: v.lastRunAt, wroteAt: v.wroteAt,
         createdAt: iso(s.createdAt),

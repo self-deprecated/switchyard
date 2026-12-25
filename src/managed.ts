@@ -3,10 +3,11 @@ import { readFileSync } from "node:fs";
 import { originOf } from "./origin.ts";
 
 export type Managed = { brain: string; orgName?: string; namespace?: string; requireKeychain?: boolean };
+export const systemManagedPath = (platform = process.platform) => platform === "win32" ? "C:\\ProgramData\\10and2\\managed.json" : "/etc/10and2/managed.json";
 
 export function loadManaged(env: NodeJS.ProcessEnv = process.env, platform = process.platform): Managed | null {
   const override = env.TENANDTWO_MANAGED_CONFIG;
-  const path = override ?? (platform === "win32" ? "C:\\ProgramData\\10and2\\managed.json" : "/etc/10and2/managed.json");
+  const path = override ?? systemManagedPath(platform);
   let text: string;
   try { text = readFileSync(path, "utf8"); }
   catch (e) {

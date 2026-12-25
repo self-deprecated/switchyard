@@ -599,7 +599,7 @@ export class CodexAdapter implements Adapter {
       const item: WorkItem = {
         id: t.id, title: t.name?.trim() || (t.preview?.trim() ? titleFrom(t.preview) : `a Codex session in ${group(t.cwd)}`), group: group(t.cwd),
         status, updatedAt: iso(t.updatedAt) ?? new Date(this.now()).toISOString(),
-        settled: !!overlay.settledAt && !newer(overlay.settledAt),
+        settled: !!overlay.settledAt && !newer(overlay.settledAt), settledAt: overlay.settledAt,
         snoozedUntil: overlay.snoozedUntil && Date.parse(overlay.snoozedUntil) > this.now() && !pending && !newer(overlay.snoozedAt) ? overlay.snoozedUntil : null,
         parentId: null, pendingQuestion: pending, questionId, lastRunAt, wroteAt: wrote ? new Date(wrote).toISOString() : null, createdAt: iso(t.createdAt),
         // An approval is never given from 10 & 2 (`onRequest`): it waits for the user at Codex.
