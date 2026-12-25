@@ -561,6 +561,59 @@ test("reconnects when Codex's daemon restarts, and reads everything again", asyn
   assert.deepEqual((await adapter.list()).map((i) => i.id), [id]);
 });
 
+test("the first load reads several threads' turns at once, at most 8, each thread once", async (t) => {
+  let atOnce = 0, peak = 0;
+  const { fake, adapter } = await setup(t, { before: (fake, cwd) => {
+    for (let i = 0; i < 40; i++) fake.thread(cwd, { reply: `Answer ${i}` });
+    fake.handlers["thread/turns/list"] = async (p) => {
+      peak = Math.max(peak, ++atOnce); await pause(5); atOnce--;
+      return { data: fake.threads.get(p.threadId)!.turns };
+    };
+  } });
+  assert.equal(peak, 8);
+  assert.equal(fake.count("thread/turns/list"), 40);
+  assert.ok((await adapter.list()).every((i) => i.status === "completed"));
+});
+
+test("a connection lost midway through the first load stops it, and the next one reads only what's left", async (t) => {
+  const asked: string[] = [];
+  let dropped = 0;
+  const { fake, adapter } = await setup(t, { before: (fake, cwd) => {
+    for (let i = 0; i < 40; i++) fake.thread(cwd);
+    fake.handlers["thread/turns/list"] = async (p) => {
+      asked.push(p.threadId);
+      if (asked.length === 20) { dropped = 20; await fake.stop(); return HANG; }
+      if (dropped && fake.count("initialize") === 1) return HANG;
+      return { data: fake.threads.get(p.threadId)!.turns };
+    };
+  } });
+  assert.equal(adapter.isLoaded, false, "a load cut short isn't one");
+  const before = asked.length;
+  assert.ok(before < 20 + 8, `nothing more is asked once it's lost (${before})`);
+  await fake.listen();
+  await until(() => adapter.connected(), 5000 * SLOW);
+  assert.equal(new Set(asked).size, 40);
+  assert.ok(asked.length <= 40 + 8, `only what was being read is read again (${asked.length})`);
+  assert.ok((await adapter.list()).every((i) => i.status === "completed"));
+});
+
+test("a thread that changes while the first load runs is read as it is then", async (t) => {
+  let last = "", changed = false;
+  const { fake, adapter } = await setup(t, { before: (fake, cwd) => {
+    const now = Math.floor(Date.now() / 1000);
+    for (let i = 0; i < 30; i++) last = fake.thread(cwd, { updatedAt: now - 60 - i }).id;
+    fake.handlers["thread/turns/list"] = async (p) => {
+      if (!changed) { changed = true; fake.begin(last, "More"); fake.finish(last, "Changed midway."); }
+      await pause(5);
+      return { data: [...fake.threads.get(p.threadId)!.turns].reverse() };
+    };
+  } });
+  assert.equal(adapter.personWrites(last).length, 2, "its new turn is there once loaded");
+  await until(async () => (await adapter.report(last)).text === "Changed midway.");
+  assert.equal((await adapter.list()).find((i) => i.id === last)!.status, "completed");
+  void fake;
+});
+
 test("with no daemon (and starting one off), it isn't connected and refuses in words", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "driver-codex-none-"));
   const adapter = new CodexAdapter({ policy: { brain: "wss://x.invalid/c", projects: "*", actions: ["follow_up"], maxRuntimeMode: "auto", claude: false, t3: false, codex: true, opencode: false, pi: false, steer: true, answer: true, limits: {}, worktreeBase: "HEAD" },
