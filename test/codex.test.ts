@@ -16,6 +16,7 @@ import type { Policy } from "../src/policy.ts";
 import type { Action, LaunchProfile } from "../src/contract.ts";
 import { FakeCodex, HANG } from "./fixtures/codex/fake-daemon.ts";
 import { NODE, removeDir, SLOW } from "./fixtures/platform.ts";
+import { CodexRpc } from "../src/codex/rpc.ts";
 import { Local } from "../src/local.ts";
 import { ANSWERED } from "../src/util.ts";
 
@@ -613,6 +614,58 @@ test("a thread that changes while the first load runs is read as it is then", as
   await until(async () => (await adapter.report(last)).text === "Changed midway.");
   assert.equal((await adapter.list()).find((i) => i.id === last)!.status, "completed");
   void fake;
+});
+
+test("a daemon that slows down is read one thread at a time again, and a read that may wait for others has time for them all", async (t) => {
+  const asked: { ms: number; beside: number }[] = [];
+  const request = CodexRpc.prototype.request;
+  let open = 0;
+  t.after(() => { CodexRpc.prototype.request = request; });
+  CodexRpc.prototype.request = function (this: CodexRpc, method: string, params: unknown, ms = 20_000) {
+    if (method !== "thread/turns/list") return request.call(this, method, params, ms) as Promise<any>;
+    asked.push({ ms, beside: open++ });
+    return (request.call(this, method, params, ms) as Promise<any>).finally(() => { open--; });
+  };
+  // One call answered at a time: 30 quickly, then each past what counts as quick.
+  let last: Promise<unknown> = Promise.resolve(), answered = 0;
+  const { adapter } = await setup(t, { before: (fake, cwd) => {
+    for (let i = 0; i < 42; i++) fake.thread(cwd);
+    fake.handlers["thread/turns/list"] = async (p) => {
+      await (last = last.then(() => pause(answered++ < 30 ? 1 : 300)));
+      return { data: fake.threads.get(p.threadId)!.turns };
+    };
+  } });
+  assert.equal(adapter.isLoaded, true);
+  assert.equal(asked.length, 42);
+  assert.equal(asked[0]!.beside, 0, "the first is asked alone");
+  assert.equal(Math.max(...asked.map((a) => a.beside)), 7, "it widens while answers are quick");
+  assert.deepEqual(asked.slice(-3).map((a) => a.beside), [0, 0, 0], "and narrows when they aren't");
+  // Eight in turn at 20 s each is the longest the last of them waits when each alone would be in time.
+  for (const a of asked) assert.ok(a.ms >= (a.beside ? 160_000 : 20_000), JSON.stringify(a));
+});
+
+test("after a burst, the changed threads' turns are read several at once, never more than 8 with a load going on", async (t) => {
+  const ids: string[] = [];
+  let atOnce = 0, peak = 0;
+  const { fake, adapter } = await setup(t, { before: (fake, cwd) => {
+    for (let i = 0; i < 40; i++) ids.push(fake.thread(cwd, { status: { type: "idle" } }).id);
+    fake.handlers["thread/turns/list"] = async (p) => {
+      peak = Math.max(peak, ++atOnce); await pause(5); atOnce--;
+      return { data: [...fake.threads.get(p.threadId)!.turns].reverse() };
+    };
+  } });
+  peak = 0;
+  for (const id of ids) { fake.begin(id, "Go"); fake.finish(id, `Done ${id}.`); }
+  await until(async () => (await adapter.list()).every((i) => adapter.personWrites(i.id).length === 2));
+  assert.equal(peak, 8);
+  // A load and a burst's reads together: one lot after the other.
+  peak = 0;
+  for (const id of ids) { fake.threads.get(id)!.updatedAt += 5; (adapter as any).stale.add(id); }
+  (adapter as any).touch(ids[0]);
+  await pause(140);
+  await (adapter as any).refresh();
+  await until(() => !(adapter as any).turnsTimer && atOnce === 0);
+  assert.equal(peak, 8);
 });
 
 test("a burst of notifications makes the rows again a few times, not once each, and reads what's settled in one query a time", async (t) => {
