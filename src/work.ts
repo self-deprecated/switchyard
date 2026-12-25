@@ -21,6 +21,22 @@ export function gitRoot(cwd: string): string | null {
   }
 }
 
+/**
+ * When each project was last worked in: the newest `at` of its rows, by `key` of its root (`gitRoot`, or the folder itself
+ * outside a checkout). Each distinct folder is looked up once per call, and nothing is kept for the next: a `.git` can
+ * come or go between two.
+ */
+export function lastActive(rows: Iterable<{ cwd: string; at: string }>, key = (root: string) => root): Map<string, string> {
+  const keys = new Map<string, string>(), latest = new Map<string, string>();
+  for (const { cwd, at } of rows) {
+    let k = keys.get(cwd);
+    if (k === undefined) keys.set(cwd, k = key(gitRoot(cwd) ?? cwd));
+    const newest = latest.get(k);
+    if (newest === undefined || at > newest) latest.set(k, at);
+  }
+  return latest;
+}
+
 const MESSAGE_MAX = 8000;
 const TRUNCATED = "\n[Content truncated]\n";
 /**

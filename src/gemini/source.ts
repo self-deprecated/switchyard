@@ -91,14 +91,15 @@ export class GeminiSource implements Source {
       if (!root) continue;
       for (const f of files) {
         const path = join(this.tmp, folder, "chats", f);
-        seen.add(path);
         // `session-<time>-<first 8 of the id>.jsonl`: one Driver runs is read whatever its age.
         const prefix = /-([0-9a-f]{8})\.jsonl?$/.exec(f)?.[1];
         try { if (statSync(path).mtimeMs < sinceMs && ![...also].some((id) => id.startsWith(prefix ?? "-"))) continue; } catch { continue; }
+        seen.add(path);
         const found = this.read(path, root);
         if (found && (!out.has(found.id) || out.get(found.id)!.mtimeMs < found.mtimeMs)) out.set(found.id, found);
       }
     }
+    // Deleted, or too old to list by now: read again from the start if it's ever needed.
     for (const path of this.readers.keys()) if (!seen.has(path)) this.readers.delete(path);
     return [...out.values()];
   }

@@ -14,7 +14,7 @@ import type { ThreadDocContext } from "../documents.ts";
 import { answersFor } from "../claude/adapter.ts";
 import { Store } from "../claude/store.ts";
 import { describe, promptRefusal } from "../util.ts";
-import { firstAsk, folderOf, gitRoot, group } from "../work.ts";
+import { firstAsk, folderOf, gitRoot, group, lastActive } from "../work.ts";
 import { entryDirs, Host, readEntries, ROOT, type Said } from "./host.ts";
 import { project, type ChatState, type Projection } from "./chat.ts";
 
@@ -229,9 +229,9 @@ export class VSCodeAdapter implements Adapter {
     // Signed out, or no window open: it could start nothing.
     const link = this.starter();
     if (!link) return [];
-    const names = [...this.roots.values()].map((r) => basename(r));
+    const names = [...this.roots.values()].map((r) => basename(r)), latest = lastActive([...this.rows.values()].map((r) => ({ cwd: r.session.root, at: r.item.updatedAt })));
     return [...this.roots].map(([id, root]) => ({ id, name: basename(root) + (names.filter((n) => n === basename(root)).length > 1 ? ` (${id})` : ""), folder: folderOf(root),
-      activeAt: [...this.rows.values()].filter((r) => gitRoot(r.session.root) === root).map((r) => r.item.updatedAt).sort().at(-1) ?? null, models: link.models.map((m) => ({ ...m })) }));
+      activeAt: latest.get(root) ?? null, models: link.models.map((m) => ({ ...m })) }));
   }
   private starter(): Link | null { return [...this.links.values()].find((l) => l.models.length > 0) ?? null; }
   private get(id: string): Row {

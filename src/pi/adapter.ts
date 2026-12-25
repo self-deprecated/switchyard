@@ -10,7 +10,7 @@ import type { Action, ActionKind, Adapter, FirstAsk, PastReply, Place, Receipt, 
 import { allows, answers, registeredPlaces, steers, visible, withinCeiling } from "../policy.ts";
 import type { Policy } from "../policy.ts";
 import type { ThreadDocContext } from "../documents.ts";
-import { addWorktree, firstAsk, folderOf, gitRoot, group } from "../work.ts";
+import { addWorktree, firstAsk, folderOf, gitRoot, group, lastActive } from "../work.ts";
 import { Store } from "../claude/store.ts";
 import { pidState, procStart } from "../claude/registry.ts";
 import { answersFor } from "../claude/adapter.ts";
@@ -296,10 +296,12 @@ export class PiAdapter implements Adapter {
   places(): Place[] {
     if (!this.loaded || this.closed || !this.opts.policy.pi || !allows(this.opts.policy, "start_work", "pi")) return [];
     const roots = [...this.roots].filter(([, root]) => visible(this.opts.policy, root));
+    if (!roots.length) return [];
+    const latest = lastActive([...this.rows.values()].map((r) => ({ cwd: r.cwd, at: r.item.updatedAt })));
     const counts = new Map<string, number>();
     for (const [, root] of roots) counts.set(basename(root), (counts.get(basename(root)) ?? 0) + 1);
     return roots.map(([id, root]) => ({ id, name: basename(root) + ((counts.get(basename(root)) ?? 0) > 1 ? ` (${id})` : ""), folder: folderOf(root),
-      activeAt: [...this.rows.values()].filter((r) => (gitRoot(r.cwd) ?? r.cwd) === root).map((r) => r.item.updatedAt).sort().at(-1) ?? null, models: [] }));
+      activeAt: latest.get(root) ?? null, models: [] }));
   }
   async list(): Promise<WorkItem[]> { this.fresh(); return [...this.rows.values()].map((r) => ({ ...r.item })); }
   /** What a person typed in a session (session.ts's `writes`): `WorkItem.typed`. */

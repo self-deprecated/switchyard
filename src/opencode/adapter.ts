@@ -14,10 +14,10 @@ import { Store } from "../claude/store.ts";
 import { Tested } from "../checks.ts";
 import { t3Cwd } from "../claude/transcript.ts";
 import type { ThreadDocContext } from "../documents.ts";
-import { addWorktree, firstAsk, folderOf, gitRoot, group } from "../work.ts";
+import { addWorktree, firstAsk, folderOf, gitRoot, group, lastActive } from "../work.ts";
 import { ANSWERED, choicesOf, promptRefusal } from "../util.ts";
-import { childAncestors, dbPathFor, iso, isRunSession, messages, newUserMessages, projectRoots, questionsOf, runSteps, sessions, userMessageIds, view, withDb } from "./db.ts";
-import type { Asked, SessionRow, View } from "./db.ts";
+import { childAncestors, dbPathFor, iso, isRunSession, messages, newUserMessages, nothingKept, projectRoots, questionsOf, runSteps, sessions, userMessageIds, view, withDb } from "./db.ts";
+import type { Asked, Kept, SessionRow, View } from "./db.ts";
 import { driverSessions, readTurnHistory, v2Only } from "./v2.ts";
 import { activeSessions, alive, call, CallError, defaultLiveDir, endpointKey, events, healthy, pluginEndpoints, processes } from "./live.ts";
 import type { Endpoint, Proc } from "./live.ts";
@@ -93,6 +93,8 @@ export function answersFor(questions: Asked[], words: string): string[][] {
     return q.multiple && named.length ? named : named.length === 1 ? [named[0]!] : [words];
   });
 }
+/** How long after a session's last change its rows stay in memory, so the next change needn't read them all. */
+const KEEP_ROWS_MS = 10 * 60_000;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const untitled = (t: string) => !t.trim() || /^New session - \d{4}-\d\d-\d\dT/.test(t);
 function subagentProgress(titles: string[]): string {
@@ -135,7 +137,8 @@ export class OpenCodeAdapter implements Adapter {
   private dbError: string | null = null;
   private keys = new Map<string, string>();
   private questions = new Map<string, string | null>();
-  private cache = new Map<string, { signature: string; v: View }>();
+  /** Each session's view as last read (`at`), with its rows (`kept`) while it's being written. */
+  private cache = new Map<string, { signature: string; v: View; at: number; kept?: Kept }>();
   private projectDirs: string[] = [];
   private listeners = new Set<(ids: string[], urgent: boolean) => void>();
   private watchers = new Map<string, FSWatcher>();
@@ -290,14 +293,19 @@ export class OpenCodeAdapter implements Adapter {
         const found = v2 ? driverSessions(db, cutoff, liveIds, (id) => this.store.startedByDriver(id)) : sessions(db, cutoff, rootIds);
         for (const s of found) {
           const cached = this.cache.get(s.id);
-          if (cached?.signature === s.signature) { views.set(s.id, cached.v); continue; }
+          if (cached?.signature === s.signature) {
+            if (this.now() - cached.at > KEEP_ROWS_MS) cached.kept = undefined;
+            views.set(s.id, cached.v); continue;
+          }
+          // Its rows are kept from its first change on: most sessions never change again, and theirs would only fill memory.
+          const kept = cached && !v2 ? cached.kept ?? nothingKept() : undefined;
           let v: View;
           if (v2) v = readTurnHistory(db, s.id);
           else {
-            const { messages: msgs, parts } = messages(db, s.id);
+            const { messages: msgs, parts } = messages(db, s.id, kept);
             v = view(msgs, parts, s.agent);
           }
-          this.cache.set(s.id, { signature: s.signature, v }); views.set(s.id, v);
+          this.cache.set(s.id, { signature: s.signature, v, at: this.now(), kept }); views.set(s.id, v);
         }
         this.projectDirs = projectRoots(db);
         if (v2 !== this.v2) { this.v2 = v2; this.again = this.forceLive = true; }
@@ -448,10 +456,12 @@ export class OpenCodeAdapter implements Adapter {
   places(): Place[] {
     if (!this.loaded || this.closed || !this.opts.policy.opencode || !allows(this.opts.policy, "start_work", "opencode")) return [];
     const roots = [...this.roots].filter(([, root]) => visible(this.opts.policy, root));
+    if (!roots.length) return [];
+    const latest = lastActive([...this.rows.values()].map((r) => ({ cwd: r.s.directory, at: r.item.updatedAt })));
     const counts = new Map<string, number>();
     for (const [, root] of roots) counts.set(basename(root), (counts.get(basename(root)) ?? 0) + 1);
     return roots.map(([id, root]) => ({ id, name: basename(root) + ((counts.get(basename(root)) ?? 0) > 1 ? ` (${id})` : ""), folder: folderOf(root),
-      activeAt: [...this.rows.values()].filter((r) => (gitRoot(r.s.directory) ?? r.s.directory) === root).map((r) => r.item.updatedAt).sort().at(-1) ?? null, models: [] }));
+      activeAt: latest.get(root) ?? null, models: [] }));
   }
 
   async list(): Promise<WorkItem[]> { await this.fresh(); return [...this.rows.values()].map((r) => ({ ...r.item })); }

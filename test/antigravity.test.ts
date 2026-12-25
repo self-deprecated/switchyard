@@ -133,6 +133,19 @@ test("an open conversation is never sent to, reading a closed one doesn't make i
   assert.equal(await h.adapter.check(follow), null);
 });
 
+test("while agy holds its list locked, conversations are as last read, and a setup check says it couldn't read", async (t) => {
+  const h = home(t), id = h.conversation([user(0, "Fix it"), says(1, "Fixed.")]);
+  await h.adapter.start();
+  const agyDb = new DatabaseSync(join(h.dir, "conversation_summaries.db"));
+  t.after(() => agyDb.close());
+  agyDb.exec("BEGIN EXCLUSIVE");
+  assert.equal(h.source.find(id)?.id, id);
+  assert.equal((await h.adapter.list()).length, 1);
+  await assert.rejects(h.adapter.report(id, "setup"));
+  agyDb.exec("ROLLBACK");
+  assert.equal((await h.adapter.report(id, "setup")).text, "Fixed.");
+});
+
 test("a permission it waits on is read out and can't be answered from here", async (t) => {
   const h = home(t), id = h.conversation([user(0, "Ship it"), says(1, "", ["run_command", { toolSummary: "Deploy the site" }])], { status: "CASCADE_RUN_STATUS_RUNNING" });
   h.procs.push(agy);

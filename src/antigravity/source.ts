@@ -54,15 +54,19 @@ export class AntigravitySource implements Source {
   private wal(id: string) { return existsSync(join(this.dir, "conversations", `${id}.db-wal`)); }
   dirs(): string[] { return [this.dir, join(this.dir, "conversations"), ...[...this.readers.keys()].map((id) => this.logs(id))]; }
 
-  private rows(id?: string): Row[] {
+  private known: Row[] = [];
+  /** Every conversation. `agy` can hold the list locked for a moment as it starts or ends: then it's as last read. */
+  private rows(fresh = false): Row[] {
     const path = join(this.dir, "conversation_summaries.db");
-    if (!existsSync(path)) return [];
-    const db = new DatabaseSync(path, { readOnly: true });
+    if (!existsSync(path)) return this.known = [];
+    let db: DatabaseSync | undefined;
     try {
+      db = new DatabaseSync(path, { readOnly: true });
+      db.exec("PRAGMA busy_timeout = 200");
       const sql = `SELECT conversation_id id, title, workspace_uris folders, last_modified_time changed, status, step_count steps,
         parent_conversation_id parent FROM conversation_summaries`;
-      return (id ? db.prepare(`${sql} WHERE conversation_id = ?`).all(id) : db.prepare(sql).all()) as Row[];
-    } finally { db.close(); }
+      return this.known = db.prepare(sql).all() as Row[];
+    } catch (e) { if (fresh) throw e; return this.known; } finally { db?.close(); }
   }
   /** Whether the newest step waits on the user; asked only while something has the conversation open. */
   private waiting(id: string): boolean {
@@ -99,7 +103,7 @@ export class AntigravitySource implements Source {
     return out;
   }
   find(id: string, purpose?: "setup"): Found | null {
-    const row = uuid.test(id) ? this.rows(id)[0] : undefined;
+    const row = uuid.test(id) ? this.rows(purpose === "setup").find((r) => r.id === id) : undefined;
     return row ? this.read(row, purpose) : null;
   }
   open(found: Found[]): Set<string> {

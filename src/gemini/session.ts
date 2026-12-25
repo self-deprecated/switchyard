@@ -20,14 +20,19 @@ export function partsText(content: unknown): string {
  */
 export const ignoredUserText = (raw: string) => { const t = raw.trim(); return !t || raw.startsWith("/") || raw.startsWith("?") || t.startsWith("<session_context>") || t.startsWith("<hook_context>"); };
 
-type Raw = { id: string; timestamp?: unknown; type?: unknown; content?: unknown; toolCalls?: unknown };
+/** What's kept of a message: all `view` reads. The rest (tool results, diffs, images) is most of a file, and never read again. */
+type Kept = { id: string; timestamp: unknown; type: unknown; text: string; calls: boolean };
+const kept = (m: any): Kept => ({ id: m.id, timestamp: m.timestamp, type: m.type, text: partsText(m.content), calls: Array.isArray(m.toolCalls) && m.toolCalls.length > 0 });
+
+/** The metadata kept, for the same reason: a `$set` can carry a whole history (`messages`, which older releases wrote). */
+const META = ["sessionId", "projectHash", "startTime", "lastUpdated", "summary", "kind"] as const;
 
 export class GeminiSession {
   readonly path: string;
   private readonly lines: JsonLines | null;
-  private meta: Record<string, any> = {};
-  private messages = new Map<string, Raw>();
-  private cached: { msgs: Msg[]; projection: Projection } | null = null;
+  private meta: Partial<Record<typeof META[number], unknown>> = {};
+  private messages = new Map<string, Kept>();
+  private cached: { asks: string[]; projection: Projection } | null = null;
   mtime = "";
 
   constructor(path: string) { this.path = path; this.lines = path.endsWith(".jsonl") ? new JsonLines(path) : null; }
@@ -46,9 +51,9 @@ export class GeminiSession {
       // A whole JSON file, written at once: read again when it changes.
       try {
         const o = JSON.parse(readFileSync(this.path, "utf8"));
-        const { messages, ...meta } = o ?? {};
-        this.meta = meta; this.messages = new Map();
-        for (const m of Array.isArray(messages) ? messages : []) if (typeof m?.id === "string") this.messages.set(m.id, m);
+        this.meta = {}; this.messages = new Map();
+        this.setMeta(Object(o));
+        for (const m of Array.isArray(o?.messages) ? o.messages : []) if (typeof m?.id === "string") this.messages.set(m.id, kept(m));
         this.cached = null;
       } catch { /* half-written: the next read gets it */ }
       return;
@@ -58,6 +63,8 @@ export class GeminiSession {
     if (records.length || reset) this.cached = null;
     for (const r of records) this.apply(r);
   }
+
+  private setMeta(r: any) { for (const k of META) if (k in r) this.meta[k] = r[k]; }
 
   private apply(r: any) {
     if (!r || typeof r !== "object" || Array.isArray(r)) return;
@@ -69,22 +76,20 @@ export class GeminiSession {
       const p = r.$patch;
       for (const u of [...(typeof p.id === "string" ? [p] : []), ...(Array.isArray(p.updates) ? p.updates : [])]) {
         const m = typeof u?.id === "string" ? this.messages.get(u.id) : undefined;
-        if (m && u.content !== undefined) m.content = u.content;
-        if (m && Array.isArray(u.toolCalls) && Array.isArray(m.toolCalls)) {
-          for (const tc of u.toolCalls) { const own = (m.toolCalls as any[]).find((t) => t?.id === tc?.id); if (own && "result" in tc) own.result = tc.result; }
-        }
+        // Its `toolCalls` only replace results: they never add or remove a call.
+        if (m && u.content !== undefined) m.text = partsText(u.content);
       }
       for (const id of Array.isArray(p.removeIds) ? p.removeIds : []) this.messages.delete(id);
       if (Array.isArray(p.orderIds)) {
         const ordered = p.orderIds.filter((id: unknown) => typeof id === "string" && this.messages.has(id)) as string[];
-        const set = new Set(ordered), next = new Map<string, Raw>();
+        const set = new Set(ordered), next = new Map<string, Kept>();
         for (const [id, m] of this.messages) if (!set.has(id)) next.set(id, m);
         for (const id of ordered) next.set(id, this.messages.get(id)!);
         this.messages = next;
       }
-    } else if (r.$set && typeof r.$set === "object") Object.assign(this.meta, r.$set);
-    else if (typeof r.sessionId === "string" && typeof r.projectHash === "string") Object.assign(this.meta, r);
-    else if (typeof r.id === "string") { this.messages.delete(r.id); this.messages.set(r.id, { ...r }); }
+    } else if (r.$set && typeof r.$set === "object") this.setMeta(r.$set);
+    else if (typeof r.sessionId === "string" && typeof r.projectHash === "string") this.setMeta(r);
+    else if (typeof r.id === "string") { this.messages.delete(r.id); this.messages.set(r.id, kept(r)); }
   }
 
   /** The messages as the projection reads them. */
@@ -94,25 +99,23 @@ export class GeminiSession {
     for (const m of this.messages.values()) {
       const at = iso(m.timestamp);
       if (m.type === "user") {
-        const raw = partsText(m.content);
-        if (ignoredUserText(raw)) continue;
-        out.push({ id: m.id, at, k: "u", text: raw.trim() }); inTurn = true;
+        if (ignoredUserText(m.text)) continue;
+        out.push({ id: m.id, at, k: "u", text: m.text.trim() }); inTurn = true;
       } else if (m.type === "gemini") {
-        const calls = Array.isArray(m.toolCalls) && m.toolCalls.length > 0;
-        out.push({ id: m.id, at, k: "a", text: partsText(m.content), final: !calls });
-        if (calls) out.push({ id: `${m.id}:tools`, at, k: "t" });
-        inTurn = calls;
+        out.push({ id: m.id, at, k: "a", text: m.text, final: !m.calls });
+        if (m.calls) out.push({ id: `${m.id}:tools`, at, k: "t" });
+        inTurn = m.calls;
       } else if (m.type === "error" && inTurn) { out.push({ id: m.id, at, k: "e" }); inTurn = false; }
     }
     return out;
   }
-  private view() { return this.cached ??= (() => { const msgs = this.msgs(); return { msgs, projection: project(msgs) }; })(); }
+  private view() { return this.cached ??= (() => { const msgs = this.msgs(); return { asks: msgs.flatMap((m) => m.k === "u" ? [m.text] : []), projection: project(msgs) }; })(); }
   get projection(): Projection { return this.view().projection; }
   /** Whether the user has said anything in it yet (Gemini leaves files for sessions that never started). */
-  get started(): boolean { return this.view().msgs.some((m) => m.k === "u"); }
+  get started(): boolean { return this.view().asks.length > 0; }
   /** Whether a user message with exactly these words is in it, after the first `after` user messages. */
   says(words: string, after = 0): boolean {
-    return this.view().msgs.filter((m) => m.k === "u").slice(after).some((m) => m.k === "u" && m.text === words.trim());
+    return this.view().asks.slice(after).includes(words.trim());
   }
-  get userCount(): number { return this.view().msgs.filter((m) => m.k === "u").length; }
+  get userCount(): number { return this.view().asks.length; }
 }

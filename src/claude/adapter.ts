@@ -15,7 +15,7 @@ import type { Live } from "./registry.ts";
 import { Transcript, projectFolder, t3Cwd, typedUser } from "./transcript.ts";
 import { Store } from "./store.ts";
 import type { ThreadDocContext } from "../documents.ts";
-import { firstAsk, folderOf, gitRoot, group, worktreeStart } from "../work.ts";
+import { firstAsk, folderOf, gitRoot, group, lastActive, worktreeStart } from "../work.ts";
 import { ANSWERED, choicesOf, goAhead, promptRefusal } from "../util.ts";
 /** Kept here too, where the tests and Codex found it before it moved (util.ts). */
 export { goAhead };
@@ -536,10 +536,12 @@ export class ClaudeAdapter implements Adapter {
   places(): Place[] {
     if (!this.loaded || this.closed || !this.opts.policy.claude || !allows(this.opts.policy, "start_work", "claude")) return [];
     const roots = [...this.roots].filter(([, root]) => visible(this.opts.policy, root));
+    if (!roots.length) return [];
+    const latest = lastActive([...this.rows.values()].map((r) => ({ cwd: r.cwd, at: r.item.updatedAt })), placeId);
     const counts = new Map<string, number>();
     for (const [, root] of roots) counts.set(basename(root), (counts.get(basename(root)) ?? 0) + 1);
     return roots.map(([id, root]) => ({ id, name: basename(root) + ((counts.get(basename(root)) ?? 0) > 1 ? ` (${id})` : ""), folder: folderOf(root),
-      activeAt: [...this.rows.values()].filter((r) => placeId(gitRoot(r.cwd) ?? r.cwd) === id).map((r) => r.item.updatedAt).sort().at(-1) ?? null, models: this.models }));
+      activeAt: latest.get(id) ?? null, models: this.models }));
   }
   async list(): Promise<WorkItem[]> { this.fresh(); return [...this.rows.values()].map((r) => ({ ...r.item })); }
   /** What a person typed in a session, as its transcript says (transcript.ts `personWrote`): `WorkItem.typed`. */

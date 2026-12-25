@@ -109,22 +109,60 @@ export function childAncestors(db: DatabaseSync, ids: string[]): Map<string, { r
   return out;
 }
 
-export function messages(db: DatabaseSync, sessionId: string): { messages: Msg[]; parts: Part[] } {
-  const msgs = (db.prepare("SELECT id, time_created, data FROM message WHERE session_id = ? ORDER BY id").all(sessionId) as any[]).map((r): Msg | null => {
-    const d = json(r.data);
-    if (d?.role !== "user" && d?.role !== "assistant") return null;
-    return { id: r.id, role: d.role, parentId: typeof d.parentID === "string" ? d.parentID : null, created: d.time?.created ?? r.time_created,
-      completed: typeof d.time?.completed === "number" ? d.time.completed : null, finish: typeof d.finish === "string" ? d.finish : null,
-      error: d.error ? String(d.error.name ?? "Error") : null, agent: typeof d.agent === "string" ? d.agent : null, summary: d.summary === true };
-  }).filter((m): m is Msg => m !== null);
-  // Only what's needed of each part: a tool's output can be megabytes.
-  const parts = (db.prepare(`SELECT id, message_id, json_extract(data,'$.type') AS type, json_extract(data,'$.text') AS text,
+/** A session's rows as last read (at `readAt`), by id: when each was written, and what it said (null: a row the view doesn't use). */
+export type Kept = { readAt: number; messages: Map<string, { at: number; row: Msg | null }>; parts: Map<string, { at: number; row: Part | null }> };
+export const nothingKept = (): Kept => ({ readAt: 0, messages: new Map(), parts: new Map() });
+
+function msgOf(r: any): Msg | null {
+  const d = json(r.data);
+  if (d?.role !== "user" && d?.role !== "assistant") return null;
+  return { id: r.id, role: d.role, parentId: typeof d.parentID === "string" ? d.parentID : null, created: d.time?.created ?? r.time_created,
+    completed: typeof d.time?.completed === "number" ? d.time.completed : null, finish: typeof d.finish === "string" ? d.finish : null,
+    error: d.error ? String(d.error.name ?? "Error") : null, agent: typeof d.agent === "string" ? d.agent : null, summary: d.summary === true };
+}
+const partOf = (r: any): Part | null => r.type !== "text" && r.type !== "tool" ? null
+  : { id: r.id, messageId: r.message_id, type: r.type, text: typeof r.text === "string" ? r.text : null, synthetic: !!r.synthetic,
+    tool: r.tool ?? null, status: r.status ?? null, input: typeof r.input === "string" ? r.input : null };
+
+// Only what's needed of each part: a tool's output can be megabytes.
+const ROWS = {
+  message: "SELECT id, time_updated, time_created, data FROM message",
+  part: `SELECT id, time_updated, message_id, json_extract(data,'$.type') AS type, json_extract(data,'$.text') AS text,
       json_extract(data,'$.synthetic') AS synthetic, json_extract(data,'$.tool') AS tool, json_extract(data,'$.state.status') AS status,
       CASE WHEN json_extract(data,'$.tool') = 'question' THEN json_extract(data,'$.state.input') END AS input
-    FROM part WHERE session_id = ? AND json_extract(data,'$.type') IN ('text','tool') ORDER BY id`).all(sessionId) as any[])
-    .map((r): Part => ({ id: r.id, messageId: r.message_id, type: r.type, text: typeof r.text === "string" ? r.text : null, synthetic: !!r.synthetic,
-      tool: r.tool ?? null, status: r.status ?? null, input: typeof r.input === "string" ? r.input : null }));
-  return { messages: msgs, parts };
+    FROM part`,
+};
+/** Keeps a sum of times under 2^53, which node:sqlite can't read past. */
+const FOLD = 1_000_000_007;
+
+/**
+ * Brings `kept` up to date with one table's rows for a session, reading only what was written since. OpenCode sets
+ * time_updated on every write, inside the transaction that writes it, so a later write has the newest row's millisecond
+ * or a later one; or, once the clock has been set back past that row, the last read's or a later one. What that misses
+ * (a row deleted, the clock just set back, another database put in its place) leaves the number of rows or the sum of
+ * their times different from what's kept, and then every row is read again.
+ */
+function refresh<T>(db: DatabaseSync, table: keyof typeof ROWS, sessionId: string, readAt: number, kept: Map<string, { at: number; row: T | null }>, rowOf: (r: any) => T | null): T[] {
+  const read = (since: number) => {
+    for (const r of db.prepare(`${ROWS[table]} WHERE session_id = ? AND time_updated >= ?`).all(sessionId, since) as any[]) kept.set(r.id, { at: r.time_updated, row: rowOf(r) });
+  };
+  let newest = 0;
+  for (const k of kept.values()) if (k.at > newest) newest = k.at;
+  read(Math.min(newest, readAt));
+  if (newest) {
+    const now = db.prepare(`SELECT count(*) AS n, sum(time_updated % ${FOLD}) AS times FROM ${table} WHERE session_id = ?`).get(sessionId) as { n: number; times: number | null };
+    let times = 0;
+    for (const k of kept.values()) times += k.at % FOLD;
+    if (now.n !== kept.size || (now.times ?? 0) !== times) { kept.clear(); read(0); }
+  }
+  return [...kept].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).flatMap(([, k]) => k.row ?? []);
+}
+
+/** A session's messages and parts in order; given what an earlier read kept, only the rows written since are read. */
+export function messages(db: DatabaseSync, sessionId: string, kept = nothingKept(), now = Date.now()): { messages: Msg[]; parts: Part[] } {
+  const read = { messages: refresh(db, "message", sessionId, kept.readAt, kept.messages, msgOf), parts: refresh(db, "part", sessionId, kept.readAt, kept.parts, partOf) };
+  kept.readAt = now;
+  return read;
 }
 
 /** OpenCode's tools that change files: a check run before one of them is stale (stage 3.10). */
@@ -158,16 +196,22 @@ export function runSteps(db: DatabaseSync, sessionId: string, runId: string, own
   return steps;
 }
 
-/** The user's own words in a message: its text parts, leaving out what OpenCode added itself. */
-export function userText(parts: Part[], messageId: string): string {
-  return parts.filter((p) => p.messageId === messageId && p.type === "text" && !p.synthetic && p.text).map((p) => p.text!).join("\n");
+/** The user's own words in each message: its text parts, leaving out what OpenCode added itself. */
+function textsOf(parts: Part[]): (messageId: string) => string {
+  const texts = new Map<string, string>();
+  for (const p of parts) {
+    if (p.type !== "text" || p.synthetic || !p.text) continue;
+    const before = texts.get(p.messageId);
+    texts.set(p.messageId, before === undefined ? p.text : `${before}\n${p.text}`);
+  }
+  return (messageId) => texts.get(messageId) ?? "";
 }
-const assistantText = (parts: Part[], messageId: string) => userText(parts, messageId).trim();
 
 /** The user messages in a session that aren't in `known`, with their words: the evidence a message arrived. */
 export function newUserMessages(db: DatabaseSync, sessionId: string, known: Set<string>): { id: string; text: string }[] {
-  const { messages: msgs, parts } = messages(db, sessionId);
-  return msgs.filter((m) => m.role === "user" && !known.has(m.id)).map((m) => ({ id: m.id, text: userText(parts, m.id) }));
+  const ofMessage = db.prepare(`${ROWS.part} WHERE message_id = ? ORDER BY id`);
+  return [...userMessageIds(db, sessionId)].filter((id) => !known.has(id))
+    .map((id) => ({ id, text: textsOf((ofMessage.all(id) as any[]).flatMap((r) => partOf(r) ?? []))(id) }));
 }
 export function userMessageIds(db: DatabaseSync, sessionId: string): Set<string> {
   return new Set((db.prepare("SELECT id FROM message WHERE session_id = ? AND json_extract(data,'$.role') = 'user'").all(sessionId) as any[]).map((r) => r.id));
@@ -193,22 +237,23 @@ export function questionsOf(input: unknown): Asked[] {
  * turn's last step, finished without error and not handing over to a tool, with text.
  */
 export function view(msgs: Msg[], parts: Part[], sessionAgent: string | null = null): View {
+  const userText = textsOf(parts), assistantText = (messageId: string) => userText(messageId).trim();
   const assistants = msgs.filter((m) => m.role === "assistant" && !m.summary);
   const lastOfTurn = new Map<string, Msg>();
   for (const m of assistants) if (m.parentId) lastOfTurn.set(m.parentId, m);
   const last = assistants.at(-1) ?? null;
   const newest = msgs.at(-1) ?? null;
-  const users = msgs.filter((m) => m.role === "user" && userText(parts, m.id).trim());
-  const finals = assistants.filter((m) => m.parentId && lastOfTurn.get(m.parentId) === m && m.completed !== null && !m.error && m.finish !== "tool-calls" && assistantText(parts, m.id));
-  const replies: PastReply[] = finals.map((m) => ({ runId: m.parentId, messageId: m.id, at: iso(m.completed)!, text: assistantText(parts, m.id),
-    prompt: m.parentId ? userText(parts, m.parentId) || null : null })).reverse();
+  const users = msgs.filter((m) => m.role === "user" && userText(m.id).trim());
+  const finals = assistants.filter((m) => m.parentId && lastOfTurn.get(m.parentId) === m && m.completed !== null && !m.error && m.finish !== "tool-calls" && assistantText(m.id));
+  const replies: PastReply[] = finals.map((m) => ({ runId: m.parentId, messageId: m.id, at: iso(m.completed)!, text: assistantText(m.id),
+    prompt: m.parentId ? userText(m.parentId) || null : null })).reverse();
   let outcome: View["outcome"];
   if (!last || newest?.role === "user") outcome = "idle";
   else if (last.error) outcome = last.error === "MessageAbortedError" ? "cancelled" : "failed";
   else if (last.completed === null) outcome = "incomplete";
   else outcome = "completed";
   const turn = last?.parentId ? assistants.filter((m) => m.parentId === last.parentId) : [];
-  const progress = outcome === "incomplete" ? turn.map((m) => assistantText(parts, m.id)).filter(Boolean).at(-1) ?? null : null;
+  const progress = outcome === "incomplete" ? turn.map((m) => assistantText(m.id)).filter(Boolean).at(-1) ?? null : null;
   const question = outcome === "incomplete" && last ? parts.find((p) => p.messageId === last.id && p.tool === "question" && (p.status === "running" || p.status === "pending")) : undefined;
   const questions = question ? questionsOf(question.input) : [];
   const head = replies[0], firstAt = iso(users[0]?.created);
@@ -220,10 +265,10 @@ export function view(msgs: Msg[], parts: Part[], sessionAgent: string | null = n
     asking: question && questions.length ? { partId: question.id, questions } : null,
     going: outcome === "incomplete" ? last?.parentId ?? null : null,
     agent: last?.agent ?? [...msgs].reverse().find((m) => m.agent)?.agent ?? sessionAgent,
-    first: users[0] && firstAt ? { text: userText(parts, users[0].id), at: firstAt } : null,
+    first: users[0] && firstAt ? { text: userText(users[0].id), at: firstAt } : null,
     writes: newestWrites(users.slice(1).flatMap((m) => {
       const at = iso(m.created);
-      return at ? [{ at, digest: digestOf(userText(parts, m.id)), desk: false }] : [];
+      return at ? [{ at, digest: digestOf(userText(m.id)), desk: false }] : [];
     })),
   };
 }

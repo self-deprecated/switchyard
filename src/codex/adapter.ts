@@ -20,7 +20,7 @@ import { Store } from "../claude/store.ts";
 import { t3Cwd } from "../claude/transcript.ts";
 import { titleFrom } from "../t3/adapter.ts";
 import type { ThreadDocContext } from "../documents.ts";
-import { addWorktree, firstAsk, folderOf, gitRoot, group } from "../work.ts";
+import { addWorktree, firstAsk, folderOf, gitRoot, group, lastActive } from "../work.ts";
 import { ANSWERED, choicesOf, goAhead, promptRefusal } from "../util.ts";
 import { digestOf, newest, type Write } from "../typed.ts";
 import { VERSION } from "../version.ts";
@@ -678,11 +678,12 @@ export class CodexAdapter implements Adapter {
   places(): Place[] {
     if (!this.loaded || this.closed || !this.opts.policy.codex || !allows(this.opts.policy, "start_work", "codex")) return [];
     const roots = [...this.roots].filter(([, root]) => visible(this.opts.policy, root));
+    if (!roots.length) return [];
+    const latest = lastActive([...this.rows.values()].map((r) => ({ cwd: r.thread.cwd, at: r.item.updatedAt })), (root) => this.placeKey(root));
     const counts = new Map<string, number>();
     for (const [, root] of roots) counts.set(basename(root), (counts.get(basename(root)) ?? 0) + 1);
     return roots.map(([id, root]) => ({ id, name: basename(root) + ((counts.get(basename(root)) ?? 0) > 1 ? ` (${id})` : ""), folder: folderOf(root),
-      activeAt: [...this.rows.values()].filter((r) => this.placeKey(gitRoot(r.thread.cwd) ?? r.thread.cwd) === this.placeKey(root))
-        .map((r) => r.item.updatedAt).sort().at(-1) ?? null, models: this.models }));
+      activeAt: latest.get(this.placeKey(root)) ?? null, models: this.models }));
   }
 
   async list(): Promise<WorkItem[]> { return [...this.rows.values()].map((r) => ({ ...r.item })); }
