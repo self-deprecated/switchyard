@@ -30,7 +30,11 @@ export class CopilotSource implements Source {
   readonly dir: string;
   private readonly readers = new Map<string, CopilotSession>();
 
-  constructor(opts: { dir?: string; command?: string[] } = {}) {
+  private readonly vscode: boolean;
+
+  /** `vscode`: list the sessions VS Code runs too, which are in the same folder; off where VS Code's own adapter does. */
+  constructor(opts: { dir?: string; command?: string[]; vscode?: boolean } = {}) {
+    this.vscode = opts.vscode ?? true;
     this.dir = resolve(opts.dir ?? copilotDir());
     this.command = opts.command ?? ["copilot", "--acp"];
   }
@@ -47,7 +51,7 @@ export class CopilotSource implements Source {
     let s = purpose === "setup" ? new CopilotSession(dir) : this.readers.get(id);
     if (!s) { s = new CopilotSession(dir); this.readers.set(id, s); }
     s.read();
-    if (s.id !== id || !s.cwd) return null;
+    if (s.id !== id || !s.cwd || (!this.vscode && s.client === "vscode-agent-host")) return null;
     const session = s;
     return { id, cwd: s.cwd, sessionDir: s.dir, title: s.name, createdAt: s.createdAt, mtimeMs: s.mtimeMs, projection: s.projection, started: s.started,
       question: s.question, userCount: s.userCount, says: (w, after) => session.says(w, after), holders: s.holders() };

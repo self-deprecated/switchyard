@@ -104,6 +104,7 @@ export function agentDocRoots(ctx: ThreadDocContext, env: NodeJS.ProcessEnv = pr
       roots.push(join(cursorDir, "plans"));
       break;
     case "codex":
+    case "vscode":
     case "opencode":
     case "pi":
       break;

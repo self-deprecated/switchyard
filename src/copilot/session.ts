@@ -46,6 +46,8 @@ export class CopilotSession {
 
   get id(): string | null { return this.workspace.id || null; }
   get cwd(): string | null { return this.workspace.cwd || null; }
+  /** What last ran it: VS Code's agent host keeps its Copilot sessions here too. */
+  get client(): string | null { return this.workspace.last_client_name || this.workspace.client_name || null; }
   /** Its title when the user named it; otherwise Copilot's is only its first words, which Driver says its own way. */
   get name(): string | null { return this.workspace.user_named === "false" ? null : this.workspace.name?.trim() || null; }
   get createdAt(): string | null { return iso(this.workspace.created_at); }

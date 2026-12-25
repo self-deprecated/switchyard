@@ -12,6 +12,7 @@ import { AcpAdapter, type Source } from "./acp/adapter.ts";
 import { GeminiSource } from "./gemini/source.ts";
 import { CopilotSource } from "./copilot/source.ts";
 import { AntigravitySource } from "./antigravity/source.ts";
+import { VSCodeAdapter } from "./vscode/adapter.ts";
 import { Local, type LocalAdapter } from "./local.ts";
 import { visible, type Policy } from "./policy.ts";
 import { describe } from "./util.ts";
@@ -63,9 +64,10 @@ export function createAdapters(opts: AdapterOptions) {
     policy.pi && new PiAdapter({ ...settings("pi"), agentDir: piAgentDir(), entryScript }),
     policy.opencode && new OpenCodeAdapter(settings("opencode")),
     policy.gemini && acp(new GeminiSource()),
-    policy.copilot && acp(new CopilotSource()),
+    policy.copilot && acp(new CopilotSource({ vscode: !policy.vscode })),
     policy.antigravity && acp(new AntigravitySource()),
     policy.cursor && new CursorAdapter(settings("cursor")),
+    policy.vscode && new VSCodeAdapter({ ...settings("vscode"), client: opts.client }),
   ].filter((a) => !!a);
   // Only T3 has backend command IDs. An uncertain native send must never be repeated.
   const adapter = new Local([
