@@ -97,7 +97,8 @@ export function createAdapters(opts: AdapterOptions) {
   ], policy, () => ledger.sends(), (key, found) => {
     try { ledger.claim(key, found); } catch (e) { log(`ledger: couldn't keep a send's message (${describe(e)})`); }
   }, () => ledger.sendsVersion);
-  // Start independently. An unavailable agent cannot stop the others from working.
+  // Start independently. An unavailable agent cannot stop the others from working, nor `start` from ending: T3 Code and
+  // Codex go on looking for a server that isn't there, and `watch` tells when it is.
   const start = () => Promise.all(coding.map(async (a) => {
     try {
       await a.start();

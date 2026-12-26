@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { AddressInfo } from "node:net";
@@ -2507,6 +2507,121 @@ test("T3Adapter: a real refused connection is known as one", async () => {
   for (let n = 0; n < 500 && !said.length; n++) await new Promise((r) => setTimeout(r, 20));
   await adapter.close();
   assert.match(said[0] ?? "", /retrying every second/);
+});
+
+/** Whether it ended (or threw) in `ms`: a `start` that waits for T3 to open never does. */
+const ends = (started: Promise<unknown>, ms = 5000) => {
+  let timer: NodeJS.Timeout;
+  return Promise.race([started.then(() => true), new Promise<boolean>((r) => { timer = setTimeout(() => r(false), ms); })]).finally(() => clearTimeout(timer));
+};
+const seen = async (check: () => boolean, what: string) => { for (let n = 0; n < 500 && !check(); n++) await new Promise((r) => setTimeout(r, 20)); assert.ok(check(), what); };
+/** `fetch` finds nothing listening until `open()`, on a port nothing else can take meanwhile. */
+function closedUntil(t: TestContext) {
+  const real = globalThis.fetch;
+  let open = false, tries = 0;
+  t.mock.method(globalThis, "fetch", async (...a: Parameters<typeof fetch>) => {
+    if (open) return real(...a);
+    tries++;
+    throw Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error("refused"), { code: "ECONNREFUSED" }) });
+  });
+  return { open: () => { open = true; }, tries: () => tries };
+}
+
+test("createAdapters: start() ends while T3 Code is closed; the others are listed, T3's threads are told when it opens, and until then nothing is sent or called gone", { timeout: 30000 }, async (t) => {
+  const { createAdapters, Ledger } = await import("../src/index.ts");
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "switchyard-start-"))), project = join(dir, "project"), sessions = join(dir, "pi", "sessions", "--p--");
+  mkdirSync(project); mkdirSync(sessions, { recursive: true });
+  const id = "abcdef12-0000-4000-8000-000000000000", at = new Date(Date.now() - 60_000).toISOString();
+  writeFileSync(join(sessions, `${at.replace(/[:.]/g, "-")}_${id}.jsonl`), [
+    { type: "session", version: 3, id, timestamp: at, cwd: project },
+    { type: "message", id: "a1", parentId: null, timestamp: at, message: { role: "user", content: "Do it", timestamp: 1 } },
+  ].map((x) => JSON.stringify(x) + "\n").join(""));
+  writeFileSync(join(dir, "t3.mjs"), `if (process.argv[4] === "issue") console.log(JSON.stringify({ token: "good", sessionId: "s", expiresAt: new Date(Date.now() + 86400000).toISOString() }));`);
+  if (WINDOWS) writeFileSync(join(dir, "t3.cmd"), `@node "%~dp0\\t3.mjs" %*\r\n`);
+  else writeFileSync(join(dir, "t3"), `#!/bin/sh\nexec "${NODE}" "${join(dir, "t3.mjs")}" "$@"\n`, { mode: 0o755 });
+  const sent: any[] = [];
+  const t3 = await fakeT3({ onRequest: (f, ws) => {
+    if (f.tag === "orchestration.subscribeShell") ws.send(JSON.stringify({ _tag: "Chunk", requestId: f.id, values: [{ kind: "snapshot", snapshot: { projects: [{ id: "p1", title: "test", workspaceRoot: project }], threads: [thread("one")] } }] }));
+    if (f.tag === "orchestration.dispatchCommand") { sent.push(f.payload); exit(ws, f.id, { sequence: 1 }); }
+  } });
+  const env: Record<string, string> = { T3_URL: t3.base, T3CODE_HOME: t3Folder(t).home, PI_CODING_AGENT_DIR: join(dir, "pi") };
+  const before = Object.fromEntries(Object.keys(env).map((k) => [k, process.env[k]]));
+  Object.assign(process.env, env);
+  const off = Object.fromEntries(["claude", "codex", "opencode", "gemini", "copilot", "antigravity", "cursor", "vscode"].map((a) => [a, false]));
+  const policy = parsePolicy(JSON.stringify({ brain: "ws://localhost", projects: [project], actions: ["follow_up"], agents: { ...off, t3: true, pi: true } }));
+  const ledger = new Ledger(join(dir, "ledger")), errors: string[] = [];
+  const { adapter, start } = createAdapters({ policy, directory: join(dir, "state"), ledger, log: () => {}, t3Cli: join(dir, "t3"), onT3Error: (e) => errors.push(e) });
+  t.after(async () => {
+    await adapter.close(); await ledger.close();
+    for (const [k, v] of Object.entries(before)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    t3.close(); removeDir(dir);
+  });
+  const network = closedUntil(t);
+  let told = 0;
+  adapter.watch(() => told++);
+
+  assert.equal(await ends(start()), true, "start() ends");
+  assert.deepEqual((await adapter.list()).map((i) => i.id), [`pi:${id}`]);
+  // Not there yet, which isn't the same as having no threads.
+  assert.deepEqual([adapter.isLoaded, adapter.allLoaded, adapter.ready("one"), adapter.connected("one")], [true, false, false, false]);
+  assert.deepEqual(adapter.connectionStatus(), [{ name: "t3", connected: false }, { name: "pi", connected: true }]);
+  const follow = { kind: "follow_up", itemId: "one", message: "Go on." } as const;
+  assert.equal(await adapter.check(follow), "T3 is not connected right now.");
+  assert.deepEqual(await adapter.execute(follow, "k1"), { ok: false, error: "T3 is not connected right now." });
+  await assert.rejects(adapter.report("one"), /not connected/);
+  assert.equal(await adapter.checkReply("one"), "failed");
+  assert.deepEqual(errors, []);
+
+  const earlier = told;
+  network.open();
+  await seen(() => adapter.allLoaded, "T3's threads arrive by themselves");
+  assert.ok(told > earlier, "and the listener is told");
+  assert.deepEqual((await adapter.list()).map((i) => i.id).sort(), ["one", `pi:${id}`]);
+  assert.deepEqual(await adapter.execute(follow, "k1"), { ok: true });
+  assert.equal(sent.length, 1);
+});
+
+test("T3Adapter: start ends at the first sign that T3 isn't there, and goes on connecting; one that says nothing gets 10 s", { timeout: 30000 }, async (t) => {
+  const good = async () => ({ token: "good", sessionId: "s1", expiresAt: new Date(Date.now() + 86_400_000).toISOString() });
+  const host = (baseUrl: string, issue = good) => new T3Adapter({ baseUrl, cli: ["t3"], label: "test", log: () => {}, auth: { issue, revoke: async () => {} } });
+
+  await t.test("its CLI is missing, it isn't ready, it drops the connection", async (t) => {
+    let runs = 0, tickets = 0, shells = 0;
+    const onRequest = (f: any, ws: WebSocket) => { if (f.tag === "orchestration.subscribeShell") shell(ws, f.id, [thread("a")]); };
+    const [up, unready, drops] = await Promise.all([fakeT3({ onRequest }), fakeT3({ onRequest, ready: () => ++tickets > 1 }), fakeT3({ onRequest: (f, ws) => { if (++shells > 1) onRequest(f, ws); else ws.terminate(); } })]);
+    const adapters = [host(up.base, async () => { if (++runs === 1) throw Object.assign(new Error("missing"), { code: "ENOENT" }); return good(); }), host(unready.base), host(drops.base)];
+    t.after(async () => { await Promise.all(adapters.map((a) => a.close())); for (const s of [up, unready, drops]) s.close(); });
+    assert.deepEqual(await Promise.all(adapters.map((a) => ends(a.start()))), [true, true, true]);
+    assert.deepEqual(adapters.map((a) => a.isLoaded), [false, false, false]);
+    // Asked directly, it still waits rather than say there are no threads.
+    assert.deepEqual((await Promise.all(adapters.map((a) => a.list()))).map((l) => l.length), [1, 1, 1]);
+  });
+
+  await t.test("it answers nothing, or is closed meanwhile", async (t) => {
+    const mute = await fakeT3({ onRequest: () => {} });
+    t.after(() => mute.close());
+    const silent = host(mute.base), closed = host(mute.base);
+    t.after(() => Promise.all([silent.close(), closed.close()]));
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let ended = 0;
+    const started = silent.start().then(() => ended++), stopped = closed.start();
+    const turn = async () => { for (let n = 0; n < 50; n++) await new Promise((r) => setImmediate(r)); };
+    await closed.close();
+    await stopped;
+    t.mock.timers.tick(9_999); await turn();
+    assert.equal(ended, 0, "a large account on a slow link needs a while");
+    t.mock.timers.tick(1);
+    await started;
+    assert.equal(silent.isLoaded, false);
+  });
+
+  await t.test("it's there: its threads are, when start ends", async (t) => {
+    const slow = await fakeT3({ onRequest: (f, ws) => { if (f.tag === "orchestration.subscribeShell") setTimeout(() => shell(ws, f.id, [thread("a")]), 300); } });
+    const adapter = host(slow.base);
+    t.after(async () => { await adapter.close(); slow.close(); });
+    await adapter.start();
+    assert.deepEqual([adapter.isLoaded, adapter.connected()], [true, true]);
+  });
 });
 
 test("standalone T3 answers unavailable while T3 is closed or its CLI is missing, and an uncertain send stays uncertain", { skip: process.platform === "win32", timeout: 30000 }, async (t) => {
