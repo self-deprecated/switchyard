@@ -43,6 +43,8 @@ export type AdapterOptions = {
    * opened, and asks the agents only for what the request uses. It never starts new work, so no agent lists its models.
    */
   once?: Request["action"];
+  /** With `once`, the one session a read or send is for, by its agent's own id: T3 Code is then asked for just that where it can be. */
+  only?: string;
 };
 
 export function createAdapters(opts: AdapterOptions) {
@@ -56,7 +58,7 @@ export function createAdapters(opts: AdapterOptions) {
   const t3 = policy.t3 ? new T3Adapter({
     ...(process.env.T3_URL ? { baseUrl: process.env.T3_URL } : {}), cli: t3Cli, label, log, policy, worktreeBase: policy.worktreeBase,
     visible: (root, check = visible) => check(policy, root),
-    ...(opts.once ? { onceMs: ONCE_MS, auth: keptAuth(t3Cli, label, [process.env.T3_URL, t3Home()]) } : {}),
+    ...(opts.once ? { onceMs: ONCE_MS, only: opts.only, auth: keptAuth(t3Cli, label, [process.env.T3_URL, t3Home()]) } : {}),
     onRevoked: () => opts.onT3Error?.("T3 Code refused the session (revoked there?)"),
     onHolds: (held) => opts.onHolds?.("t3", held),
   }) : null;

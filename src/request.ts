@@ -53,6 +53,7 @@ export async function request(input: Request, policyFile: string, state: string)
   try {
     const { adapter, start } = createAdapters({
       directory, policy, ledger, log: () => {}, once: request.action,
+      only: request.action === "list" ? undefined : request.id.slice(agent.length + 1),
       // Prefer the CLI matching the running server after a T3 upgrade.
       t3Cli: agent === "t3" ? process.env.T3_CLI ?? which("t3-running") ?? "t3" : undefined,
     });

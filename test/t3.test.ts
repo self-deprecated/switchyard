@@ -16,7 +16,7 @@ import { Local } from "../src/local.ts";
 import { parsePolicy } from "../src/policy.ts";
 import { ANSWERED } from "../src/util.ts";
 import { worktreeStart } from "../src/work.ts";
-import type { LaunchProfile } from "../src/contract.ts";
+import type { LaunchProfile, Receipt } from "../src/contract.ts";
 import { ConnectionError, RpcClient, RpcError } from "../src/t3/rpc.ts";
 import { NODE, nodeCommand, removeDir, WINDOWS } from "./fixtures/platform.ts";
 
@@ -78,7 +78,7 @@ test("a follow-up answers a question with the option it names, or else in its ow
  * whole-thread snapshot (`/api/orchestration/threads/<id>`) with a projection, or a status to fail with; `onHttp` answers
  * any other GET it returns something for (a thread's bounded window or a page of its history).
  */
-async function fakeT3(handlers: { onRequest: (frame: any, ws: WebSocket) => void; tokens?: Set<string>; threads?: (id: string) => object | number; onHttp?: (url: URL, headers: Record<string, unknown>) => object | null; ready?: () => boolean }) {
+async function fakeT3(handlers: { onRequest: (frame: any, ws: WebSocket) => void; tokens?: Set<string>; threads?: (id: string) => object | number; family?: true; onHttp?: (url: URL, headers: Record<string, unknown>) => object | null; ready?: () => boolean }) {
   const tokens = handlers.tokens ?? new Set(["good"]);
   const frames: any[] = [];
   const sockets: WebSocket[] = [];
@@ -118,6 +118,8 @@ async function fakeT3(handlers: { onRequest: (frame: any, ws: WebSocket) => void
       ws.on("message", (d) => {
         const f = JSON.parse(String(d));
         frames.push(f);
+        // As a T3 that doesn't know it answers, unless the test's own does.
+        if (f.tag === "orchestration.getThreadFamily" && !handlers.family) return fail(ws, f.id, "Unknown request tag: orchestration.getThreadFamily");
         if (f._tag === "Request") handlers.onRequest(f, ws);
       });
     });
@@ -2814,4 +2816,112 @@ if (process.argv[4] === "issue") console.log(JSON.stringify({ token: "good", ses
   assert.deepEqual(await request({ version: 1, action: "read", agent: "t3", id: "t3:one" }, file, dir),
     { ok: true, report: { text: "All done!", progress: "Looking again.", question: "Which one? Options: A / B." } });
   assert.deepEqual(asked, ["orchestration.getThreadProjection"]);
+});
+
+/** A T3 with threads `rows` that gives one thread's family and goes on from there, as 0.1.18 does; `before` can answer otherwise. */
+async function familyT3(t: TestContext, rows: ShellThread[], before: (f: any, ws: WebSocket, chunk: (v: object) => void) => boolean | void = () => {}) {
+  const asked: string[] = [], projects = [{ id: "p1", title: "api", workspaceRoot: "/work/api" }];
+  const t3 = await fakeT3({ family: true, onRequest: (f, ws) => {
+    const chunk = (v: object) => ws.send(JSON.stringify({ _tag: "Chunk", requestId: f.id, values: [v] }));
+    const short = f.tag.replace("orchestration.", "");
+    if (/Family|Shell|dispatch/.test(short)) asked.push(short === "subscribeShell" ? (f.payload.afterSequence === undefined ? "list" : `from ${f.payload.afterSequence}`) : short);
+    if (before(f, ws, chunk)) return;
+    if (short === "getThreadFamily") exit(ws, f.id, { snapshotSequence: 7, threads: rows.filter((r) => r.id === f.payload.threadId || r.lineage?.parentThreadId === f.payload.threadId) });
+    else if (short === "subscribeShell" && f.payload.afterSequence === undefined) chunk({ kind: "snapshot", snapshot: { projects, threads: rows, eventLogId: "log" } });
+    else if (short === "subscribeShell") { chunk({ kind: "snapshot", snapshot: { projects, threads: [] } }); chunk({ kind: "synchronized", throughSequence: 7 }); }
+    else if (short === "getThreadProjection") exit(ws, f.id, { runs: [{ id: "r", status: "completed", completedAt: "2026-11-16T09:00:00Z" }], messages: [{ id: "m", role: "assistant", runId: "r", text: "Done.", streaming: false }] });
+    else if (short === "dispatchCommand") exit(ws, f.id, { sequence: 8 });
+  } });
+  t.after(() => t3.close());
+  const policy = parsePolicy(JSON.stringify({ brain: "ws://localhost", projects: "*", actions: ["follow_up"], agents: { t3: true }, answer: false, steer: false }));
+  /** One request's adapter, as `request` makes it, given what it found and closed. */
+  const once = async <T>(only: string, use: (a: T3Adapter) => Promise<T>): Promise<T> => {
+    const a = new T3Adapter({ baseUrl: t3.base, cli: ["t3"], label: "test", log: () => {}, onceMs: 5000, only, policy, auth: { issue: async () => ({ token: "good", sessionId: "s", expiresAt: new Date(Date.now() + 86400000).toISOString() }), revoke: async () => {} } });
+    try { await a.start(); return await use(a); } finally { await a.close(); }
+  };
+  return { t3, asked, once };
+}
+const row = (id: string, over: Partial<ShellThread> = {}) => thread(id, { pendingBackgroundTasks: [], ...over });
+const refusal = (r: Receipt) => (r.ok ? "sent" : r.error ?? "");
+const say = (itemId: string) => ({ kind: "follow_up", itemId, message: "Go on.", replyPrompt: null }) as const;
+
+test("one request about a thread asks T3 for that one, not its whole list, and reads and sends as with the list", async (t) => {
+  const waits = row("waits", { pendingBackgroundTasks: [{ taskId: "k", kind: "subagent", childThreadId: "kid" }] });
+  const rows = [row("t1"), row("other"), row("asks", { pendingRuntimeRequest: { id: "q", kind: "user_input" } }), row("works", { activityRunStatus: "running" }), waits,
+    row("kid", { title: "Look it up", status: "running", lineage: { parentThreadId: "waits", relationshipToParent: "subagent" } })];
+  const { asked, once } = await familyT3(t, rows);
+  assert.deepEqual(await once("t1", (a) => a.report("t1", "read")), { text: "Done.", progress: null, question: null });
+  assert.deepEqual(asked.splice(0), ["getThreadFamily", "from 7"]);
+  assert.deepEqual(await once("t1", (a) => a.execute(say("t1"), "k1")), { ok: true });
+  assert.deepEqual(asked.splice(0), ["getThreadFamily", "from 7", "dispatchCommand"]);
+  assert.match(refusal(await once("asks", (a) => a.execute(say("asks"), "k2"))), /answer/);
+  assert.match(refusal(await once("works", (a) => a.execute(say("works"), "k3"))), /running|steer|working/i);
+  assert.match(refusal(await once("waits", (a) => a.execute(say("waits"), "k4"))), /running|steer|working/i);
+  assert.equal((await once("waits", (a) => a.report("waits", "read"))).progress, "Waiting on subagent: Look it up.", "named by its subagent's row");
+  assert.equal((await once("kid", (a) => a.list())).some((i) => i.id === "kid"), true, "a subagent itself");
+  assert.ok(!asked.includes("list") && !asked.includes("dispatchCommand"), asked.join());
+});
+
+test("what changed between T3 giving the thread and going on from there counts before anything is checked", async (t) => {
+  for (const [name, change, seen] of [
+    ["asks a question", { kind: "thread.updated", location: "active", thread: row("t1", { pendingRuntimeRequest: { id: "q", kind: "user_input" } }) }, /answer/],
+    ["starts working", { kind: "thread.updated", location: "active", thread: row("t1", { activityRunStatus: "running" }) }, /running|steer|working/i],
+    ["archived", { kind: "thread.removed", threadId: "t1" }, /no longer in T3/],
+  ] as const) await t.test(name, async (t) => {
+    const { asked, once } = await familyT3(t, [row("t1")], (f, _ws, chunk) => {
+      if (f.payload?.afterSequence === undefined) return;
+      chunk({ kind: "snapshot", snapshot: { projects: [{ id: "p1", title: "api", workspaceRoot: "/work/api" }], threads: [] } });
+      setTimeout(() => { chunk(change); setTimeout(() => chunk({ kind: "synchronized" }), 20); }, 20);
+      return true;
+    });
+    assert.match(refusal(await once("t1", (a) => a.execute(say("t1"), "k"))), seen);
+    assert.deepEqual(asked, ["getThreadFamily", "from 7"]);
+  });
+});
+
+test("a T3 that can't give one thread is asked for its list, and only once a process", async (t) => {
+  const again = ["list"], tried = ["getThreadFamily", "from 7", "list"];
+  const cases: [string, first: string[], next: string[], (f: any, ws: WebSocket, chunk: (v: object) => void) => boolean | void, ShellThread[]?][] = [
+    ["doesn't know the request", ["getThreadFamily", "list"], again, (f, ws) => f.tag.endsWith("Family") && (fail(ws, f.id, "Unknown request tag"), true)],
+    ["answers something else", ["getThreadFamily", "list"], again, (f, ws) => f.tag.endsWith("Family") && (exit(ws, f.id, { family: [] }), true)],
+    ["refuses to go on from there", tried, again, (f, ws) => f.payload?.afterSequence !== undefined && (fail(ws, f.id, "no"), true)],
+    ["doesn't answer", ["getThreadFamily", "list"], again, (f) => f.tag.endsWith("Family")],
+    ["never says that's all", tried, again, (f, _ws, chunk) => f.payload?.afterSequence !== undefined && (chunk({ kind: "snapshot", snapshot: { projects: [], threads: [] } }), true)],
+    // These are about the thread, or the moment: the next request tries again.
+    ["sends the list after all", ["getThreadFamily", "from 7"], ["getThreadFamily", "from 7"], (f, _ws, chunk) => f.payload?.afterSequence !== undefined
+      && (chunk({ kind: "snapshot", snapshot: { projects: [{ id: "p1", title: "api", workspaceRoot: "/work/api" }], threads: [row("t1")], eventLogId: "log" } }), true)],
+    ["doesn't have it in a family", ["getThreadFamily", "list"], ["getThreadFamily", "list"], (f, ws) => f.tag.endsWith("Family") && (exit(ws, f.id, { snapshotSequence: 7, threads: [] }), true)],
+    ["is too old to say what a thread waits on", ["getThreadFamily", "list"], ["getThreadFamily", "list"], () => {}, [thread("t1")]],
+    ["names a subagent it didn't give", ["getThreadFamily", "list"], ["getThreadFamily", "list"], () => {}, [row("t1", { pendingBackgroundTasks: [{ taskId: "k", kind: "subagent", childThreadId: "far" }] }), row("far", { title: "Far" })]],
+  ];
+  await Promise.all(cases.map(([name, first, next, before, rows]) => t.test(name, async (t) => {
+    const { asked, once } = await familyT3(t, rows ?? [row("t1")], before);
+    for (const expected of [first, next]) {
+      assert.equal((await once("t1", (a) => a.report("t1", "read"))).text, "Done.");
+      assert.deepEqual(asked.splice(0), expected);
+    }
+  })));
+});
+
+test("a T3 that only took too long over one thread is asked for one again later; one that refused isn't", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  for (const refuses of [false, true]) {
+    let busy = true;
+    const { asked, once } = await familyT3(t, [row("t1")], (f, ws) => busy && f.tag.endsWith("Family") && (refuses && fail(ws, f.id, "no"), true));
+    await once("t1", (a) => a.report("t1", "read"));
+    busy = false;
+    asked.length = 0;
+    t.mock.timers.tick(11 * 60_000);
+    await once("t1", (a) => a.report("t1", "read"));
+    assert.deepEqual(asked, refuses ? ["list"] : ["getThreadFamily", "from 7"]);
+  }
+});
+
+test("a connection dropped while T3 gives one thread is made again, and what T3 can do isn't forgotten", async (t) => {
+  for (const at of ["getThreadFamily", "subscribeShell"]) {
+    let drops = 1;
+    const { asked, once } = await familyT3(t, [row("t1")], (f, ws) => f.tag.endsWith(at) && drops-- > 0 && (ws.terminate(), true));
+    assert.deepEqual(await once("t1", (a) => a.execute(say("t1"), "k")), { ok: true });
+    assert.deepEqual(asked, [...(at === "getThreadFamily" ? [at] : ["getThreadFamily", "from 7"]), "getThreadFamily", "from 7", "dispatchCommand"], "sent once");
+  }
 });

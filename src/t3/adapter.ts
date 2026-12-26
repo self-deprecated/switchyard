@@ -26,6 +26,7 @@ import { GATE_NOT_ALLOWED, GATE_NOT_SHOWN, GATE_ONE_AT_A_TIME, gateOf, gateRefus
 
 const M = {
   subscribeShell: "orchestration.subscribeShell",
+  getThreadFamily: "orchestration.getThreadFamily",
   getThreadProjection: "orchestration.getThreadProjection",
   getTurnItem: "orchestration.getTurnItem",
   dispatchCommand: "orchestration.dispatchCommand",
@@ -872,6 +873,12 @@ const wasRefused = (e: unknown) => (((e as Error).cause ?? e) as NodeJS.ErrnoExc
  * of them: 5000 threads (6 MB) load at 200 kbit/s, and a T3 that only answers pings doesn't hold the caller.
  */
 export const ONCE_MS = 40_000;
+/** How long T3 may take over one thread, or to go on from there, before it's asked for its whole list. */
+const ONE_MS = 2000;
+/** T3s asked for the list at once, by address, and until when: one that refused, or answered otherwise, as long as this process runs. */
+const listOnly = new Map<string, number>();
+/** One that only took too long may just have been busy, so it's tried again after this. */
+const SLOW_MS = 10 * 60_000;
 const ONCE_BYTES = 1_000_000;
 /** How often one request looks for a T3 that's starting or restarting. */
 const ONCE_RETRY_MS = 250;
@@ -903,6 +910,8 @@ type Options = {
   policy?: Policy;
   /** T3 refused the connector's session: T3 Code alone stops until the connector restarts; nothing else does. */
   onRevoked?: () => void;
+  /** With `onceMs`: the one thread the request reads or writes to, asked for by itself where T3 can (`subscribeOne`). */
+  only?: string;
   /** Started for one request (`ONCE_MS`): `start` fails once T3 is closed or this passes, and nothing reconnects after it. */
   onceMs?: number;
   /** `release`, where there is one, takes the session back at `close` for another call to use (kept.ts), not to be revoked. */
@@ -2323,13 +2332,10 @@ export class T3Adapter implements Adapter {
           setTimeout(() => void this.connect(), this.retryMs);
           this.retryMs = Math.min(this.retryMs * 2, 30_000);
         });
-        this.stopStream = client.stream(M.subscribeShell, {}, (v) => this.onShell(v), (err) => {
-          // A stream that ends while the socket stays open would freeze the briefing: reconnect.
-          if (this.closed || this.client !== client) return;
-          this.opts.log(`t3: shell stream ended${err ? `: ${err.message}` : ""}; reconnecting`);
-          this.live = false;
-          client.close();
-        });
+        // A round trip more than the list, so only where that costs next to nothing.
+        const { only } = this.opts;
+        if (once && only !== undefined && loopback(this.base) && !((listOnly.get(this.base) ?? 0) > Date.now())) void this.subscribeOne(client, only);
+        else this.subscribe(client);
         return;
       } catch (e) {
         if (once) {
@@ -2352,6 +2358,69 @@ export class T3Adapter implements Adapter {
         this.retryMs = Math.min(this.retryMs * 2, 30_000);
       }
     }
+  }
+
+  private subscribe(client: RpcClient) {
+    this.stopStream = client.stream(M.subscribeShell, {}, (v) => this.onShell(v), (err) => this.shellEnded(client, err));
+  }
+
+  private shellEnded(client: RpcClient, err: Error | null) {
+    // A stream that ends while the socket stays open would freeze the briefing: reconnect.
+    if (this.closed || this.client !== client) return;
+    this.opts.log(`t3: shell stream ended${err ? `: ${err.message}` : ""}; reconnecting`);
+    this.live = false;
+    client.close();
+  }
+
+  /**
+   * `subscribe` for one request about thread `id`. T3 makes its whole list anew for each subscriber, 0.6 s for 5000
+   * threads. This asks for the thread's family (the threads from the same first one, its subagents among them: the same
+   * rows, by the same query), then for the list's stream from there on: every project, what has changed since, and a
+   * mark that this is all. `onShell` gets it in one go, as a list of the family, so nothing is checked against a row
+   * from before the mark. Whatever isn't exactly so is left to the list.
+   */
+  private async subscribeOne(client: RpcClient, id: string): Promise<void> {
+    const current = () => !this.closed && this.client === client;
+    const { base } = this;
+    const list = (listMs = 0) => {
+      if (!current()) return;
+      if (listMs) listOnly.set(base, Date.now() + listMs);
+      this.subscribe(client);
+    };
+    let family: { threads?: ShellThread[]; snapshotSequence?: number } | null;
+    try { family = await client.request(M.getThreadFamily, { threadId: id }, ONE_MS); } catch (e) { return list(e instanceof RpcError ? Infinity : SLOW_MS); }
+    const { threads, snapshotSequence } = family ?? {};
+    if (!Array.isArray(threads) || typeof snapshotSequence !== "number") return list(Infinity);
+    // Not there: archived, gone, or from before T3 kept families. The list says which.
+    const thread = threads.find((t) => t?.id === id);
+    if (!thread) return list();
+    // Working or not then depends on other threads' rows (`runningSubagents`), or what it waits for is told by one's title.
+    if (!Array.isArray(thread.pendingBackgroundTasks)
+      || thread.pendingBackgroundTasks.some((b) => b?.childThreadId && !b.description?.trim() && !threads.some((t) => t?.id === b.childThreadId))) return list();
+    if (!current()) return;
+    const held: any[] = [];
+    let waiting = true;
+    const stopWaiting = () => { waiting = false; clearTimeout(timer); };
+    const giveUp = (listMs: number) => { stopWaiting(); this.stopStream?.(); list(listMs); };
+    const timer = setTimeout(giveUp, ONE_MS, SLOW_MS);
+    this.stopStream = client.stream(M.subscribeShell, { afterSequence: snapshotSequence, requestCompletionMarker: true }, (v: any) => {
+      if (!waiting) return this.onShell(v);
+      if (!held.length) {
+        const snap = v?.kind === "snapshot" ? v.snapshot : null;
+        if (!snap) return giveUp(Infinity);
+        // Too much has changed to go on from there, so T3 sent its list after all (only that names its log).
+        if (snap.threads?.length || snap.eventLogId !== undefined) { stopWaiting(); return this.onShell(v); }
+        return void held.push({ ...v, snapshot: { ...snap, threads } });
+      }
+      if (v?.kind !== "synchronized") return void held.push(v);
+      stopWaiting();
+      for (const h of held) this.onShell(h);
+    }, (err) => {
+      // Refused, rather than cut off with the socket.
+      if (waiting && current() && (err === null || err instanceof RpcError)) return giveUp(Infinity);
+      stopWaiting();
+      this.shellEnded(client, err);
+    });
   }
 
   private membershipChanged(id: string, appended: boolean) {
