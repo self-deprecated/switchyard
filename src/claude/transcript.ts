@@ -1,5 +1,5 @@
 import { openSync, closeSync, readSync, fstatSync, type BigIntStats } from "node:fs";
-import { hash } from "node:crypto";
+import { createHash, hash } from "node:crypto";
 import { homedir } from "node:os";
 import { posix, win32 } from "node:path";
 import type { Checks, ItemStatus, PastReply, ReplyRef } from "../contract.ts";
@@ -8,6 +8,22 @@ import { iso, knownVersion } from "./registry.ts";
 import { limited } from "../work.ts";
 import { Tail } from "../util.ts";
 import { digestOf, newest, type Write } from "../typed.ts";
+
+/**
+ * What's compared of what was read before a file that grew is read on from there: this many blocks, both ends and evenly
+ * between, so 72 KB of a file of any size, and all of a smaller one.
+ */
+const BLOCKS = 18, BLOCK = 4096;
+/** A hash of the sampled blocks of the first `to` bytes. */
+export function sampleOf(fd: number, to: number): string {
+  const hash = createHash("sha256"), all = to <= BLOCKS * BLOCK, b = Buffer.alloc(all ? to : BLOCK);
+  for (let i = 0; i < (all ? 1 : BLOCKS); i++) hash.update(b.subarray(0, readSync(fd, b, 0, b.length, Math.floor(i * (to - b.length) / (BLOCKS - 1)))));
+  return hash.digest("hex");
+}
+/** Which file it is and which version of it. As bigints, since a Windows file id or a time in ns is past 2^53. */
+export const fileOf = (s: BigIntStats) => [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join();
+/** What was read of a file: the `file` as it was then (`fileOf`), up to where, and a sample of it (`sampleOf`). */
+export type Seen = { file: string; to: number; sample: string };
 
 /** Claude Code's tools that change files: a check run before one of them is stale (stage 3.10). */
 const EDITS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
@@ -158,6 +174,11 @@ export class Transcript {
   private inode: number | bigint | null = null;
   /** The file as it was when last read. */
   file: BigIntStats | null = null;
+  /**
+   * What was read of it, to tell a file that grew from one rewritten in place, longer, which is read on from the middle of
+   * something else. Null once that has happened: this process can't put it right, but the cache doesn't keep it (`save`).
+   */
+  seen: Seen | null = null;
   /** The record being applied. */
   private line: { at: number; bytes: Buffer; ref?: Ref } | null = null;
   /** The records the words below are in: what's saved in their place (`save`). */
@@ -246,7 +267,7 @@ export class Transcript {
    * says it isn't listed, for one that's another program's or hidden.
    */
   save(stub: boolean): object {
-    const { path: _path, log: _log, own: _own, tail: _tail, file: _file, line: _line, title, first, progress, asking, prompt: _prompt, writtenDocs, enqueued, past, ran, calls, from, ...rest } = this;
+    const { path: _path, log: _log, own: _own, tail: _tail, file: _file, seen: _seen, line: _line, title, first, progress, asking, prompt: _prompt, writtenDocs, enqueued, past, ran, calls, from, ...rest } = this;
     const { inode, dropping, topLevel, sidechain, cwd, t3, entrypoint, head, parsed: offset } = this;
     if (stub) return { inode, dropping, topLevel, sidechain, cwd, t3, entrypoint, head, offset, stub };
     return { ...rest, offset, stub, calls: [...calls], ran: [...ran], firstAt: first?.at,
@@ -313,11 +334,13 @@ export class Transcript {
       }
       this.inode = st.ino; this.file = file;
       this.mtime = st.mtime.toISOString();
+      const now = fileOf(file), from = this.offset;
+      let joined = !from || (!!this.seen && (this.seen.file === now || st.size <= from || sampleOf(fd, this.seen.to) === this.seen.sample)), last = 0;
       const buffer = Buffer.alloc(this.offset < st.size ? 64 * 1024 : 0);
       while (this.offset < Math.min(st.size, limit)) {
         const n = readSync(fd, buffer, 0, Math.min(buffer.length, st.size - this.offset), this.offset);
         if (!n) break;
-        this.offset += n;
+        this.offset += n; last = n;
         const chunk = buffer.subarray(0, n);
         let pos = 0, end: number;
         while ((end = chunk.indexOf(10, pos)) !== -1) {
@@ -332,6 +355,15 @@ export class Transcript {
         if (!this.dropping) this.tail.add(chunk.subarray(pos));
         // API request blobs can be enormous. Do not retain an unbounded unfinished line.
         if (this.tail.length > 16 * 1024 * 1024) { this.tail.clear(); this.dropping = true; }
+      }
+      if (last) {
+        const sample = sampleOf(fd, this.offset);
+        // Written to meanwhile: only after what was read, if what was read last is still there.
+        if (fileOf(fstatSync(fd, { bigint: true })) !== now) {
+          const again = Buffer.alloc(last);
+          joined &&= readSync(fd, again, 0, last, this.offset - last) === last && again.equals(buffer.subarray(0, last));
+        }
+        this.seen = joined ? { file: now, to: this.offset, sample } : null;
       }
     } finally { this.line = null; closeSync(fd); }
   }
