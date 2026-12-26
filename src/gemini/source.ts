@@ -11,7 +11,7 @@ import { dirname, join, resolve, sep } from "node:path";
 import type { RuntimeMode } from "../policy.ts";
 import type { Found, Source, Which } from "../acp/adapter.ts";
 import type { Settings } from "../acp/turn.ts";
-import { recentProcesses, type Listed } from "../acp/processes.ts";
+import { agentProcesses, type Listed, type ProcessList } from "../acp/processes.ts";
 import { stampOf, unchanged, type Stamp } from "../work.ts";
 import { GeminiSession } from "./session.ts";
 
@@ -44,13 +44,15 @@ export class GeminiSource implements Source {
   /** No file named for `only` held it: every file is read, as without it. */
   private wide = false;
   private readonly procs: (match: (args: string[]) => boolean) => Listed;
+  readonly listing?: ProcessList;
   /** Left out of the last `open` only because processes couldn't be listed (`Source.unsure`). */
   unsure = new Set<string>();
 
-  constructor(opts: { dir?: string; command?: string[]; processes?: (match: (args: string[]) => boolean) => Listed } = {}) {
+  constructor(opts: { dir?: string; command?: string[]; processes?: ProcessList | ((match: (args: string[]) => boolean) => Listed) } = {}) {
     this.dir = resolve(opts.dir ?? geminiDir());
     this.command = opts.command ?? ["gemini", "--acp"];
-    this.procs = opts.processes ?? recentProcesses();
+    this.procs = opts.processes ?? agentProcesses([isGemini]);
+    if ("begin" in this.procs) this.listing = this.procs as ProcessList;
   }
 
   env(): NodeJS.ProcessEnv {
@@ -139,6 +141,7 @@ export class GeminiSource implements Source {
     return null;
   }
 
+  asks(_found: Found): boolean { return true; }
   open(found: Found[], own: Set<number>): Set<string> {
     const out = new Set<string>();
     this.unsure = new Set();

@@ -15,7 +15,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { RuntimeMode } from "../policy.ts";
 import type { Found, Source, Which } from "../acp/adapter.ts";
 import type { Settings } from "../acp/turn.ts";
-import { recentProcesses, type Listed } from "../acp/processes.ts";
+import { agentProcesses, type Listed, type ProcessList } from "../acp/processes.ts";
 import { statOf, stampOf, unchanged, type Stamp } from "../work.ts";
 import { AntigravitySession } from "./session.ts";
 
@@ -46,13 +46,15 @@ export class AntigravitySource implements Source {
   /** What each conversation gave when `sessions` last read it, and its row and its transcript's size and time then. */
   private readonly last = new Map<string, { row: string; stamp: Stamp; found: Found | null }>();
   private readonly procs: (match: (args: string[]) => boolean) => Listed;
+  readonly listing?: ProcessList;
   /** Left out of the last `open` only because processes couldn't be listed (`Source.unsure`). */
   unsure = new Set<string>();
 
-  constructor(opts: { dir?: string; command?: string[]; processes?: (match: (args: string[]) => boolean) => Listed } = {}) {
+  constructor(opts: { dir?: string; command?: string[]; processes?: ProcessList | ((match: (args: string[]) => boolean) => Listed) } = {}) {
     this.dir = resolve(opts.dir ?? antigravityDir());
     this.command = opts.command ?? ["agy", "acp"];
-    this.procs = opts.processes ?? recentProcesses();
+    this.procs = opts.processes ?? agentProcesses([isAntigravity]);
+    if ("begin" in this.procs) this.listing = this.procs as ProcessList;
   }
   env(): NodeJS.ProcessEnv { return { ...process.env }; }
   private logs(id: string) { return join(this.dir, "brain", id, ".system_generated", "logs"); }
@@ -116,6 +118,7 @@ export class AntigravitySource implements Source {
     const row = uuid.test(id) ? this.rows(purpose === "setup").find((r) => r.id === id) : undefined;
     return row ? this.read(row, purpose) : null;
   }
+  asks(found: Found): boolean { return this.wal(found.id); }
   open(found: Found[]): Set<string> {
     const held = found.filter((f) => this.wal(f.id));
     // A crash can leave the file behind: it only counts while some `agy` runs.

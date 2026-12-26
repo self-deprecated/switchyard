@@ -38,8 +38,8 @@ export function harness(t: TestContext, opts: { policy?: Partial<Policy>; accept
     if (WINDOWS) {
       // The registry fixture below names this Node process. Its identity is known even
       // when tasklist times out on a busy runner. Look up actual children as usual.
-      const images = a["images"];
-      t.mock.method(a as any, "images", (pid: number) => pid === process.pid ? "node.exe" : images(pid));
+      const images = a["images"], known = (pid: number) => pid === process.pid ? "node.exe" : images(pid);
+      (a as any).images = Object.defineProperty(Object.assign(known, { ready: () => undefined, begin: async () => {}, since: () => true, peek: (pid: number) => known(pid) ?? undefined }), "count", { value: 0 });
     }
     return a;
   }

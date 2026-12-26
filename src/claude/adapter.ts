@@ -9,7 +9,8 @@ import type { Server } from "node:net";
 import type { Action, ActionKind, Adapter, FirstAsk, CodingModel, PastReply, Place, Receipt, Report, WorkItem } from "../contract.ts";
 import { allows, answers, ceilingFor, ceilingRefusal, registeredPlaces, steers, visible, withinCeiling } from "../policy.ts";
 import type { Policy, RuntimeMode } from "../policy.ts";
-import { iso, pidState, procStart, readRegistry, registrySnapshot, sessionId, versionAtLeast, windowsImageListing } from "./registry.ts";
+import { type DarwinProcOf, type ImageOf, iso, pidListing, pidsAsked, pidState, procStart, runsAsked, readRegistry, registrySnapshot, sessionId, versionAtLeast, windowsImageListing } from "./registry.ts";
+import { MOVED, Waits, type Proof, type Rests } from "../listing.ts";
 import { modelKey } from "../util.ts";
 import type { Live } from "./registry.ts";
 import { Transcript, projectFolder, t3Cwd, typedUser } from "./transcript.ts";
@@ -313,9 +314,10 @@ export class ClaudeAdapter implements Adapter {
     // Its models are read beside its version, so the first view has them.
     await Promise.all([this.probeWorktrees(), this.probeModels()]);
     await this.readAll();
+    await this.ready();
     if (this.closed || this.closing) throw new Error("Claude adapter is closed");
     this.scan(); this.loaded = true;
-    this.rescan = setInterval(() => this.safeScan(), 30_000); this.rescan.unref();
+    this.rescan = setInterval(() => this.waits.soon(() => this.safeScan()), 30_000); this.rescan.unref();
     if (this.opts.listenHooks !== false) await this.listenHooks();
   }
   /**
@@ -380,8 +382,36 @@ export class ClaudeAdapter implements Adapter {
   private schedule = () => {
     if (this.closed || this.closing || this.debounce) return;
     // A running session appends to its transcript many times a second; one look covers a burst.
-    this.debounce = setTimeout(() => { this.debounce = null; this.update(); }, 250); this.debounce.unref();
+    const timer = this.debounce = setTimeout(() => this.waits.soon(() => { if (this.debounce === timer) this.debounce = null; this.update(); }), 250); timer.unref();
   };
+  private readonly waits = new Waits<Action>({ ready: () => this.ready(), rests: (a) => this.rests(a), preflight: (a, proof) => this.preflight(a, proof), up: () => this.loaded && !this.closing, policy: () => this.opts.policy });
+  /**
+   * Before a read or an event's look, where a command lists processes (macOS, Windows): that's done in the background, so
+   * the look that follows finds it made and stays in one piece. Undefined when no pid needs it, and always on Linux.
+   */
+  private ready(): Promise<void> | undefined {
+    const pids = pidListing(this.images);
+    if (!pids || this.closed) return undefined;
+    const asked = [...pidsAsked((images, procs) => { registrySnapshot(this.configDir, this.opts.log, process.platform, images, procs); }), ...runsAsked(this.store.runs())];
+    return asked.length ? pids.ready(asked) : undefined;
+  }
+  /**
+   * What a send to a session rests on besides what's read as it's decided. `needs`: the listing, where one says whether the
+   * processes that have the session open, or may, are still those. `mark`: who they are, and for a session nobody has open
+   * its transcript, which only someone opening it would write. Nothing for words a hook is waiting for, nor on Linux.
+   */
+  private rests(action: Action): Rests {
+    const pids = pidListing(this.images);
+    if (!pids || (action.kind !== "follow_up" && action.kind !== "stop") || this.asks.has(action.itemId) || this.gates.has(action.itemId)) return { needs: [], mark: "" };
+    const id = action.itemId, unknown = () => undefined, run = this.store.run(id);
+    const { live, uncertain } = registrySnapshot(this.configDir, this.opts.log, process.platform, unknown, unknown);
+    const holders = live.filter((l) => l.sessionId === id).map((l) => [l.pid, l.procStart]);
+    const ours = !!run && runsAsked([run]).length > 0;
+    const path = this.rows.get(id)?.transcript.path; let written: unknown = null;
+    if (!holders.length && !ours && path) { try { const st = statSync(path); written = [st.size, st.mtimeMs]; } catch { /* gone: the scan says so */ } }
+    // Only a run of Driver's own is stopped by its pid.
+    return { needs: ours || (action.kind === "follow_up" && (holders.length || uncertain)) ? [pids] : [], mark: JSON.stringify([holders, uncertain, run?.pid ?? null, written]) };
+  }
   /**
    * Something changed: whatever has, wherever the event came from. An event only says to look, never what changed, since
    * systems word them differently, leave names out, and lose some.
@@ -400,7 +430,9 @@ export class ClaudeAdapter implements Adapter {
    * Before a read: everything is looked at again once the last look is a second old, as file events can be lost. `id`: one
    * listed session's read needs only that one looked at, and the others are right after, for whoever watches them.
    */
-  private fresh(id?: string) {
+  private async fresh(id?: string): Promise<void> {
+    const wait = this.stale(this.lookedAt) ? this.ready() : undefined;
+    if (wait) await wait;
     if (!this.stale(this.lookedAt)) return;
     const only = id !== undefined && this.rows.has(id) ? id : undefined;
     // One that found more to do may have read some of it already, which only a full scan makes every row of.
@@ -789,7 +821,7 @@ export class ClaudeAdapter implements Adapter {
     return roots.map(([id, root]) => ({ id, name: basename(root) + ((counts.get(basename(root)) ?? 0) > 1 ? ` (${id})` : ""), folder: folderOf(root),
       activeAt: latest.get(id) ?? null, models: this.models }));
   }
-  async list(): Promise<WorkItem[]> { this.fresh(); return [...this.rows.values()].map((r) => ({ ...r.item })); }
+  async list(): Promise<WorkItem[]> { await this.fresh(); return [...this.rows.values()].map((r) => ({ ...r.item })); }
   /** What a person typed in a session, as its transcript says (transcript.ts `personWrote`): `WorkItem.typed`. */
   personWrites(id: string): Write[] { return this.rows.get(id)?.transcript.writes ?? []; }
   /** Whether send `key` went a way never recorded as a person's prompt (`unwritten`); asked once, after it went. */
@@ -817,7 +849,7 @@ export class ClaudeAdapter implements Adapter {
       if (fresh.cwd !== cwd || fresh.t3 || fresh.sidechain || this.leftOut(fresh, id)) throw new Error("That session isn't visible to 10 & 2.");
       return { text: fresh.reply?.text ?? "", question: null };
     }
-    this.fresh(id); const r = this.row(id), t = r.transcript, last = t.reply, held = this.asks.get(id);
+    await this.fresh(id); const r = this.row(id), t = r.transcript, last = t.reply, held = this.asks.get(id);
     // A held command: what it would run and since when (Commands that wait). 10 & 2 never allows it itself.
     const gate = this.gates.get(id);
     if (gate) return gateReport(gate, { text: last?.text ?? "", progress: null, reply: last ? { runId: last.runId, messageId: last.messageId, at: last.at } : null });
@@ -834,21 +866,21 @@ export class ClaudeAdapter implements Adapter {
       ...(r.item.status === "running" && t.soFar ? { running: t.soFar, ...(t.runId ? { runningId: t.runId } : {}), ...(t.wroteAt ? { runningSince: t.wroteAt } : {}) } : {}) };
   }
   async replies(id: string): Promise<PastReply[]> {
-    this.fresh(id);
+    await this.fresh(id);
     const { transcript } = this.row(id);
     // The older ones may still be only in the transcript. If it isn't as it was, the session is judged again too.
     if (!transcript.recall()) this.scan();
     return this.row(id).transcript.replies().map((r) => ({ ...r }));
   }
   /** Read from the transcript's start, so it's complete. */
-  async firstAsk(id: string): Promise<FirstAsk | null> { this.fresh(id); const f = this.row(id).transcript.first; return f ? firstAsk(f.text, f.at, true) : null; }
+  async firstAsk(id: string): Promise<FirstAsk | null> { await this.fresh(id); const f = this.row(id).transcript.first; return f ? firstAsk(f.text, f.at, true) : null; }
   async markRead(): Promise<"unsupported"> { return "unsupported"; }
   watch(onChange: (ids: string[], urgent: boolean) => void): () => void { this.listeners.add(onChange); return () => { this.listeners.delete(onChange); }; }
 
   async check(action: Action): Promise<string | null> {
-    return this.preflight(action);
+    return (await this.waits.checked(action)).why;
   }
-  private preflight(action: Action): string | null {
+  private preflight(action: Action, proof: Proof | null = null): string | null {
     if (this.closed || this.closing || !this.loaded) return "Claude sessions aren't loaded right now.";
     this.scan();
     if (!this.opts.policy.claude) return "Claude sessions are disabled on this machine.";
@@ -883,8 +915,15 @@ export class ClaudeAdapter implements Adapter {
       if (row.item.questionId !== action.questionId) return ANSWERED;
       if (!this.asks.has(action.itemId)) return NOT_HELD;
     }
-    if (action.kind === "follow_up") return this.followUpRefusal(action.itemId, row, registrySnapshot(this.configDir, this.opts.log, process.platform, this.images).uncertain);
-    if (action.kind === "stop") return this.stopRefusal(action.itemId, row);
+    if (action.kind === "follow_up") {
+      const why = this.followUpRefusal(action.itemId, row, registrySnapshot(this.configDir, this.opts.log, process.platform, this.images).uncertain);
+      if (why) return why;
+      const unproven = this.waits.unproven(action, proof);
+      // Words to an open session's inbox need no listing: only that Claude Code listens there, and takes them with its own
+      // key. So where none can be made they still go, or can't be delivered. Never resumed here: its process is running.
+      return unproven !== MOVED && row.live.some((l) => l.socket) ? null : unproven;
+    }
+    if (action.kind === "stop") return this.stopRefusal(action.itemId, row) ?? this.waits.unproven(action, proof);
     return null;
   }
   /** The short id of an active Claude Code `--bg` job for session `id`, if one is working or blocked. */
@@ -927,7 +966,8 @@ export class ClaudeAdapter implements Adapter {
   /** Follow-ups this machine would refuse right now, per session, from the last scan; checked again on execute. */
   refusals(): Record<string, { follow_up?: string }> {
     if (!this.loaded || this.closed || !allows(this.opts.policy, "follow_up", "claude")) return {};
-    const uncertain = registrySnapshot(this.configDir, this.opts.log, process.platform, this.images).uncertain;
+    // As last listed: a view asks this of every agent at once, and mustn't stop for a new listing.
+    const peek = pidListing(this.images)?.peek as (ImageOf & DarwinProcOf) | undefined, uncertain = registrySnapshot(this.configDir, this.opts.log, process.platform, peek, peek).uncertain;
     const out: Record<string, { follow_up?: string }> = {};
     for (const [id, row] of this.rows) {
       const why = this.followUpRefusal(id, row, uncertain);
@@ -938,17 +978,18 @@ export class ClaudeAdapter implements Adapter {
 
   async execute(action: Action, key: string, how?: How): Promise<Receipt> {
     if (this.closed || this.closing) return { ok: false, error: "Claude adapter is closed." };
-    const digest = hash(JSON.stringify(action));
+    const limits = this.waits.limits(), digest = hash(JSON.stringify(action));
     const prior = this.store.operation(key);
     if (prior) return prior.hash !== digest ? { ok: false, error: "That operation key was already used for different words or settings." } : prior.receipt ? JSON.parse(prior.receipt) : UNKNOWN;
     // Before the checks, so they see the question held, or not.
     if (action.kind === "follow_up" && action.questionId === undefined) await this.heldSoon(action.itemId);
-    const why = await this.check(action);
+    // What the organization allows, which `Local` looked at just before this, may not change during a wait.
+    const { why, proof } = await this.waits.checked(action, limits);
     if (why) return { ok: false, error: why };
     // Another call may have reserved this key while preflight yielded. Its outcome is never a second dispatch.
     const reserved = this.store.operation(key);
     if (reserved) return reserved.hash !== digest ? { ok: false, error: "That operation key was already used for different words or settings." } : reserved.receipt ? JSON.parse(reserved.receipt) : UNKNOWN;
-    const changedPolicy = this.preflight(action);
+    const changedPolicy = this.preflight(action, proof);
     if (changedPolicy) return { ok: false, error: changedPolicy };
     if (action.kind !== "follow_up" && action.kind !== "start_work" && action.kind !== "stop") {
       const receipt = this.store.completeOverlay(key, digest, action.itemId, action.kind,
@@ -988,7 +1029,7 @@ export class ClaudeAdapter implements Adapter {
   private async heldSoon(id: string): Promise<void> {
     if (!answers(this.opts.policy, "claude")) return;
     for (const end = Date.now() + HOOK_WAIT_MS; !this.asks.has(id) && !this.gates.has(id) && !this.closing && Date.now() < end; ) {
-      if (this.stale(this.scannedAt)) this.scan();
+      if (this.stale(this.scannedAt)) { await this.ready(); this.scan(); }
       const t = this.rows.get(id)?.transcript;
       if (!t?.asking && !(t?.tool && !t.tool.done && ASKING.includes(t.tool.name))) return;
       await new Promise((r) => setTimeout(r, 100));
