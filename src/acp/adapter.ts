@@ -17,7 +17,9 @@ import { answersFor } from "../claude/adapter.ts";
 import type { ThreadDocContext } from "../documents.ts";
 import { addWorktree, firstAsk, folderOf, gitRoot, group, lastActive, seenFolders } from "../work.ts";
 import { Store } from "../claude/store.ts";
-import { pidState, procStart } from "../claude/registry.ts";
+import { pidListing, pidState, procStart, runsAsked } from "../claude/registry.ts";
+import { Waits, type Lister, type Proof, type Rests } from "../listing.ts";
+import type { ProcessList } from "./processes.ts";
 import { ended } from "../command.ts";
 import { describe, promptRefusal } from "../util.ts";
 import type { Projection } from "./session.ts";
@@ -62,6 +64,10 @@ export interface Source {
   find(id: string, purpose?: "setup"): Found | null;
   /** Which of these are open in the agent itself now (a terminal, an editor), apart from Driver's own runs (`own` pids). */
   open(found: Found[], own: Set<number>): Set<string>;
+  /** What `open` goes by where a command lists processes: asked to be `ready` first, so `open` itself never waits. */
+  readonly listing?: ProcessList;
+  /** Whether `open` needs to know what runs to tell whether this one is. */
+  asks?(found: Found): boolean;
   /** Those the last `open` left out only because processes couldn't be listed: any of them could be open. */
   readonly unsure?: Set<string>;
   /** `open` is a guess from when sessions were last written (Gemini's), so what Driver's own last run wrote can look open. */
@@ -184,17 +190,50 @@ export class AcpAdapter implements Adapter {
       const path = join(this.opts.stateDir, name);
       try { if (statSync(path).mtimeMs < this.now() - 7 * 86_400_000) unlinkSync(path); } catch { /* pruned next time */ }
     }
+    const wait = this.ready();
+    if (wait) { await wait; if (this.closed || this.closing) throw new Error(`${this.source.name} adapter is closed`); }
     this.scan(); this.loaded = true;
-    this.rescan = setInterval(() => this.safeScan(), 30_000); this.rescan.unref();
+    this.rescan = setInterval(() => this.waits.soon(() => this.safeScan()), 30_000); this.rescan.unref();
     void this.readModels();
   }
   get isLoaded(): boolean { return this.loaded; }
   connected(): boolean { return this.loaded && !this.closed && !this.closing && this.opts.policy[this.source.agent] === true; }
   private schedule = () => {
     if (this.closed || this.closing || this.debounce) return;
-    this.debounce = setTimeout(() => { this.debounce = null; this.safeScan(true); }, 250); this.debounce.unref();
+    const timer = this.debounce = setTimeout(() => this.waits.soon(() => { if (this.debounce === timer) this.debounce = null; this.safeScan(true); }), 250); timer.unref();
   };
-  private fresh() { if (Date.now() - this.scannedAt >= (this.opts.readCacheMs ?? 1000)) this.scan(true); }
+  private readonly waits = new Waits<Action>({ ready: () => this.ready(), rests: (a) => this.rests(a), preflight: (a, proof) => this.preflight(a, proof), up: () => this.loaded && !this.closing, policy: () => this.opts.policy });
+  private async fresh(): Promise<void> {
+    const due = () => Date.now() - this.scannedAt >= (this.opts.readCacheMs ?? 1000), wait = due() ? this.ready() : undefined;
+    if (wait) await wait;
+    if (due()) this.scan(true);
+  }
+  /**
+   * Before a read or an event's look, where a command lists processes: that's done in the background, so the scan that
+   * follows finds it made and stays in one piece. Undefined when nothing needs listing, and always on Linux.
+   */
+  private ready(): Promise<unknown> | undefined {
+    if (this.closed) return undefined;
+    const { listing } = this.source, pids = pidListing();
+    if (!listing && !pids) return undefined;
+    const runs = this.store.runs(), asked = pids ? runsAsked(runs) : [];
+    const waits = [asked.length ? pids!.ready(asked) : undefined,
+      listing?.ready(() => this.sessions(this.cutoff(), new Set(runs.filter((r) => r.pid).map((r) => r.sessionId)), true).some((f) => this.source.asks!(f)))].filter((w) => !!w);
+    return waits.length ? Promise.all(waits) : undefined;
+  }
+  /**
+   * What a send to a session, or a stop, rests on besides what's read as it's decided. `needs`: the listings that say
+   * whether it's open, or still running. `mark`: what someone else going on with it changes. Nothing where /proc or a lock
+   * says it, or 10 & 2's extension reaches the session itself.
+   */
+  private rests(action: Action): Rests {
+    const pids = pidListing(), { listing } = this.source, needs: Lister[] = [];
+    if ((!listing && !pids) || (action.kind !== "follow_up" && action.kind !== "stop") || this.source.live?.().has(action.itemId)) return { needs, mark: "" };
+    const run = this.store.run(action.itemId), found = action.kind === "follow_up" ? this.source.find(action.itemId) : null;
+    if (pids && run && runsAsked([run]).length) needs.push(pids);
+    if (listing && found && this.source.asks!(found)) needs.push(listing);
+    return { needs, mark: JSON.stringify([found && [found.mtimeMs, found.userCount], run?.pid ?? null]) };
+  }
   private safeScan(look = false) { if (!this.closed) { try { this.scan(look); } catch (e) { this.opts.log(`${this.name}: local scan failed (${describe(e)}); will retry`); } } }
 
   /**
@@ -235,6 +274,11 @@ export class AcpAdapter implements Adapter {
    * row made again while all else it's made from is as it was. A computer can keep thousands, and a running one writes
    * many times a second. Checks and actions, and the rescan every 30 s, read everything.
    */
+  private cutoff() { return this.now() - (this.opts.days ?? 14) * 86_400_000; }
+  private sessions(cutoff: number, running: Set<string>, look: boolean): Found[] {
+    const { only } = this.opts, seen = seenFolders(this.opts.policy);
+    return this.source.sessions(cutoff, running, only ? { only } : { look }).filter((f) => f.started && seen(f.cwd));
+  }
   private scan(look = false): void {
     if (this.closed) return;
     this.scannedAt = Date.now();
@@ -243,9 +287,8 @@ export class AcpAdapter implements Adapter {
     // A run that ended while the connector wasn't watching (it restarted meanwhile) ended by now, near enough.
     for (const run of runs) if (run.pid && pidState(run.pid, run.procStart) === "dead") { this.ran(run.sessionId, this.now()); this.store.ended(run.sessionId, run.pid); }
     const running = new Map(this.store.runs().filter((r) => r.pid).map((r) => [r.sessionId, r.pid!]));
-    const cutoff = this.now() - (this.opts.days ?? 14) * 86_400_000;
-    const { only } = this.opts, records = this.store.version(), seen = seenFolders(policy), prior = this.rows, kept = look && records === this.records ? prior : null;
-    const found = this.source.sessions(cutoff, new Set(running.keys()), only ? { only } : { look }).filter((f) => f.started && seen(f.cwd));
+    const cutoff = this.cutoff(), records = this.store.version(), seen = seenFolders(policy), prior = this.rows, kept = look && records === this.records ? prior : null;
+    const found = this.sessions(cutoff, new Set(running.keys()), look);
     const open = this.source.open(found, new Set(running.values()));
     const lives = this.source.live?.() ?? new Map<string, Reach>();
     const next = new Map<string, Row>();
@@ -334,7 +377,7 @@ export class AcpAdapter implements Adapter {
       activeAt: latest.get(root) ?? null,
       models: this.models.map((m) => ({ ...m })) }));
   }
-  async list(): Promise<WorkItem[]> { this.fresh(); return [...this.rows.values()].map((r) => ({ ...r.item })); }
+  async list(): Promise<WorkItem[]> { await this.fresh(); return [...this.rows.values()].map((r) => ({ ...r.item })); }
   private row(id: string): Row {
     const row = this.rows.get(id);
     if (!row || !visible(this.opts.policy, row.found.cwd)) throw new Error("That session isn't visible to 10 & 2.");
@@ -353,18 +396,18 @@ export class AcpAdapter implements Adapter {
       if (!fresh?.started || fresh.cwd !== cwd) throw new Error("That session couldn't be read.");
       return { text: fresh.projection.replies[0]?.text ?? "", question: null };
     }
-    this.fresh();
+    await this.fresh();
     const r = this.row(id), p = r.found.projection, last = p.replies[0] ?? null;
     return { text: last?.text ?? "", progress: r.item.status === "running" ? p.progress : null, question: r.item.pendingQuestion ? (r.live?.questions[0] ? questionText(r.live.questions[0]) : r.found.question) : null,
       reply: last ? { runId: last.runId, messageId: last.messageId, at: last.at } : null };
   }
-  async replies(id: string): Promise<PastReply[]> { this.fresh(); return this.row(id).found.projection.replies.map((r) => ({ ...r })); }
-  async firstAsk(id: string): Promise<FirstAsk | null> { this.fresh(); const f = this.row(id).found.projection.first; return f ? firstAsk(f.text, f.at, true) : null; }
+  async replies(id: string): Promise<PastReply[]> { await this.fresh(); return this.row(id).found.projection.replies.map((r) => ({ ...r })); }
+  async firstAsk(id: string): Promise<FirstAsk | null> { await this.fresh(); const f = this.row(id).found.projection.first; return f ? firstAsk(f.text, f.at, true) : null; }
   async markRead(): Promise<"unsupported"> { return "unsupported"; }
   watch(onChange: (ids: string[], urgent: boolean) => void): () => void { this.listeners.add(onChange); return () => { this.listeners.delete(onChange); }; }
 
-  async check(action: Action): Promise<string | null> { return this.preflight(action); }
-  private preflight(action: Action): string | null {
+  async check(action: Action): Promise<string | null> { return (await this.waits.checked(action)).why; }
+  private preflight(action: Action, proof: Proof | null = null): string | null {
     const name = this.source.name, agent = this.source.agent;
     if (this.closed || this.closing || !this.loaded) return `${name} sessions aren't loaded right now.`;
     this.scan();
@@ -381,8 +424,8 @@ export class AcpAdapter implements Adapter {
     const row = this.rows.get(action.itemId);
     if (!row) return "That session isn't visible to 10 & 2.";
     if (action.kind === "snooze" && !Number.isFinite(Date.parse(action.until))) return "That snooze time isn't valid.";
-    if (action.kind === "follow_up") return promptRefusal(action, row.item) ?? this.followUpRefusal(action.itemId, row);
-    if (action.kind === "stop") return this.stopRefusal(action.itemId, row);
+    if (action.kind === "follow_up") return promptRefusal(action, row.item) ?? this.followUpRefusal(action.itemId, row) ?? this.waits.unproven(action, proof);
+    if (action.kind === "stop") return this.stopRefusal(action.itemId, row) ?? this.waits.unproven(action, proof);
     return null;
   }
   private stopRefusal(id: string, row: Row): string | null {
@@ -409,7 +452,7 @@ export class AcpAdapter implements Adapter {
       ? `It's waiting for your answer in ${name}. Answer it there${hint ? `. ${hint}` : ": 10 & 2 can't reach it."}`
       : `It's open in ${name}, where 10 & 2 can't reach it. Say it there, or close it${hint ? `. ${hint}` : "."}`;
     if (this.store.run(id)) return "10 & 2 is already running that session, or can't yet tell that its last run ended.";
-    if (row.unsure) return "10 & 2 can't verify whether a terminal holds that session right now.";
+    if (row.unsure) return this.source.listing?.unsure ?? "10 & 2 can't verify whether a terminal holds that session right now.";
     if (!existsSync(row.found.cwd)) return "That session's folder isn't on this computer anymore.";
     return this.source.exceeds?.(this.runtimeOf(id)) ?? null;
   }
@@ -430,11 +473,12 @@ export class AcpAdapter implements Adapter {
     const digest = hash(JSON.stringify(action));
     const prior = this.repeat(key, digest);
     if (prior) return prior;
-    const why = await this.check(action);
+    // What the organization allows, which `Local` looked at just before this, may not change during a wait.
+    const { why, proof } = await this.waits.checked(action, this.waits.limits());
     if (why) return { ok: false, error: why };
     const reserved = this.repeat(key, digest);
     if (reserved) return reserved;
-    const changed = this.preflight(action);
+    const changed = this.preflight(action, proof);
     if (changed) return { ok: false, error: changed };
     if (action.kind !== "follow_up" && action.kind !== "start_work" && action.kind !== "stop") {
       const receipt = this.store.completeOverlay(key, digest, action.itemId, action.kind, new Date(this.now()).toISOString(), action.kind === "snooze" ? action.until : undefined);

@@ -1,35 +1,30 @@
 // Which coding-agent processes are running, where, and since when: how the ACP agents' adapters tell a session open in a
 // terminal or an editor (Gemini CLI and Copilot CLI keep no lock or registry of their own sessions). Linux reads /proc;
 // macOS asks `ps` and `lsof`; elsewhere (Windows) the folder can't be read, so a process counts for every folder.
-import { execFileSync } from "node:child_process";
+import { execFile, type ExecFileOptions } from "node:child_process";
 import { readdirSync, readFileSync, readlinkSync } from "node:fs";
+import { Listing, type Lister } from "../listing.ts";
 import { linuxStartMs, parsePsStart, procStart } from "../claude/registry.ts";
 
 /** A running process: its arguments, its working folder (null when it can't be read), and when it started (ms). */
 export type Proc = { pid: number; args: string[]; cwd: string | null; startMs: number };
+type Match = (args: string[]) => boolean;
 
-/**
- * Every process of this user whose arguments `match` says is the agent; null when they couldn't be listed (a slow
- * PowerShell reached its time limit), which says nothing about what's running.
- */
-export function processes(match: (args: string[]) => boolean, platform = process.platform): Proc[] | null {
-  try {
-    if (platform === "linux") return linux(match);
-    if (platform === "darwin") return darwin(match);
-    return windows(match);
-  } catch { return null; }
+/** On Linux, every process of this user whose arguments `match` says is the agent; null when /proc can't be read. */
+export function processes(match: Match): Proc[] | null {
+  try { return linux(match); } catch { return null; }
 }
 
 /** What's known of an agent's processes: the last listing that worked, and whether the newest one failed. */
 export type Listed = { procs: Proc[]; failed: boolean };
 
 /**
- * `processes`, kept for `ttlMs` per `match`: macOS's `ps` and `lsof` and Windows' PowerShell take seconds and hold the
- * connector up while they run, and a scan runs on every burst of file events. A terminal opened meanwhile is seen at
- * the next listing. One that fails keeps the last answer, so the list doesn't flip an open session to closed, and says so.
+ * `processes`, kept for `ttlMs` per `match`, since a scan runs on every burst of file events. A terminal opened
+ * meanwhile is seen at the next listing. One that fails keeps the last answer, so the list doesn't flip an open session
+ * to closed, and says so.
  */
-export function recentProcesses(list: (match: (args: string[]) => boolean) => Proc[] | null = processes, ttlMs = 10_000, now = Date.now): (match: (args: string[]) => boolean) => Listed {
-  const kept = new Map<(args: string[]) => boolean, Listed & { at: number }>();
+export function recentProcesses(list: (match: Match) => Proc[] | null = processes, ttlMs = 10_000, now = Date.now): (match: Match) => Listed {
+  const kept = new Map<Match, Listed & { at: number }>();
   return (match) => {
     const last = kept.get(match);
     if (last && now() - last.at < ttlMs) return last;
@@ -38,6 +33,26 @@ export function recentProcesses(list: (match: (args: string[]) => boolean) => Pr
     return next;
   };
 }
+
+/** The same where a command lists them (listing.ts): asking only looks at the last listing, `ready` makes one for a read. */
+export type ProcessList = ((match: Match) => Listed) & Lister & { ready(needed: () => boolean): Promise<void> | undefined };
+/**
+ * One listing for all the agents in `matches`, from macOS's `ps` and `lsof` or Windows' PowerShell: at most every `ttlMs`
+ * for reads, and only while a session could be open (`needed`). `rows`: the listing itself, which a test makes its own.
+ */
+export function sharedProcesses(matches: Match[], platform = process.platform, ttlMs = 10_000, now = Date.now, rows: () => Promise<Row[]> = platform === "darwin" ? ps : powershell, limitMs = 11_000): ProcessList {
+  let good: Proc[] = [];
+  const made = new Listing(platform === "darwin" ? "ps" : "PowerShell", async () => {
+    const found = (await rows()).filter((p) => p.pid !== process.pid && matches.some((m) => m(p.args)));
+    return good = platform === "darwin" ? await withFolders(found) : found.map((p) => ({ ...p, cwd: null }));
+  }, limitMs, now);
+  return Object.defineProperty(Object.assign((match: Match): Listed => ({ procs: good.filter((p) => match(p.args)), failed: !made.last?.rows }), {
+    ready: (needed: () => boolean) => made.recent(() => (!made.last || now() - made.last.at >= ttlMs) && needed()),
+    begin: () => made.begin(), since: (count: number) => made.since(count), unsure: made.unsure,
+  }), "count", { get: () => made.count }) as ProcessList;
+}
+/** How this system tells the processes of the agents in `matches`. */
+export const agentProcesses = (matches: Match[]): ProcessList | ((match: Match) => Listed) => process.platform === "linux" ? recentProcesses() : sharedProcesses(matches);
 
 function linux(match: (args: string[]) => boolean): Proc[] {
   const out: Proc[] = [], stat = readFileSync("/proc/stat", "utf8");
@@ -77,33 +92,37 @@ export function parseLsofCwd(text: string): Map<number, string> {
   return out;
 }
 
+type Row = Omit<Proc, "cwd">;
 /** A listing always has a process in it, this one at least: with none, it failed without saying so. */
 function listed<T>(rows: T[]): T[] {
   if (!rows.length) throw new Error("No processes listed");
   return rows;
 }
+/** What a command writes; one that fails or runs past its time limit rejects, with what it wrote until then. */
+const output = (file: string, args: string[], opts: ExecFileOptions) => new Promise<string>((done, fail) => {
+  execFile(file, args, { windowsHide: true, ...opts, encoding: "utf8" }, (e, stdout) => e ? fail(Object.assign(e, { stdout })) : done(stdout));
+});
 
-function darwin(match: (args: string[]) => boolean): Proc[] {
-  // Its dates have no zone: in UTC, as `parsePsStart` reads them.
-  const env = { ...process.env, LC_ALL: "C", TZ: "UTC" };
-  const found = listed(parsePs(execFileSync("ps", ["-axww", "-o", "pid=,lstart=,args="], { encoding: "utf8", timeout: 3000, env, maxBuffer: 16 * 1024 * 1024 })))
-    .filter((p) => p.pid !== process.pid && match(p.args));
+// ps's dates have no zone: in UTC, as `parsePsStart` reads them.
+const darwinEnv = () => ({ ...process.env, LC_ALL: "C", TZ: "UTC" });
+const ps = async (): Promise<Row[]> =>
+  listed(parsePs(await output("ps", ["-axww", "-o", "pid=,lstart=,args="], { timeout: 3000, env: darwinEnv(), maxBuffer: 16 * 1024 * 1024 })));
+async function withFolders(found: Row[]): Promise<Proc[]> {
   if (!found.length) return [];
-  let cwds = new Map<number, string>();
-  try { cwds = parseLsofCwd(execFileSync("lsof", ["-a", "-p", found.map((p) => p.pid).join(","), "-d", "cwd", "-Fpn"], { encoding: "utf8", timeout: 3000, env })); }
-  catch (e) { cwds = parseLsofCwd(String((e as { stdout?: unknown }).stdout ?? "")); }
+  const cwds = parseLsofCwd(await output("lsof", ["-a", "-p", found.map((p) => p.pid).join(","), "-d", "cwd", "-Fpn"], { timeout: 3000, env: darwinEnv() })
+    .catch((e) => String(e.stdout ?? "")));
   return found.map((p) => ({ ...p, cwd: cwds.get(p.pid) ?? null }));
 }
 
-function windows(match: (args: string[]) => boolean): Proc[] {
+async function powershell(): Promise<Row[]> {
   // The command line and start of each process; Windows doesn't say another process's working folder.
-  const json = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+  const json = await output("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
     "Get-CimInstance Win32_Process | Select-Object ProcessId,CommandLine,@{n='Start';e={$_.CreationDate.ToUniversalTime().ToString('o')}} | ConvertTo-Json -Compress"],
-  { encoding: "utf8", timeout: 10_000, windowsHide: true, maxBuffer: 32 * 1024 * 1024 });
+  { timeout: 10_000, maxBuffer: 32 * 1024 * 1024 });
   const rows: any[] = listed([JSON.parse(json || "[]")].flat());
-  return rows.filter((r) => typeof r?.CommandLine === "string" && r.ProcessId !== process.pid)
-    .map((r) => ({ pid: Number(r.ProcessId), args: windowsArgs(String(r.CommandLine)), cwd: null, startMs: Date.parse(r.Start) }))
-    .filter((p) => Number.isFinite(p.startMs) && match(p.args));
+  return rows.filter((r) => typeof r?.CommandLine === "string")
+    .map((r) => ({ pid: Number(r.ProcessId), args: windowsArgs(String(r.CommandLine)), startMs: Date.parse(r.Start) }))
+    .filter((p) => Number.isFinite(p.startMs));
 }
 
 /**

@@ -9,9 +9,10 @@ import { piAgentDir } from "./pi/extension.ts";
 import { OpenCodeAdapter } from "./opencode/adapter.ts";
 import { CursorAdapter } from "./cursor/adapter.ts";
 import { AcpAdapter, type Source } from "./acp/adapter.ts";
-import { GeminiSource } from "./gemini/source.ts";
+import { agentProcesses } from "./acp/processes.ts";
+import { GeminiSource, isGemini } from "./gemini/source.ts";
 import { CopilotSource } from "./copilot/source.ts";
-import { AntigravitySource } from "./antigravity/source.ts";
+import { AntigravitySource, isAntigravity } from "./antigravity/source.ts";
 import { VSCodeAdapter } from "./vscode/adapter.ts";
 import { Local, type LocalAdapter } from "./local.ts";
 import { visible, type Policy } from "./policy.ts";
@@ -75,14 +76,16 @@ export function createAdapters(opts: AdapterOptions) {
     onUnheld: opts.onUnheld, onHolds: (held) => opts.onHolds?.("claude", held),
   }) : null;
   const acp = (source: Source) => new AcpAdapter({ ...settings(source.agent), source, entryScript, readModels });
+  // One listing for both, and only these adapters: a one-shot request lists what runs as it is asked.
+  const processes = agentProcesses([isGemini, isAntigravity]);
   const coding = [
     t3, claude,
     policy.codex && new CodexAdapter({ ...settings("codex"), codexHome: defaultCodexHome(), client: opts.client, readModels }),
     policy.pi && new PiAdapter({ ...settings("pi"), exact: opts.exact, agentDir: piAgentDir(), entryScript }),
     policy.opencode && new OpenCodeAdapter(settings("opencode")),
-    policy.gemini && acp(new GeminiSource()),
+    policy.gemini && acp(new GeminiSource({ processes })),
     policy.copilot && acp(new CopilotSource({ vscode: !policy.vscode })),
-    policy.antigravity && acp(new AntigravitySource()),
+    policy.antigravity && acp(new AntigravitySource({ processes })),
     policy.cursor && new CursorAdapter({ ...settings("cursor"), readModels }),
     policy.vscode && new VSCodeAdapter({ ...settings("vscode"), client: opts.client }),
   ].filter((a) => !!a);
