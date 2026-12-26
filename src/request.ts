@@ -25,13 +25,21 @@ export type Result =
   | { ok: true }
   | { ok: false; code: "managed" | "disabled" | "unavailable" | "waiting" | "refused"; unknown?: boolean };
 
+/** A request or policy file that can't be used as it is. Its message holds nothing of a session, so the CLI prints it. */
+export class RequestError extends Error {}
+
 /** What the policy file allows `agent` as it is now, or null when it's off. */
 function allowed(policyFile: string, agent: AgentName): Policy | null {
-  const raw = JSON.parse(readSettings(policyFile));
+  let text: string, raw: any;
+  try { text = readSettings(policyFile); }
+  catch (cause) { throw new RequestError(`Can't read the policy file (${(cause as NodeJS.ErrnoException).code ?? "unknown error"}).`, { cause }); }
+  try { raw = JSON.parse(text); } catch (cause) { throw new RequestError("The policy file isn't valid JSON.", { cause }); }
   // The full connector defaults T3 on. Standalone callers must explicitly opt in to every agent.
   if (!raw?.agents?.[agent] || raw.agents[agent].on === false) return null;
   // parsePolicy also validates project roots and permission ceilings. No connection is made to a brain.
-  const policy = parsePolicy(JSON.stringify({ ...raw, brain: "ws://localhost", answer: false }));
+  let policy: Policy;
+  try { policy = parsePolicy(JSON.stringify({ ...raw, brain: "ws://localhost", answer: false })); }
+  catch (cause) { throw new RequestError((cause as Error).message.replace(/^connector policy:/, "Policy file:"), { cause }); }
   if (!policy[agent]) return null;
   for (const other of AGENTS) if (other !== agent) policy[other] = false;
   return policy;
@@ -57,19 +65,18 @@ async function openLedger(directory: string): Promise<Ledger> {
 export async function request(input: Request, policyFile: string, state: string): Promise<Result> {
   const request = { ...input };
   const agent = request.agent;
-  if (request.version !== 1 || !agents.includes(agent)) throw new Error("Unsupported agent");
+  if (request.version !== 1) throw new RequestError("Unsupported version: version must be 1.");
+  if (!agents.includes(agent)) throw new RequestError(`Unsupported agent: agent must be one of ${agents.join(", ")}.`);
   if (request.action !== "list") {
-    if (request.action !== "read" && request.action !== "send") throw new Error("Invalid action");
+    if (request.action !== "read" && request.action !== "send") throw new RequestError("Invalid action: action must be list, read or send.");
     if (typeof request.id !== "string" || !request.id.startsWith(agent + ":") ||
-        request.id.length <= agent.length + 1) throw new Error("Invalid session");
+        request.id.length <= agent.length + 1) throw new RequestError(`Invalid session: id must be one that list gave, starting with "${agent}:".`);
   }
   if (request.action === "send") {
     const { key, message, source } = request;
-    if (typeof key !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(key) ||
-        typeof message !== "string" || !message.trim() || message.length > 128000 ||
-        (source !== undefined && !["Slipway", "Approve AL", "Switchyard"].includes(source))) {
-      throw new Error("Invalid follow-up");
-    }
+    if (typeof key !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(key)) throw new RequestError("Invalid follow-up: key must be 1 to 128 letters, digits, underscores or dashes.");
+    if (typeof message !== "string" || !message.trim() || message.length > 128000) throw new RequestError("Invalid follow-up: message must be 1 to 128000 characters, not all spaces.");
+    if (source !== undefined && !["Slipway", "Approve AL", "Switchyard"].includes(source)) throw new RequestError("Invalid follow-up: unknown source.");
   }
   if (managed()) return { ok: false, code: "managed" };
   const policy = allowed(policyFile, agent);

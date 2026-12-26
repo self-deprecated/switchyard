@@ -1,5 +1,5 @@
 export { createAdapters, Ledger, parsePolicy, type AdapterOptions } from "./adapters.ts";
-export { request, agents, type AgentName, type Request, type Result, type Session } from "./request.ts";
+export { request, agents, RequestError, type AgentName, type Request, type Result, type Session } from "./request.ts";
 export { MINIMUM, shortfall, type Feature } from "./versions.ts";
 export { VERSION } from "./version.ts";
 export { cursorHookStatus, installCursorHook, uninstallCursorHook } from "./cursor/editor.ts";

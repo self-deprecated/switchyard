@@ -2,7 +2,7 @@ import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { request, type Request } from "../src/index.ts";
+import { request, RequestError, type Request } from "../src/index.ts";
 import { Ledger } from "../src/ledger.ts";
 import { inTurn } from "../src/turns.ts";
 import { harness } from "./fixtures/pi/helpers.ts";
@@ -113,8 +113,8 @@ test("one state folder reached by two names is one ledger", async (t) => {
 test("invalid and disabled requests are answered without waiting, and a waiting one follows the policy as it is at its turn", async (t) => {
   const { ask, list, allow, file, state } = pi(t), held = new Ledger(join(state, "sessions", "pi"));
   const running = ask(list), waiting = ask({ ...list, action: "read", id: "pi:none" });
-  await assert.rejects(ask({ version: 1, agent: "pi", action: "read", id: "claude:x" }), /^Error: Invalid session$/);
-  writeFileSync(file, "{"); await assert.rejects(ask(list), SyntaxError);
+  await assert.rejects(ask({ version: 1, agent: "pi", action: "read", id: "claude:x" }), /^Error: Invalid session: /);
+  writeFileSync(file, "{"); await assert.rejects(ask(list), (e) => e instanceof RequestError && e.cause instanceof SyntaxError);
   allow({}); assert.deepEqual(await ask(list), { ok: false, code: "disabled" });
   assert.equal(lines.size, 1, "both are still under way");
   await held.close();

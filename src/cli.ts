@@ -3,25 +3,43 @@
 import { isAbsolute } from "node:path";
 import { runAcpTurn } from "./acp/turn.ts";
 import { runPiTurn } from "./pi/turn.ts";
-import { request } from "./request.ts";
+import { request, RequestError } from "./request.ts";
 import { endSessions } from "./t3/kept.ts";
+import { VERSION } from "./version.ts";
+
+const USAGE = "usage: switchyard <absolute policy file> <absolute state directory> < request.json";
+const HELP = `${USAGE}
+
+Reads one JSON request on stdin and writes one JSON result on stdout.
+
+  {"version":1,"agent":"codex","action":"list"}
+  {"version":1,"agent":"codex","action":"read","id":"codex:..."}
+  {"version":1,"agent":"codex","action":"send","id":"codex:...","message":"...","key":"a-new-key"}
+
+  -h, --help     show this
+  -v, --version  show the version
+
+The policy file and results: https://github.com/self-deprecated/switchyard#readme`;
 
 async function main() {
   // A resumed Pi or ACP turn outlives the short-lived caller.
   if (process.argv[2] === "pi-turn") return runPiTurn();
   if (process.argv[2] === "acp-turn") return runAcpTurn();
   const [policyFile, state] = process.argv.slice(2);
+  if (policyFile === "--help" || policyFile === "-h") { console.log(HELP); return 0; }
+  if (policyFile === "--version" || policyFile === "-v") { console.log(VERSION); return 0; }
   if (!policyFile || !state || !isAbsolute(policyFile) || !isAbsolute(state)) {
-    console.error("usage: switchyard <absolute policy file> <absolute state directory> < request.json");
+    console.error(`${USAGE}\nBoth paths must be absolute. See switchyard --help.`);
     return 2;
   }
   process.stdin.setEncoding("utf8");
   let input = "";
   for await (const chunk of process.stdin) {
     input += chunk;
-    if (input.length > 1024 * 1024) throw new Error("Request too large");
+    if (input.length > 1024 * 1024) throw new RequestError("The request is larger than 1 MB.");
   }
-  const payload = JSON.parse(input);
+  let payload;
+  try { payload = JSON.parse(input); } catch { throw new RequestError("The request on stdin isn't valid JSON."); }
   const result = await request(payload, policyFile, state);
   // Before the answer: whoever reads it may end this process at once.
   await endSessions();
@@ -29,8 +47,10 @@ async function main() {
   return 0;
 }
 
-main().then((code) => process.exit(code), () => {
-  // Provider exceptions can contain paths, transcripts or credentials.
-  console.error("Could not run Switchyard. Check the local policy and state directory.");
+main().then((code) => process.exit(code), (e) => {
+  // Provider exceptions can contain paths, transcripts or credentials: only our own words are printed.
+  console.error(e instanceof RequestError ? e.message
+    : /database is locked/.test(e?.message) ? "Another request for this agent is using the state directory. Try again when it's done."
+    : "Could not run Switchyard. Check that the state directory can be written to.");
   process.exit(1);
 });
