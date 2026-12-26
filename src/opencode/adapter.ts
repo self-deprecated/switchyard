@@ -35,7 +35,7 @@ export type Options = {
   configDir?: string;
   /** How OpenCode is run: `opencode` on PATH, or a program and its first arguments (tests). */
   opencodeCommand?: string[];
-  /** A one-shot read's session: no other's messages are read (adapters.ts `AdapterOptions`). */
+  /** A one-shot call's session: no other's messages are read (adapters.ts `AdapterOptions`). */
   only?: string;
   now?: () => number;
   /** How long inactive sessions remain in the briefing. Ones a process is running are always included. */
