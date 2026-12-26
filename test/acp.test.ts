@@ -332,7 +332,9 @@ test("a send's check on Linux sees a Gemini or Antigravity that opened its sessi
   const policy: Policy = { brain: "wss://brain.invalid/connector", projects: [cwd], actions: ["follow_up", "settle"], maxRuntimeMode: "full-access", claude: false, t3: false, codex: false, opencode: false, pi: false, gemini: true, antigravity: true, steer: true, answer: true, limits: {}, worktreeBase: "HEAD" };
   const children: ChildProcess[] = [], adapters: AcpAdapter[] = [];
   t.after(async () => { for (const a of adapters) await a.close(); for (const c of children) c.kill("SIGKILL"); removeDir(root); });
-  for (const [name, source] of [["gemini", new GeminiSource({ dir: gemini, command: nodeCommand(agentScript) })], ["agy", new AntigravitySource({ dir: agy, command: nodeCommand(agentScript) })]] as const) {
+  // The real listing, less whatever else runs on this computer: any other `agy` would count as having the session open.
+  const here = () => recentProcesses((match) => processes(match)?.filter((p) => p.cwd === cwd) ?? null);
+  for (const [name, source] of [["gemini", new GeminiSource({ dir: gemini, command: nodeCommand(agentScript), processes: here() })], ["agy", new AntigravitySource({ dir: agy, command: nodeCommand(agentScript), processes: here() })]] as const) {
     const adapter = new AcpAdapter({ policy, source, db: join(root, `${name}.db`), stateDir: join(root, name), log: () => {}, readCacheMs: 0 }); adapters.push(adapter);
     await adapter.start(); assert.equal(await adapter.check(follow(id, "x")), null, "nothing has it open");
     // The program itself, by its name, in the session's project.
