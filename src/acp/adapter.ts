@@ -19,6 +19,7 @@ import { addWorktree, firstAsk, folderOf, gitRoot, group, lastActive } from "../
 import { Store } from "../claude/store.ts";
 import { pidState, procStart } from "../claude/registry.ts";
 import { describe, promptRefusal } from "../util.ts";
+import { readAnew } from "./processes.ts";
 import type { Projection } from "./session.ts";
 import { AcpClient } from "./rpc.ts";
 import type { Settings, Turn } from "./turn.ts";
@@ -333,6 +334,8 @@ export class AcpAdapter implements Adapter {
   private preflight(action: Action): string | null {
     const name = this.source.name, agent = this.source.agent;
     if (this.closed || this.closing || !this.loaded) return `${name} sessions aren't loaded right now.`;
+    // A terminal opened a moment ago counts: words sent to its session would split it. /proc takes milliseconds to read.
+    if (process.platform === "linux" && (action.kind === "follow_up" || action.kind === "stop" || action.kind === "start_work")) readAnew();
     this.scan();
     const policy = this.opts.policy;
     if (!policy[agent]) return `${name} sessions are disabled on this machine.`;

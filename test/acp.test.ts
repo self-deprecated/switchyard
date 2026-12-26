@@ -4,13 +4,16 @@ import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
 import { delimiter, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { AcpAdapter } from "../src/acp/adapter.ts";
 import { changes } from "../src/acp/turn.ts";
-import { parseLsofCwd, parsePs, processes, recentProcesses, windowsArgs, type Listed, type Proc } from "../src/acp/processes.ts";
+import { parseLsofCwd, parsePs, processes, readAnew, recentProcesses, windowsArgs, type Listed, type Proc } from "../src/acp/processes.ts";
 import { GeminiSession } from "../src/gemini/session.ts";
 import { linuxStartMs } from "../src/claude/registry.ts";
+import { AntigravitySource } from "../src/antigravity/source.ts";
 import { GeminiSource, isGemini } from "../src/gemini/source.ts";
 import { askText, CopilotSession, parseWorkspace } from "../src/copilot/session.ts";
 import { AGENT, CopilotSource, PLAN } from "../src/copilot/source.ts";
@@ -228,10 +231,40 @@ test("processes are listed at most once in a while, and not at all when there's 
   assert.equal(lists, 1, "a burst of scans lists once");
   clock = 10_000; recent(isGemini);
   assert.equal(lists, 2, "listed again once it's old");
+  // For a send it's read anew, once, and one that fails still keeps the last that worked.
+  let broken = false; const quick = recentProcesses(() => { lists++; return broken ? null : procs; }, 10_000, () => clock);
+  quick(isGemini); readAnew(); quick(isGemini); quick(isGemini); assert.equal(lists, 4); broken = true; readAnew();
+  assert.deepEqual([quick(isGemini).procs, quick(isGemini).failed], [procs, true]);
   let asked = 0;
   const source = new GeminiSource({ dir: "/nonexistent", processes: () => { asked++; return { procs, failed: false }; } });
   assert.deepEqual([...source.open([], new Set())], []);
   assert.equal(asked, 0, "no sessions: no process listing");
+});
+
+test("a send's check on Linux sees a Gemini or Antigravity that opened its session just before, which a read may not yet", { skip: process.platform !== "linux" && "elsewhere listing processes takes too long to do each time" }, async (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "acp-anew-"))), cwd = join(root, "project"), gemini = join(root, ".gemini"), agy = join(root, "antigravity"), id = randomUUID();
+  const chats = join(gemini, "tmp", "project", "chats"), logs = join(agy, "brain", id, ".system_generated", "logs"), now = new Date().toISOString();
+  for (const d of [join(cwd, ".git"), chats, logs, join(agy, "conversations")]) mkdirSync(d, { recursive: true });
+  writeFileSync(join(gemini, "tmp", "project", ".project_root"), cwd);
+  writeFileSync(join(chats, `session-2026-11-21T10-00-${id.slice(0, 8)}.jsonl`), lines({ sessionId: id, projectHash: "h", startTime: now, lastUpdated: now, kind: "main" }, { id: "u", timestamp: now, type: "user", content: "Ask" }, { id: "g", timestamp: now, type: "gemini", content: "Reply" }));
+  writeFileSync(join(logs, "transcript.jsonl"), lines({ step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: now, content: "<USER_REQUEST>\nAsk\n</USER_REQUEST>" }, { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: now, content: "Reply" }));
+  writeFileSync(join(agy, "conversations", `${id}.db-wal`), "");
+  const db = new DatabaseSync(join(agy, "conversation_summaries.db"));
+  db.exec("CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, title text, workspace_uris text, last_modified_time datetime, status text, step_count integer, parent_conversation_id text)");
+  db.prepare("INSERT INTO conversation_summaries VALUES(?,?,?,?,?,?,?)").run(id, "A title", JSON.stringify([pathToFileURL(cwd).href]), now.replace("T", " ").replace("Z", "123456+00:00"), "CASCADE_RUN_STATUS_IDLE", 2, ""); db.close();
+  const policy: Policy = { brain: "wss://brain.invalid/connector", projects: [cwd], actions: ["follow_up"], maxRuntimeMode: "full-access", claude: false, t3: false, codex: false, opencode: false, pi: false, gemini: true, antigravity: true, steer: true, answer: true, limits: {}, worktreeBase: "HEAD" };
+  const children: ChildProcess[] = [], adapters: AcpAdapter[] = [];
+  t.after(async () => { for (const a of adapters) await a.close(); for (const c of children) c.kill("SIGKILL"); removeDir(root); });
+  for (const [name, source] of [["gemini", new GeminiSource({ dir: gemini, command: nodeCommand(agentScript) })], ["agy", new AntigravitySource({ dir: agy, command: nodeCommand(agentScript) })]] as const) {
+    const adapter = new AcpAdapter({ policy, source, db: join(root, `${name}.db`), stateDir: join(root, name), log: () => {}, readCacheMs: 0 }); adapters.push(adapter);
+    await adapter.start(); assert.equal(await adapter.check(follow(id, "x")), null, "nothing has it open");
+    // The program itself, by its name, in the session's project.
+    const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)", "--", "--resume", id], { argv0: name, cwd, stdio: "ignore" }); children.push(child);
+    await until(() => readFileSync(`/proc/${child.pid}/cmdline`, "utf8").startsWith(`${name}\0`));
+    await adapter.list(); assert.deepEqual(adapter.refusals(), {}, "a read goes by what ran up to 10 s ago");
+    const why = await adapter.check(follow(id, "x")); assert.match(why ?? "", /It's open in/); assert.deepEqual(await adapter.execute(follow(id, "x"), "k"), { ok: false, error: why });
+    child.kill("SIGKILL"); await new Promise((r) => child.once("exit", r)); assert.equal(await adapter.check(follow(id, "x")), null, "and when it's closed");
+  }
 });
 
 type Opts = { policy?: Partial<Policy>; procs?: Proc[]; processes?: (match: (args: string[]) => boolean) => Listed; env?: Record<string, string> };

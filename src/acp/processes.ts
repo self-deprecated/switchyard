@@ -20,6 +20,10 @@ export function processes(match: (args: string[]) => boolean, platform = process
   } catch { return null; }
 }
 
+let reads = 0;
+/** Before a send's check, where that's quick (Linux): `recentProcesses` lists again, however recent what it has is. */
+export const readAnew = () => { reads++; };
+
 /** What's known of an agent's processes: the last listing that worked, and whether the newest one failed. */
 export type Listed = { procs: Proc[]; failed: boolean };
 
@@ -29,11 +33,11 @@ export type Listed = { procs: Proc[]; failed: boolean };
  * the next listing. One that fails keeps the last answer, so the list doesn't flip an open session to closed, and says so.
  */
 export function recentProcesses(list: (match: (args: string[]) => boolean) => Proc[] | null = processes, ttlMs = 10_000, now = Date.now): (match: (args: string[]) => boolean) => Listed {
-  const kept = new Map<(args: string[]) => boolean, Listed & { at: number }>();
+  const kept = new Map<(args: string[]) => boolean, Listed & { at: number; read: number }>();
   return (match) => {
     const last = kept.get(match);
-    if (last && now() - last.at < ttlMs) return last;
-    const procs = list(match), next = { at: now(), procs: procs ?? last?.procs ?? [], failed: procs === null };
+    if (last && last.read === reads && now() - last.at < ttlMs) return last;
+    const procs = list(match), next = { at: now(), read: reads, procs: procs ?? last?.procs ?? [], failed: procs === null };
     kept.set(match, next);
     return next;
   };
