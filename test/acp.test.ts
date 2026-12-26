@@ -8,11 +8,12 @@ import { delimiter, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { AcpAdapter } from "../src/acp/adapter.ts";
 import { changes } from "../src/acp/turn.ts";
-import { parseLsofCwd, parsePs, processes, recentProcesses, windowsArgs, type Listed, type Proc } from "../src/acp/processes.ts";
+import { parseLsofCwd, parsePs, processes, recentProcesses, sharedProcesses, windowsArgs, type Listed, type Proc, type ProcessList } from "../src/acp/processes.ts";
 import { GeminiSession } from "../src/gemini/session.ts";
 import { linuxStartMs } from "../src/claude/registry.ts";
 import { AntigravitySource } from "../src/antigravity/source.ts";
 import { GeminiSource, isGemini } from "../src/gemini/source.ts";
+import { isAntigravity } from "../src/antigravity/source.ts";
 import { askText, CopilotSession, parseWorkspace } from "../src/copilot/session.ts";
 import { AGENT, CopilotSource, PLAN } from "../src/copilot/source.ts";
 import { copilotExtensionStatus, installCopilotExtension, MARKER, uninstallCopilotExtension, updateCopilotExtension } from "../src/copilot/extension.ts";
@@ -234,27 +235,67 @@ test("processes on Linux: a process's start from its start ticks and the compute
   const marker = `acp-start-${randomUUID()}`, spawnedAt = Date.now();
   const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)", marker], { stdio: "ignore" });
   t.after(() => child.kill());
-  await until(() => !!processes((args) => args.includes(marker), "linux")?.length);
-  const [p] = processes((args) => args.includes(marker), "linux") ?? [];
+  await until(() => !!processes((args) => args.includes(marker))?.length);
+  const [p] = processes((args) => args.includes(marker)) ?? [];
   assert.equal(p?.pid, child.pid);
   // btime is in whole seconds.
   assert.ok(Math.abs(p!.startMs - spawnedAt) < 1500, `started ${p!.startMs - spawnedAt} ms from when it was spawned`);
 });
 
-test("processes through ps and lsof: a process's true start, whatever the time zone, and its folder", { skip: WINDOWS && "no ps" }, async (t) => {
-  // Linux's ps takes the same arguments as macOS's.
-  const marker = `acp-ps-${randomUUID()}`, cwd = realpathSync(mkdtempSync(join(tmpdir(), "acp-ps-"))), zone = process.env.TZ, spawnedAt = Date.now();
-  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)", marker], { stdio: "ignore", cwd });
-  t.after(() => { child.kill(); if (zone === undefined) delete process.env.TZ; else process.env.TZ = zone; removeDir(cwd); });
-  await until(() => !!processes((args) => args.includes(marker), "darwin")?.length);
-  for (const TZ of ["Asia/Tokyo", "America/New_York", "UTC"]) {
+/** A `powershell.exe` on PATH that answers with `say`'s processes, or fails while they're null. */
+function fakePowershell(t: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), "fake-powershell-")), answer = join(dir, "answer.json");
+  writeFileSync(join(dir, "powershell.exe"), `#!/bin/sh\necho x >> "${dir}/starts"\nsleep 0.2\nexec cat "${answer}"\n`);
+  chmodSync(join(dir, "powershell.exe"), 0o755);
+  const say = (procs: { pid: number; line: string; startMs: number }[] | null) => {
+    if (procs) writeFileSync(answer, JSON.stringify(procs.map((p) => ({ ProcessId: p.pid, CommandLine: p.line, Start: new Date(p.startMs).toISOString() }))));
+    else if (existsSync(answer)) unlinkSync(answer);
+  };
+  t.after(() => removeDir(dir));
+  return { say, starts: () => existsSync(join(dir, "starts")) ? readFileSync(join(dir, "starts"), "utf8").length / 2 : 0, env: { PATH: `${dir}${delimiter}${process.env.PATH}` } };
+}
+
+test("processes as macOS and Windows list them: a process's true start, whatever the time zone, and on macOS its folder", async (t) => {
+  // The real ps, lsof or PowerShell. Linux's ps takes the same arguments as macOS's.
+  const marker = `acp-list-${randomUUID()}`, cwd = realpathSync(mkdtempSync(join(tmpdir(), "acp-list-"))), zone = process.env.TZ, spawnedAt = Date.now();
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 100000)", marker], { stdio: "ignore", cwd });
+  t.after(async () => {
+    if (zone === undefined) delete process.env.TZ; else process.env.TZ = zone;
+    await new Promise((r) => { child.once("exit", r); child.kill(); }); removeDir(cwd);
+  });
+  const mine = (args: string[]) => args.includes(marker), list = sharedProcesses([mine], WINDOWS ? "win32" : "darwin", 0);
+  for (const TZ of WINDOWS ? ["UTC"] : ["Asia/Tokyo", "America/New_York", "UTC"]) {
     process.env.TZ = TZ;
-    const [p] = processes((args) => args.includes(marker), "darwin") ?? [];
+    // A first PowerShell can take longer than its time limit.
+    await until(async () => { await list.begin(); return !list(mine).failed && list(mine).procs.length > 0; }, 20_000);
+    const [p] = list(mine).procs;
     assert.equal(p?.pid, child.pid);
-    assert.ok(Math.abs(p!.startMs - spawnedAt) < 3000, `${TZ}: started ${p!.startMs - spawnedAt} ms from when it was spawned`);
-    // Linux may have no lsof.
+    assert.ok(Math.abs(p!.startMs - spawnedAt) < 3000 * SLOW, `${TZ}: started ${p!.startMs - spawnedAt} ms from when it was spawned`);
+    // Linux may have no lsof; Windows doesn't say.
     if (process.platform === "darwin") assert.equal(p!.cwd, cwd);
+    if (WINDOWS) assert.equal(p!.cwd, null);
   }
+});
+
+test("Gemini and Antigravity share one listing, made in the background, one at a time, and only when a session could be open", { skip: WINDOWS && "the fake is a shell script" }, async (t) => {
+  const shell = fakePowershell(t), path = process.env.PATH;
+  t.after(() => { process.env.PATH = path; });
+  Object.assign(process.env, shell.env);
+  shell.say([{ pid: 7, line: "gemini", startMs: 0 }, { pid: 8, line: String.raw`"C:\Program Files\agy.exe" acp`, startMs: 0 }, { pid: 9, line: "notepad.exe", startMs: 0 }]);
+  let clock = 0, ticks = 0;
+  const list = sharedProcesses([isGemini, isAntigravity], "win32", 10_000, () => clock), pids = (match: (args: string[]) => boolean) => list(match).procs.map((p) => p.pid);
+  assert.deepEqual(list(isGemini), { procs: [], failed: true }, "nothing listed yet: can't tell");
+  assert.equal(list.ready(() => false), undefined);
+  assert.equal(shell.starts(), 0, "no session to tell open: no listing");
+  const timer = setInterval(() => ticks++, 10);
+  await Promise.all([list.ready(() => true), list.ready(() => true)]);
+  clearInterval(timer);
+  assert.equal(shell.starts(), 1); assert.ok(ticks >= 3, `everything else went on meanwhile (${ticks} ticks)`);
+  assert.deepEqual([pids(isGemini), pids(isAntigravity)], [[7], [8]]);
+  clock = 9_999; assert.equal(list.ready(() => { throw new Error("not asked while the listing is recent"); }), undefined);
+  clock = 10_000; await list.ready(() => true); assert.equal(shell.starts(), 2);
+  shell.say(null); await list.begin();
+  assert.deepEqual([pids(isGemini), list(isGemini).failed], [[7], true], "a failed one keeps the last answer, and says so");
 });
 
 test("processes are listed at most once in a while, and not at all when there's no Gemini session to tell open", () => {
@@ -271,7 +312,7 @@ test("processes are listed at most once in a while, and not at all when there's 
   assert.equal(asked, 0, "no sessions: no process listing");
 });
 
-type Opts = { policy?: Partial<Policy>; procs?: Proc[]; processes?: (match: (args: string[]) => boolean) => Listed; env?: Record<string, string>; runner?: string; command?: string[]; acceptanceTimeoutMs?: number };
+type Opts = { policy?: Partial<Policy>; procs?: Proc[]; processes?: ProcessList | ((match: (args: string[]) => boolean) => Listed); env?: Record<string, string>; runner?: string; command?: string[]; acceptanceTimeoutMs?: number };
 /** A private Gemini folder, a project, the fake ACP agent as `gemini --acp`, and an adapter over them. */
 function harness(t: TestContext, opts: Opts = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "acp-test-"))), gemini = join(root, ".gemini"), cwd = join(root, "project"), log = join(root, "acp.jsonl");
@@ -433,25 +474,12 @@ test("Gemini through ACP: a permission is never granted, a plan starts in plan m
   await until(async () => (await h.adapter.check(follow(id, "x"))) === null);
 });
 
-/** A `powershell.exe` on PATH that answers with `say`'s processes, or fails while they're null. */
-function fakePowershell(t: TestContext) {
-  const dir = mkdtempSync(join(tmpdir(), "fake-powershell-")), answer = join(dir, "answer.json");
-  writeFileSync(join(dir, "powershell.exe"), `#!/bin/sh\necho x >> "${dir}/starts"\nexec cat "${answer}"\n`);
-  chmodSync(join(dir, "powershell.exe"), 0o755);
-  const say = (procs: { pid: number; line: string; startMs: number }[] | null) => {
-    if (procs) writeFileSync(answer, JSON.stringify(procs.map((p) => ({ ProcessId: p.pid, CommandLine: p.line, Start: new Date(p.startMs).toISOString() }))));
-    else if (existsSync(answer)) unlinkSync(answer);
-  };
-  t.after(() => removeDir(dir));
-  return { say, starts: () => existsSync(join(dir, "starts")) ? readFileSync(join(dir, "starts"), "utf8").length / 2 : 0, env: { PATH: `${dir}${delimiter}${process.env.PATH}` } };
-}
-
 test("Gemini through ACP: a process listing that fails isn't an answer: nothing is sent, and the list keeps the last good one", { skip: WINDOWS && "the fake is a shell script" }, async (t) => {
   const shell = fakePowershell(t), other = { pid: 4, line: "System", startMs: 0 }, open = { pid: 999_999, line: "gemini", startMs: Date.now() - 3_600_000 };
-  const h = harness(t, { env: shell.env, processes: recentProcesses((m) => processes(m, "win32"), 0) }), s = h.session("Tidy the docs", "Tidied.");
+  const h = harness(t, { env: shell.env, processes: sharedProcesses([isGemini], "win32", 0) }), s = h.session("Tidy the docs", "Tidied.");
   // Nothing has been listed yet: a terminal could hold it.
   await h.adapter.start();
-  const unknown = "10 & 2 can't verify whether a terminal holds that session right now.";
+  const unknown = "10 & 2 can't tell whether that session is open elsewhere, so it won't send to it: PowerShell didn't list what's running on this computer. Try again in a moment. If it keeps happening, PowerShell may be blocked here.";
   assert.equal(await h.adapter.check(follow(s.id, "x")), unknown);
   assert.deepEqual(await h.adapter.execute(follow(s.id, "x"), "f1"), { ok: false, error: unknown });
   assert.deepEqual(h.adapter.refusals(), { [s.id]: { follow_up: unknown } });

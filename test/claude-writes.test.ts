@@ -29,8 +29,8 @@ test("follow-up preflight and execution both refuse a live idle holder", async (
 
 test("a holder appearing between preflight and dispatch is refused", async (t) => {
   const h = harness(t), f = h.completed(); await h.adapter.start();
-  const original = h.adapter.check.bind(h.adapter);
-  h.adapter.check = async (action) => { const why = await original(action); h.registry(f.id, "idle"); return why; };
+  const a = h.adapter as any, original = a.waits.checked.bind(a.waits);
+  a.waits.checked = async (action: Action) => { const said = await original(action); h.registry(f.id, "idle"); return said; };
   const receipt = await h.adapter.execute({ kind: "follow_up", itemId: f.id, message: "Race" }, "race");
   assert.equal(receipt.ok, false); assert.equal(existsSync(join(h.config, "calls.jsonl")), false);
 });

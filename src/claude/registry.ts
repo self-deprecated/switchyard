@@ -2,7 +2,8 @@ import { readFileSync, readdirSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { join, isAbsolute, basename } from "node:path";
 import { uptime } from "node:os";
-import { resolveCommand } from "../command.ts";
+import { execFileCommand, resolveCommand } from "../command.ts";
+import { Listing, type Lister } from "../listing.ts";
 
 export const sessionId = (id: unknown): id is string => typeof id === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
 export function versionAtLeast(v: unknown, minimum: string): boolean {
@@ -40,14 +41,16 @@ export function parseDarwinPs(text: string): Map<number, { lstart: string; comm:
   }
   return out;
 }
+type Command = [command: string, args: string[], options: { timeout: number; maxBuffer: number; env?: NodeJS.ProcessEnv }];
+/** What a listing's command writes, null when it fails: at once, holding the connector up, or in the background. */
+function output([command, args, options]: Command): string | null {
+  try { const r = resolveCommand(command, args); return execFileSync(r.file, r.args, { encoding: "utf8", windowsHide: true, ...options }); } catch { return null; }
+}
+const outputSoon = (c: Command) => new Promise<string | null>((done) => { execFileCommand(...c, (err, stdout) => done(err ? null : stdout)); });
 /** On macOS, each process's start and command: one `ps` for every pid, kept for a couple of seconds (`listing`). */
 export type DarwinProcOf = (pid: number) => { lstart: string; comm: string } | null | undefined;
-const darwinPs = () => {
-  try {
-    return execFileSync("ps", ["-axww", "-o", "pid=,lstart=,comm="], { encoding: "utf8", timeout: 3000, env: { ...process.env, LC_ALL: "C", TZ: "UTC" }, maxBuffer: 16 * 1024 * 1024 });
-  } catch { return null; }
-};
-const darwinProcs: DarwinProcOf = listing(darwinPs, parseDarwinPs);
+const darwinPs = (): Command => ["ps", ["-axww", "-o", "pid=,lstart=,comm="], { timeout: 3000, env: { ...process.env, LC_ALL: "C", TZ: "UTC" }, maxBuffer: 16 * 1024 * 1024 }];
+const darwinProcs = listing(() => output(darwinPs()), parseDarwinPs, 2000, Date.now, () => outputSoon(darwinPs()), "ps");
 export function darwinIdentity(command: string, lstart: string, start: string | null, startedAt?: unknown): "dead" | "verified" | "unverified" {
   // `comm` is the process's title where it sets one: Claude Code's background sessions show `claude bg-spare`.
   if (!/^(claude|node|nodejs)(?:$|[-.\s])/.test(basename(command.trim()))) return "dead";
@@ -80,35 +83,60 @@ export type ImageOf = (pid: number) => string | null | undefined;
  * have may have started since, so it's listed again before it counts as gone. A listing that fails isn't tried again
  * for a minute: each try holds the connector up.
  */
-export function processImages(list: () => string | null, ttlMs = 2000): ImageOf {
-  return listing(list, parseTasklist, ttlMs);
+export function processImages(list: () => string | null, ttlMs = 2000, soon?: () => Promise<string | null>): Pids<string> {
+  return listing(list, parseTasklist, ttlMs, Date.now, soon);
 }
+/** Each pid's entry in a listing of every process, and how that listing is made ahead of being asked (listing.ts). */
+export type Pids<T> = ((pid: number) => T | null | undefined) & Lister & {
+  /** Before a read: made in the background, unless there's one recent enough that has all these pids. */
+  ready(pids: number[]): Promise<void> | undefined;
+  /** As the last listing has it, however old, and undefined where it doesn't: for what mustn't stop to make one. */
+  peek(pid: number): T | undefined;
+};
 /**
  * One listing of every process (`list`, read by `parse`), kept for `ttlMs`, as each pid's entry: null when it has none,
- * undefined when the listing failed. A pid it doesn't have is listed again first; one that fails waits a minute.
+ * undefined when the listing failed. A pid it doesn't have is listed again first; one that fails waits a minute. `soon` is
+ * the same listing made in the background: where `ready` or `begin` was awaited first, asking finds it made.
  */
-export function listing<T>(list: () => string | null, parse: (text: string) => Map<number, T>, ttlMs = 2000, now = Date.now): (pid: number) => T | null | undefined {
-  let last: { at: number; rows: Map<number, T> | null } | null = null;
-  const fresh = () => { const out = list(); last = { at: now(), rows: out === null ? null : parse(out) }; return last.rows; };
-  return (pid) => {
-    const kept = last && now() - last.at < (last.rows ? ttlMs : 60_000) ? last.rows : undefined;
-    let rows = kept === undefined ? fresh() : kept;
-    if (kept && !kept.has(pid)) rows = fresh();
-    return rows ? rows.get(pid) ?? null : undefined;
+export function listing<T>(list: () => string | null, parse: (text: string) => Map<number, T>, ttlMs = 2000, now = Date.now, soon = async () => list(), by = "tasklist", limitMs = 6000): Pids<T> {
+  const rows = (out: string | null) => out === null ? null : parse(out), made = new Listing(by, async () => rows(await soon()), limitMs, now);
+  const old = (early = 0) => !made.last || now() - made.last.at >= (made.last.rows ? ttlMs - early : 60_000);
+  // A little early, so it isn't too old by the time the scan asks.
+  const due = (pids: number[]) => old(250) || (made.last!.rows !== null && pids.some((pid) => !made.last!.rows!.has(pid)));
+  const get = (pid: number) => {
+    // While one is made behind the read after one that failed, there's still no telling.
+    const kept = made.busy && made.last?.rows === null ? null : old() ? undefined : made.last!.rows, now = kept === undefined || (kept && !kept.has(pid)) ? made.atOnce(() => rows(list())) : kept;
+    return now ? now.get(pid) ?? null : undefined;
   };
+  return Object.defineProperty(Object.assign(get, {
+    ready(pids: number[]) {
+      const joined = made.busy;
+      // One already under way may have begun before a pid did.
+      return made.recent(() => due(pids))?.then(() => joined ? made.recent(() => due(pids)) : undefined);
+    },
+    peek: (pid: number) => made.last?.rows?.get(pid),
+    begin: () => made.begin(), since: (count: number) => made.since(count), unsure: made.unsure,
+  }), "count", { get: () => made.count }) as Pids<T>;
 }
-const tasklist = () => {
-  try {
-    const r = resolveCommand("tasklist", ["/FO", "CSV", "/NH"]);
-    return execFileSync(r.file, r.args, { encoding: "utf8", timeout: 5000, windowsHide: true, maxBuffer: 8 * 1024 * 1024 });
-  } catch { return null; }
-};
+const TASKLIST: Command = ["tasklist", ["/FO", "CSV", "/NH"], { timeout: 5000, maxBuffer: 8 * 1024 * 1024 }];
 /**
  * A Windows image listing of its own, for a ClaudeAdapter: a listing that failed is kept a minute, and one adapter's (a
  * test's) shouldn't stand for another's.
  */
-export const windowsImageListing = (): ImageOf => processImages(tasklist);
+export const windowsImageListing = () => processImages(() => output(TASKLIST), 2000, () => outputSoon(TASKLIST));
 const windowsImages = windowsImageListing();
+/** The listing a pid's identity is told by here, or null on Linux, where /proc is read as it's asked. */
+export const pidListing = (images: Pids<string> = windowsImages, platform = process.platform): Pids<unknown> | null =>
+  platform === "win32" ? images : platform === "darwin" ? darwinProcs : null;
+/** The pids `check` would ask a listing about: it's run with lookups that only note them, and know nothing. */
+export function pidsAsked(check: (imageOf: ImageOf, darwinOf: DarwinProcOf) => void): number[] {
+  const pids: number[] = [], note = (pid: number) => { pids.push(pid); return undefined; };
+  check(note, note);
+  return pids;
+}
+/** Those of Driver's own runs. */
+export const runsAsked = (runs: { pid: number | null; procStart: string | null }[]) =>
+  pidsAsked((images, procs) => { for (const run of runs) if (run.pid) pidState(run.pid, run.procStart, process.platform, undefined, images, procs); });
 /** What Claude Code runs as on Windows: its own claude.exe (native or npm's copy), or a Node or Bun running its script. */
 const CLAUDE_IMAGES = ["claude.exe", "node.exe", "bun.exe"];
 
@@ -210,7 +238,7 @@ export function iso(value: unknown): string | null {
   return Number.isFinite(date.getTime()) ? date.toISOString() : null;
 }
 
-export function registrySnapshot(configDir: string, log?: (s: string) => void, platform = process.platform, imageOf: ImageOf = windowsImages): { live: Live[]; uncertain: boolean } {
+export function registrySnapshot(configDir: string, log?: (s: string) => void, platform = process.platform, imageOf: ImageOf = windowsImages, darwinOf: DarwinProcOf = darwinProcs): { live: Live[]; uncertain: boolean } {
   const dir = join(configDir, "sessions");
   let files: string[];
   try { files = readdirSync(dir); }
@@ -222,12 +250,12 @@ export function registrySnapshot(configDir: string, log?: (s: string) => void, p
     try {
       const r = JSON.parse(readFileSync(join(dir, file), "utf8"));
       if (r.pid !== Number(file.slice(0, -5)) || !sessionId(r.sessionId) || typeof r.cwd !== "string" || !isAbsolute(r.cwd)) {
-        uncertain ||= pidState(Number(file.slice(0, -5)), null, platform, undefined, imageOf) !== "dead";
+        uncertain ||= pidState(Number(file.slice(0, -5)), null, platform, undefined, imageOf, darwinOf) !== "dead";
         continue;
       }
       // Claude Code on Windows records its start as procStartFt (a FILETIME) instead.
       const start = typeof r.procStart === "string" ? r.procStart : typeof r.procStartFt === "string" || typeof r.procStartFt === "number" ? String(r.procStartFt) : null;
-      const alive = holderState(r.pid, start, platform, r.startedAt, imageOf);
+      const alive = holderState(r.pid, start, platform, r.startedAt, imageOf, darwinOf);
       if (alive === "dead") continue;
       // A foreign holder (an administrator terminal's Claude Code) still holds its session, so it's never resumed
       // elsewhere; its pid may be another account's by now, so nothing goes to its inbox and its status isn't shown.
@@ -241,7 +269,7 @@ export function registrySnapshot(configDir: string, log?: (s: string) => void, p
         socket: foreign ? null : inboxPath(r.messagingSocketPath, platform), foreign });
     } catch (e) {
       // A partial file owned by a live pid may be the session we're about to resume. Absence of its id isn't a lock.
-      if ((e as NodeJS.ErrnoException).code !== "ENOENT") uncertain ||= pidState(Number(file.slice(0, -5)), null, platform, undefined, imageOf) !== "dead";
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT") uncertain ||= pidState(Number(file.slice(0, -5)), null, platform, undefined, imageOf, darwinOf) !== "dead";
     }
   }
   return { live: out, uncertain };
