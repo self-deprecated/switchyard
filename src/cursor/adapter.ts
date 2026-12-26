@@ -486,7 +486,8 @@ export class CursorAdapter implements Adapter {
       chat.read(this.dataDir);
       if (chat.asksSince(before).includes(words)) return finish(starting ? { ok: true, itemId: id } : { ok: true });
       if (failed) return finish({ ok: false, error: "Cursor's CLI (cursor-agent) couldn't be started. Install cursor-agent from https://cursor.com/cli and make sure it's on PATH." });
-      if (code !== undefined && code !== 0) return finish({ ok: false, error: "Cursor's CLI (cursor-agent) stopped before taking that. Check that `cursor-agent` is signed in on this machine (`cursor-agent login`)." });
+      // Cursor prints the words just before it sends them, so only a run that printed nothing surely didn't.
+      if (code !== undefined && code !== 0 && isEmpty(out)) return finish({ ok: false, error: "Cursor's CLI (cursor-agent) stopped before taking that. Check that `cursor-agent` is signed in on this machine (`cursor-agent login`)." });
       await new Promise((r) => setTimeout(r, code === undefined ? 100 : 200));
     }
     return finish(UNKNOWN);
@@ -508,6 +509,8 @@ export class CursorAdapter implements Adapter {
   }
 }
 
+/** Whether a file is there and empty; one that can't be looked at isn't. */
+const isEmpty = (path: string) => { try { return statSync(path).size === 0; } catch { return false; } };
 const ORDER: readonly RuntimeMode[] = ["approval-required", "auto-accept-edits", "auto", "full-access"];
 const lower = (a: RuntimeMode, b: RuntimeMode): RuntimeMode => (ORDER.indexOf(a) < ORDER.indexOf(b) ? a : b);
 

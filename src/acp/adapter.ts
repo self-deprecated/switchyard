@@ -549,7 +549,7 @@ export class AcpAdapter implements Adapter {
     closeSync(err);
     const pid = child.pid;
     if (pid) this.store.started(runId, pid, procStart(pid)); else this.store.ended(runId);
-    let failed = false, code: number | null | undefined, sending = false, said: string | null = null;
+    let failed = false, code: number | null | undefined, sending = false, heard = false, said: string | null = null;
     child.on("error", () => { failed = true; if (!this.closed) this.store.ended(runId); });
     child.on("exit", (c) => { code = c; if (!this.closed && pid) { if (sessionId) this.ran(sessionId, this.now()); this.store.ended(sessionId ?? runId, pid); this.schedule(); } });
     child.stdin!.on("error", () => {});
@@ -572,6 +572,8 @@ export class AcpAdapter implements Adapter {
         if (typeof m?.error === "string") said = m.error;
       }
     });
+    // Its exit can be seen before its last lines are. An output that failed never ends, so it never counts as read.
+    child.stdout!.on("end", () => { heard = true; });
     child.stdout!.on("error", () => {});
     child.unref(); (child.stdout as any)?.unref?.();
     const deadline = Date.now() + (this.opts.acceptanceTimeoutMs ?? 30_000);
@@ -579,8 +581,9 @@ export class AcpAdapter implements Adapter {
       const f = sessionId ? this.source.find(sessionId) : null;
       if (f?.says(promptText(action.message), starting ? 0 : before)) return finish(starting ? { ok: true, itemId: sessionId! } : { ok: true });
       if (failed || code === NOT_STARTED) return finish({ ok: false, error: `${name} couldn't be started. Check that it's installed on this machine.` });
-      // It stopped before the words went (a session it couldn't load, a mode it refused): nothing was sent.
-      if (code !== undefined && !sending) return finish({ ok: false, error: said ? `${name} said: ${said}` : `${name} didn't take that.` });
+      // It stopped before the words went (a session it couldn't load, a mode it refused), and all it said has been read:
+      // nothing was sent.
+      if (code !== undefined && heard && !sending) return finish({ ok: false, error: said ? `${name} said: ${said}` : `${name} didn't take that.` });
       await new Promise((r) => setTimeout(r, code === undefined ? 50 : 100));
     }
     return finish(this.unknown());

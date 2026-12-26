@@ -20,7 +20,7 @@ import { nodeCommand, removeDir, SLOW, WINDOWS } from "./fixtures/platform.ts";
 const fake = resolve(import.meta.dirname, "fixtures", "cursor", "cursor.mjs");
 const build: LaunchProfile = { name: "Build", runtimeMode: "full-access", workspace: "root", interactionMode: "default" };
 
-function harness(t: TestContext, o: { ceiling?: RuntimeMode; open?: Set<string>; models?: boolean } = {}) {
+function harness(t: TestContext, o: { ceiling?: RuntimeMode; open?: Set<string>; models?: boolean; acceptanceTimeoutMs?: number } = {}) {
   // Resolved: a Mac's temp folder is behind a symlink, and Cursor records the folder as the process sees it.
   const root = realpathSync(mkdtempSync(join(tmpdir(), "10and2-cursor-")));
   const config = join(root, "cursor"), project = join(root, "project"), state = join(root, "state"), log = join(root, "runs.jsonl");
@@ -35,7 +35,7 @@ function harness(t: TestContext, o: { ceiling?: RuntimeMode; open?: Set<string>;
   // Every scan asks which chats are open: how many there have been.
   let scans = 0;
   const adapter = new CursorAdapter({ policy, db: join(state, "cursor.db"), stateDir: state, log: () => {}, configDir: config, dataDir: config,
-    cursorCommand: nodeCommand(fake), readCacheMs: 0, acceptanceTimeoutMs: 10_000, openChats: () => { scans++; return open; }, readModels: o.models ?? false });
+    cursorCommand: nodeCommand(fake), readCacheMs: 0, acceptanceTimeoutMs: o.acceptanceTimeoutMs ?? 10_000, openChats: () => { scans++; return open; }, readModels: o.models ?? false });
   // Closed before its folder is removed: Windows can't remove a folder while a file in it (its cursor.db) is open, and
   // node:test runs none of a test's later after hooks once one fails.
   t.after(async () => { await adapter.close(); removeDir(root); });
@@ -200,6 +200,17 @@ test("a run that fails says so, and one with no evidence is unknown and never re
   const r = await h.adapter.execute({ kind: "follow_up", itemId: c.id, message: "x" }, "f1");
   assert.equal(r.ok, false);
   assert.match((r as { error: string }).error, /signed in/);
+});
+
+test("a run that fails after it printed the words may have sent them: unknown, not refused", async (t) => {
+  const h = harness(t, { acceptanceTimeoutMs: 1500 * SLOW });
+  const c = h.chat([user("Start"), assistant("Started"), ended()]);
+  await h.adapter.start();
+  process.env.FAKE_CURSOR_FAIL = "said";
+  const action = { kind: "follow_up", itemId: c.id, message: "x" } as const, r = await h.adapter.execute(action, "f2");
+  assert.equal(r.ok, false); assert.equal((r as { unknown?: boolean }).unknown, true);
+  assert.deepEqual(await h.adapter.execute(action, "f2"), r);
+  assert.equal(h.runs().filter((run) => run.words === "x").length, 1);
 });
 
 test("new work: a chat made by Cursor first, run in the project, listed by its id", async (t) => {
