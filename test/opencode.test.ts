@@ -44,7 +44,7 @@ const freePort = () => new Promise<number>((done) => {
   const s = createServer(); s.listen(0, "127.0.0.1", () => { const { port } = s.address() as { port: number }; s.close(() => done(port)); });
 });
 
-function harness(t: TestContext, o: { v2?: boolean; policy?: Partial<Policy>; acceptanceTimeoutMs?: number; agentTimeoutMs?: number; defaultCache?: boolean } = {}) {
+function harness(t: TestContext, o: { v2?: boolean; policy?: Partial<Policy>; acceptanceTimeoutMs?: number; agentTimeoutMs?: number; defaultCache?: boolean; now?: () => number } = {}) {
   const root = mkdtempSync(join(tmpdir(), "driver-opencode-test-"));
   const data = join(root, "data"), live = join(root, "live"), state = join(root, "state"), cwd = join(root, "lap-timer");
   for (const d of [data, live, state, join(cwd, ".git")]) mkdirSync(d, { recursive: true });
@@ -58,7 +58,7 @@ function harness(t: TestContext, o: { v2?: boolean; policy?: Partial<Policy>; ac
   writeFileSync(serveConfig, JSON.stringify({ db: db.path, log: serveLog })); writeFileSync(serveLog, "");
   const old = process.env.FAKE_OPENCODE; process.env.FAKE_OPENCODE = serveConfig;
   const options = { policy, dataDir: data, configDir: join(root, "config"), liveDir: live, opencodeCommand: nodeCommand(o.v2 ? resolve(import.meta.dirname, "fixtures/opencode/fake-v2.ts") : FAKE_OPENCODE), db: join(root, "driver.db"), stateDir: state,
-    log: (m: string) => logs.push(m), readCacheMs: o.defaultCache ? undefined : 0, scanProcesses: false, acceptanceTimeoutMs: o.acceptanceTimeoutMs ?? 1500, agentTimeoutMs: o.agentTimeoutMs };
+    log: (m: string) => logs.push(m), readCacheMs: o.defaultCache ? undefined : 0, scanProcesses: false, acceptanceTimeoutMs: o.acceptanceTimeoutMs ?? 1500, agentTimeoutMs: o.agentTimeoutMs, now: o.now };
   const adapter = new OpenCodeAdapter(options);
   const fakes: { close: () => Promise<void> }[] = [];
   /**
@@ -1112,10 +1112,9 @@ test("a report reads its own session's rows and no other's, and sees any edit or
 });
 
 test("a row rewritten with its time left as it was is told once its session is asked for five minutes after it was last read whole", async (t) => {
-  const h = harness(t, { defaultCache: true }), ids = [1, 2, 3].map((n) => h.db.finished(h.cwd, `Ask ${n}`, `Reply ${n}`)), [quiet, busy] = ids as [string, string];
   let skew = 0;
-  const adapter = new OpenCodeAdapter({ ...h.options, now: () => Date.now() + skew });
-  t.after(() => adapter.close());
+  const h = harness(t, { defaultCache: true, now: () => Date.now() + skew }), adapter = h.adapter;
+  const ids = [1, 2, 3].map((n) => h.db.finished(h.cwd, `Ask ${n}`, `Reply ${n}`)), [quiet, busy] = ids as [string, string];
   await adapter.start();
   // The first turn's reply.
   const rewrite = (id: string, text: string) => h.db.db.prepare(`UPDATE part SET data = json_set(data, '$.text', ?)
