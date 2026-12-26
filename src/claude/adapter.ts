@@ -15,6 +15,7 @@ import type { Live } from "./registry.ts";
 import { Transcript, projectFolder, t3Cwd, typedUser } from "./transcript.ts";
 import { Store } from "./store.ts";
 import { Cache } from "./cache.ts";
+import { parseAhead, WORTH } from "./ahead.ts";
 import type { ThreadDocContext } from "../documents.ts";
 import { firstAsk, folderOf, gitRoot, group, lastActive, worktreeStart } from "../work.ts";
 import { ANSWERED, choicesOf, goAhead, promptRefusal } from "../util.ts";
@@ -441,10 +442,24 @@ export class ClaudeAdapter implements Adapter {
   private async readAll(): Promise<void> {
     this.rejudge();
     let since = performance.now();
-    for (const path of this.transcripts([]).paths) {
+    const goOn = async () => {
       if (performance.now() - since > 20) { await new Promise((next) => setImmediate(next)); since = performance.now(); }
-      if (this.closed || this.closing) return;
-      if (!this.readers.has(path)) this.open(path, basename(path, ".jsonl"));
+      return !this.closed && !this.closing;
+    };
+    const { paths, bytes } = this.transcripts([]), begun = new Map<string, Transcript>();
+    if (bytes >= WORTH) {
+      // Their starts first, which say here what's left out, then what's long on other threads. Each is still opened below or
+      // as it's done, which reads on from wherever that got to: its end, or its start when no thread read it.
+      for (const path of paths) {
+        if (!await goOn()) return;
+        const t = this.begin(path, basename(path, ".jsonl"));
+        if (t) begun.set(path, t); else paths.delete(path);
+      }
+      await parseAhead([...begun.values()], this.opts.policy.checks ?? {}, this.stopping.signal, this.opts.log, (t) => this.open(t.path, basename(t.path, ".jsonl"), t));
+    }
+    for (const path of paths) {
+      if (!await goOn()) return;
+      if (!this.readers.has(path)) this.open(path, basename(path, ".jsonl"), begun.get(path));
     }
   }
   /** Synchronous projection updates keep filesystem events and concurrent action checks on one consistent snapshot. */
@@ -599,8 +614,8 @@ export class ClaudeAdapter implements Adapter {
   }
   /**
    * The transcripts to read: written to since `cutoff`, or of a session that's open (`live`) or Driver runs, and not left
-   * out before. `wanted`: them and the folders they're in, to watch. `folders`, `old`: what else to look at for changes
-   * (`refresh`). `complete`: every folder could be read.
+   * out before. `bytes`: how long they are together. `wanted`: them and the folders they're in, to watch. `folders`, `old`:
+   * what else to look at for changes (`refresh`). `complete`: every folder could be read.
    */
   private transcripts(live: Live[]) {
     const projectDir = join(this.configDir, "projects"), wanted = new Set<string>([this.configDir, join(this.configDir, "sessions"), projectDir]);
@@ -614,7 +629,7 @@ export class ClaudeAdapter implements Adapter {
       folders.set(folder, at !== undefined && Date.now() - at < (at % 1000 ? 100 : 2000) ? NaN : at);
       return readdirSync(folder, { withFileTypes: true });
     };
-    let complete = false;
+    let complete = false, bytes = 0;
     try {
       for (const dir of listing(projectDir)) {
         if (!dir.isDirectory()) continue;
@@ -629,13 +644,14 @@ export class ClaudeAdapter implements Adapter {
             if (tooOld(st.mtimeMs, path)) { old.push(path); continue; }
             // Left out on its first records (below): never read further, and not watched, while it's the same file.
             if (this.skipped.get(path) === st.ino && !this.store.startedByDriver(id)) continue;
+            bytes += st.size;
           } catch { continue; }
           paths.add(path); wanted.add(path);
         }
       }
       complete = true;
     } catch { /* A first launch may not have created projects yet. The periodic scan discovers it. */ }
-    return { paths, wanted, folders, old, cutoff, complete: complete || !existsSync(projectDir) };
+    return { paths, bytes, wanted, folders, old, cutoff, complete: complete || !existsSync(projectDir) };
   }
   /**
    * Whether a transcript's first records already rule it out, as the listing below would: T3's own, a headless run or
@@ -653,8 +669,11 @@ export class ClaudeAdapter implements Adapter {
     t.read();
     if (t.stub && !this.ruledOut(t, id)) t.whole();
   }
-  /** Reads a transcript this process hasn't, from where the cache has it; null for one left out on its first records. */
-  private open(path: string, id: string): Transcript | null {
+  /**
+   * A transcript this process hasn't read, from where the cache has it, or else its first records; null for one those leave
+   * out.
+   */
+  private begin(path: string, id: string): Transcript | null {
     // Never listed again, and never kept (`scan`), so it isn't read.
     if (this.store.overlay(id).archived) return null;
     const { log, policy: { checks } } = this.opts, settled = (t: Transcript) => t.t3 || !!t.entrypoint?.startsWith("sdk-");
@@ -671,16 +690,20 @@ export class ClaudeAdapter implements Adapter {
       if (t.more && !settled(t)) t.read(HEAD_BYTES);
       if (t.offset >= HEAD_BYTES || settled(t)) t.head = { cwd: t.cwd, t3: t.t3, entrypoint: t.entrypoint };
     }
-    const reader = t;
     if (this.leftOut(t.head ?? t, id)) {
       try { this.skipped.set(path, statSync(path).ino); } catch { /* gone: the next scan drops it */ }
       this.cache.save(t, () => true, true);
       return null;
     }
+    return t;
+  }
+  /** Reads a transcript this process hasn't, whole, on from its first records (`begin`); null for one left out on those. */
+  private open(path: string, id: string, t = this.begin(path, id)): Transcript | null {
+    if (!t) return null;
     if (t.more) this.readOn(t, id);
     this.readers.set(path, t);
     // Kept as each is parsed, so a first start that's cut short has less to parse next time.
-    this.cache.save(t, () => this.ruledOut(reader, id));
+    this.cache.save(t, () => this.ruledOut(t, id));
     return t;
   }
   private watchPaths() {

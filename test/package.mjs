@@ -1,7 +1,7 @@
 // Verify the exact consumer layout outside this checkout, including the bin link and the SDK types.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -27,4 +27,27 @@ if (result.ok || result.code !== "disabled") throw new Error("unexpected access"
   });
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(JSON.parse(result.stdout), { ok: false, code: "disabled" });
+  // A long first start of Claude's parses on threads (src/claude/ahead.ts), whose file has to be in the package too.
+  const folder = join(cwd, "config", "projects", "-work");
+  mkdirSync(folder, { recursive: true });
+  for (let n = 0; n < 4; n++) {
+    const record = (text) => JSON.stringify({ type: "user", version: "2.1.310", entrypoint: "cli", cwd: join(cwd, "work"), timestamp: new Date().toISOString(), message: { content: text } }) + "\n";
+    writeFileSync(join(folder, `00000000-0000-4000-8000-00000000000${n}.jsonl`), record("Hello") + record("x".repeat(14 * 1024 * 1024)));
+  }
+  const long = join(cwd, "long.mjs");
+  writeFileSync(long, `import os from "node:os";
+import threads from "node:worker_threads";
+import { syncBuiltinESMExports } from "node:module";
+let parsed = 0;
+os.availableParallelism = () => 4;
+threads.Worker = class extends threads.Worker { constructor(...a) { super(...a); this.on("message", (m) => { if (m) parsed++; }); } };
+syncBuiltinESMExports();
+const { ClaudeAdapter } = await import("@self-deprecated/switchyard/claude/adapter");
+const policy = { brain: "ws://localhost", projects: "*", actions: [], maxRuntimeMode: "approval-required", claude: true };
+const a = new ClaudeAdapter({ configDir: "config", policy, db: "claude.db", stateDir: "claude", listenHooks: false, log: () => {}, claudeCommand: [process.execPath, "-e", "0"] });
+await a.start();
+console.log(JSON.stringify({ sessions: (await a.list()).length, parsed }));
+await a.close();
+`);
+  assert.deepEqual(JSON.parse(execFileSync(process.execPath, [long], { cwd, encoding: "utf8", timeout: 60_000 })), { sessions: 4, parsed: 4 });
 } finally { rmSync(cwd, { recursive: true, force: true }); }

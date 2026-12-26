@@ -295,6 +295,22 @@ export class Transcript {
     return t;
   }
   /**
+   * All it was parsed to, for another thread to `take` as if it had read the file itself: words and all, in memory only. An
+   * unfinished last line isn't in it, and is read again; nor is `head`, which is the taker's to judge.
+   */
+  handOver(): object {
+    const { path: _path, log: _log, own: _own, tail: _tail, file: _file, line: _line, head: _head, parsed: offset, ...rest } = this;
+    return { ...rest, offset };
+  }
+  /** Leaves it as it is when what was read there isn't the file this has the start of: reading on finds that out. */
+  take(state: { inode?: unknown; offset?: number; seen?: Seen | null }): void {
+    if (state.inode !== this.inode || !(state.offset! >= this.parsed)) return;
+    // Written to since its start was read here, perhaps not only at its end: whether it's listed is judged on it again.
+    if (state.seen?.file !== this.seen?.file) this.head = null;
+    Object.assign(this, state);
+    this.tail.clear();
+  }
+  /**
    * Reads the replies' and prompts' words that `restore` left in the transcript. False when a record there isn't as it was:
    * then all of it has been read again from its start, and what's made from it (its row) is due again.
    */
