@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -18,7 +18,7 @@ import { ANSWERED } from "../src/util.ts";
 import { worktreeStart } from "../src/work.ts";
 import type { LaunchProfile } from "../src/contract.ts";
 import { ConnectionError, RpcClient, RpcError } from "../src/t3/rpc.ts";
-import { NODE, nodeCommand, removeDir } from "./fixtures/platform.ts";
+import { NODE, nodeCommand, removeDir, WINDOWS } from "./fixtures/platform.ts";
 
 const thread = (id: string, over: Partial<ShellThread> = {}): ShellThread => ({
   id, projectId: "p1", title: `Thread ${id}`, status: "completed", updatedAt: "2026-10-16T08:00:00Z", ...over,
@@ -2482,7 +2482,7 @@ if (process.argv[4] === "issue") console.log(JSON.stringify({ token: "good", ses
     { ok: false, code: "unavailable" }, { ok: false, code: "unavailable" }, { ok: false, code: "unavailable", unknown: false },
   ]);
   assert.deepEqual(await request({ ...send, key: "dropped" }, file, dir), uncertain, "T3 being closed now doesn't mean the earlier try wasn't sent");
-  assert.deepEqual(readFileSync(calls, "utf8").trim().split("\n").sort(), [...Array(4).fill("issue"), ...Array(4).fill("revoke")], "one session each, revoked");
+  assert.equal(readFileSync(calls, "utf8"), "issue\n", "one session for all four, kept for the next (kept.ts)");
 
   process.env.T3_CLI = join(dir, "missing");
   assert.deepEqual(await request(list, file, dir), { ok: false, code: "unavailable" });
@@ -2495,6 +2495,163 @@ if (process.argv[4] === "issue") console.log(JSON.stringify({ token: "good", ses
   assert.equal(commands.length, 1);
   assert.deepEqual(await request(send, file, dir), uncertain);
   assert.equal(commands.length, 2);
+});
+
+/**
+ * A T3 with one thread, and a CLI for it that notes each run (`runs`): it issues the token in `token`, a session of its
+ * own each time, for `left` ms. The policy, T3's address and its folder are set for `request`, and put back.
+ */
+async function standalone(t: TestContext, onSend: (f: any, ws: WebSocket) => void = (f, ws) => exit(ws, f.id, { sequence: 1 })) {
+  const dir = mkdtempSync(join(tmpdir(), "switchyard-t3-kept-")), { home } = t3Folder(t);
+  const script = join(dir, "t3.mjs"), log = join(dir, "runs"), tokenFile = join(dir, "token"), leftFile = join(dir, "left"), policy = join(dir, "agents.json");
+  const allow = (over: object = {}) => writeFileSync(policy, JSON.stringify({ projects: [dir], actions: ["follow_up"], agents: { t3: true }, ...over }));
+  allow();
+  writeFileSync(log, ""); writeFileSync(tokenFile, "good"); writeFileSync(leftFile, String(15 * 60_000));
+  writeFileSync(script, `import { appendFileSync, readFileSync } from "node:fs";
+const [, , , , verb, ...rest] = process.argv, id = verb === "issue" ? "s" + process.pid : rest[0];
+if (verb === "issue") process.stdout.write(JSON.stringify({ token: readFileSync(${JSON.stringify(tokenFile)}, "utf8"), sessionId: id, expiresAt: new Date(Date.now() + Number(readFileSync(${JSON.stringify(leftFile)}, "utf8"))).toISOString() }));
+appendFileSync(${JSON.stringify(log)}, JSON.stringify([verb, id, ...(verb === "issue" ? [rest[rest.indexOf("--ttl") + 1]] : [])]) + "\\n");
+`);
+  /** The CLI by another name: another program, as far as anyone can tell. */
+  const cli = (name: string) => {
+    if (WINDOWS) writeFileSync(join(dir, name + ".cmd"), `@node "%~dp0\\t3.mjs" %*\r\n`);
+    else writeFileSync(join(dir, name), `#!/bin/sh\nexec "${NODE}" "${script}" "$@"\n`, { mode: 0o755 });
+    return join(dir, name);
+  };
+  const tokens = new Set(["good"]), sent: any[] = [];
+  const serve = () => fakeT3({ tokens, onRequest: (f, ws) => {
+    if (f.tag === "orchestration.subscribeShell") ws.send(JSON.stringify({ _tag: "Chunk", requestId: f.id, values: [{ kind: "snapshot", snapshot: { projects: [{ id: "p1", title: "test", workspaceRoot: dir }], threads: [thread("one")] } }] }));
+    if (f.tag === "orchestration.dispatchCommand") { sent.push(f.payload); onSend(f, ws); }
+  } });
+  const t3 = await serve();
+  const env: Record<string, string> = { T3_CLI: cli("t3"), T3_URL: t3.base, T3CODE_HOME: home };
+  const before = Object.fromEntries(Object.keys(env).map((k) => [k, process.env[k]]));
+  Object.assign(process.env, env);
+  t.after(() => {
+    for (const [k, v] of Object.entries(before)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    t3.close();
+    removeDir(dir);
+  });
+  const runs = () => readFileSync(log, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as string[]);
+  const count = () => { const all = runs(); return [all.filter(([v]) => v === "issue").length, all.filter(([v]) => v === "revoke").length]; };
+  return { dir, policy, allow, cli, runs, count, serve, tokens, sent, t3,
+    token: (v: string) => writeFileSync(tokenFile, v), left: (ms: number) => writeFileSync(leftFile, String(ms)) };
+}
+const LIST = { version: 1, action: "list", agent: "t3" } as const;
+
+test("standalone T3: calls close together use one session, whatever policy or state folder they come with; another address, folder or CLI gets its own", { timeout: 60000 }, async (t) => {
+  const s = await standalone(t);
+  const { request } = await import("../src/index.ts");
+  const { endSessions } = await import("../src/t3/kept.ts");
+  t.after(endSessions);
+  const list = async (state = "a") => { const r = await request(LIST, s.policy, join(s.dir, state)); return "sessions" in r ? r.sessions.length : r; };
+
+  assert.deepEqual(await Promise.all([list("a"), list("b"), list("c")]), [1, 1, 1]);
+  assert.deepEqual(s.count(), [1, 0], "overlapping calls wait for one session");
+  assert.equal(s.runs()[0]![2], "15m", "a killed process leaves it for that long");
+  assert.equal(await list(), 1);
+  // The policy is each call's own: it's never read from the session.
+  s.allow({ projects: [join(s.dir, "elsewhere")] });
+  assert.equal(await list(), 0);
+  s.allow({ agents: { t3: false } });
+  assert.deepEqual(await list(), { ok: false, code: "disabled" });
+  s.allow();
+  assert.equal(await list(), 1);
+  assert.deepEqual(s.count(), [1, 0]);
+
+  const other = await s.serve();
+  t.after(() => other.close());
+  process.env.T3_URL = other.base;
+  assert.equal(await list(), 1);
+  assert.deepEqual(s.count(), [2, 0], "another address is never shown this one's");
+  process.env.T3CODE_HOME = t3Folder(t).home;
+  assert.equal(await list(), 1);
+  process.env.T3_CLI = s.cli("t3-new");
+  assert.equal(await list(), 1);
+  assert.deepEqual(s.count(), [4, 0]);
+
+  await endSessions();
+  assert.deepEqual(s.count(), [4, 4]);
+  assert.deepEqual(s.runs().filter(([v]) => v === "revoke").map(([, id]) => id).sort(), s.runs().filter(([v]) => v === "issue").map(([, id]) => id).sort(), "each of them, once");
+});
+
+test("standalone T3: a session T3 no longer knows is replaced once, before anything is sent; one it refuses anew isn't kept", { timeout: 60000 }, async (t) => {
+  // Every send is applied and its answer lost: tried again, it would arrive twice.
+  const s = await standalone(t, (_f, ws) => ws.terminate());
+  const { request } = await import("../src/index.ts");
+  const { endSessions } = await import("../src/t3/kept.ts");
+  t.after(endSessions);
+  const call = (r: object, state = "a") => request({ ...LIST, ...r } as Parameters<typeof request>[0], s.policy, join(s.dir, state));
+  const send = (key: string) => call({ action: "send", id: "t3:one", key, message: "Finished." });
+  const uncertain = { ok: false, code: "refused", unknown: true };
+
+  assert.deepEqual(await send("k1"), uncertain);
+  assert.deepEqual([s.sent.length, s.count()], [1, [1, 0]]);
+  // T3 restarted as one that doesn't know it, or someone revoked it there.
+  s.tokens.clear(); s.tokens.add("new"); s.token("new");
+  assert.deepEqual(await send("k2"), uncertain);
+  assert.equal(s.sent.length, 2, "sent once");
+  assert.deepEqual(s.count(), [2, 1], "the old one revoked, one new one");
+  assert.deepEqual(await send("k2"), uncertain, "the same key again sends nothing");
+  assert.equal(s.sent.length, 2);
+
+  // Overlapping calls that all hold the old one.
+  s.tokens.clear(); s.tokens.add("newer"); s.token("newer");
+  assert.deepEqual((await Promise.all([call({}, "a"), call({}, "b"), call({}, "c")])).map((r) => r.ok), [true, true, true]);
+  assert.deepEqual(s.count(), [3, 2]);
+
+  // A server its CLI doesn't belong to refuses a new one too: one try, and neither is kept.
+  s.tokens.clear();
+  assert.deepEqual(await call({}), { ok: false, code: "unavailable" });
+  assert.deepEqual(s.count(), [4, 4]);
+  assert.deepEqual(await call({}), { ok: false, code: "unavailable" });
+  assert.deepEqual(s.count(), [5, 5]);
+  assert.equal(s.sent.length, 2);
+});
+
+test("a kept T3 session is revoked a minute after its last call, and one with little left of it isn't taken over", { timeout: 60000 }, async (t) => {
+  const s = await standalone(t);
+  const { keptAuth, KEPT_MS } = await import("../src/t3/kept.ts");
+  const auth = keptAuth([process.env.T3_CLI!], "test", [t.name]);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const real = (check: () => boolean, what: string) => new Promise<void>((done, fail) => { let n = 0; const timer = setInterval(() => { if (check()) { clearInterval(timer); done(); } else if (++n > 1000) { clearInterval(timer); fail(new Error(what)); } }, 10); });
+  const first = await auth.issue();
+  await auth.release(first.sessionId);
+  t.mock.timers.tick(KEPT_MS - 1);
+  const [again, too] = await Promise.all([auth.issue(), auth.issue()]);
+  assert.deepEqual([again.sessionId, too.sessionId], [first.sessionId, first.sessionId]);
+  t.mock.timers.tick(KEPT_MS * 2); // in use: the clock is stopped
+  await auth.release(again.sessionId);
+  t.mock.timers.tick(KEPT_MS * 2); // still, by one
+  await auth.release(too.sessionId);
+  t.mock.timers.tick(KEPT_MS - 1);
+  assert.deepEqual(s.count(), [1, 0]);
+  t.mock.timers.tick(1);
+  await real(() => s.count()[1] === 1, "revoked");
+
+  s.left(4 * 60_000);
+  const short = await auth.issue();
+  await auth.release(short.sessionId);
+  assert.deepEqual(s.count(), [2, 2], "too little left for another call: revoked at once, as before");
+});
+
+test("a process that ends takes its T3 session with it, however it ends, and isn't kept alive by it", { timeout: 60000 }, async (t) => {
+  const s = await standalone(t);
+  const run = (after: string) => new Promise<{ code: number | null; out: string; err: string }>((done) => {
+    const body = `const { request } = await import(${JSON.stringify(new URL("../src/index.ts", import.meta.url).href)});
+for (let n = 0; n < 3; n++) console.log((await request(${JSON.stringify(LIST)}, ${JSON.stringify(s.policy)}, ${JSON.stringify(s.dir)} + "/state-" + process.pid)).ok);
+${after}`;
+    const child = spawn(NODE, ["--input-type=module", "-e", body], { env: { ...process.env, NODE_NO_WARNINGS: "1" } });
+    let out = "", err = "";
+    child.stdout.on("data", (d) => out += d);
+    child.stderr.on("data", (d) => err += d);
+    child.on("close", (code) => done({ code, out, err }));
+  });
+  const began = Date.now();
+  const ended = await Promise.all([run(""), run("process.exit(3);"), run(`throw new Error("on purpose");`)]);
+  assert.ok(Date.now() - began < 50_000, "sooner than the minute it's kept");
+  assert.deepEqual(ended.map((e) => [e.code, e.out.trim().split(/\s+/)]), [0, 3, 1].map((code) => [code, ["true", "true", "true"]]), ended.map((e) => e.err).join("\n"));
+  assert.deepEqual(s.count(), [3, 3], "one each");
 });
 
 test("standalone T3 requires opt-in, prefixes public IDs, and never answers a pending prompt", { skip: process.platform === "win32", timeout: 15000 }, async (t) => {

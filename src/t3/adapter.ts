@@ -901,7 +901,8 @@ type Options = {
   onRevoked?: () => void;
   /** Started for one request (`ONCE_MS`): `start` fails once T3 is closed or this passes, and nothing reconnects after it. */
   onceMs?: number;
-  auth?: { issue(): Promise<T3Session>; revoke(sessionId: string): Promise<void> };
+  /** `release`, where there is one, takes the session back at `close` for another call to use (kept.ts), not to be revoked. */
+  auth?: { issue(): Promise<T3Session>; revoke(sessionId: string): Promise<void>; release?(sessionId: string): Promise<void> };
   /** Commands that wait: what's held here changed (status.json). */
   onHolds?: (held: HeldSummary[]) => void;
 };
@@ -2202,7 +2203,7 @@ export class T3Adapter implements Adapter {
     this.stopStream?.();
     this.clearSettings();
     this.client?.close();
-    if (this.session) await this.auth.revoke(this.session.sessionId).catch(() => {});
+    if (this.session) await (this.auth.release ?? this.auth.revoke)(this.session.sessionId).catch(() => {});
     this.session = null;
   }
 
@@ -2211,11 +2212,11 @@ export class T3Adapter implements Adapter {
     return this.client;
   }
 
-  /** The session's token, renewed in its last hour: once for every caller at a time (whole reads come in parallel). */
+  /** The session's token, renewed in its last hour (one request's, issued for less, in its last minute): once for every caller at a time (whole reads come in parallel). */
   private token(): Promise<string> {
     if (this.revoked || this.closed) return Promise.reject(new Error(this.revoked ? "revoked" : "closed"));
     const s = this.session;
-    if (s && Date.parse(s.expiresAt) - Date.now() > 3600_000) return Promise.resolve(s.token);
+    if (s && Date.parse(s.expiresAt) - Date.now() > (this.opts.onceMs === undefined ? 3600_000 : 60_000)) return Promise.resolve(s.token);
     this.renewing ??= (async () => {
       const next = await this.auth.issue();
       if (s) await this.auth.revoke(s.sessionId).catch(() => {});
@@ -2263,7 +2264,7 @@ export class T3Adapter implements Adapter {
 
   private async connect(): Promise<void> {
     const once = this.opts.onceMs !== undefined;
-    let refused = 0;
+    let refused = 0, reissued = false;
     while (!this.closed && !this.revoked) {
       let token: string | undefined;
       try {
@@ -2276,10 +2277,17 @@ export class T3Adapter implements Adapter {
           if (once) this.limit ??= this.startLimit(this.opts.onceMs!);
           client = await RpcClient.connect(this.base, token, this.limit);
         } catch (e) {
-          // token() renews before expiry, so a 401 here means someone revoked the session. One just issued for a single
-          // request is another T3's (its CLI doesn't match the server): that one is still there, for close() to revoke.
-          if (!once && e instanceof RpcError && e.tag === "Unauthorized") return this.onRevoked();
-          throw e;
+          // token() renews before expiry, so a 401 here means someone revoked the session.
+          if (!(e instanceof RpcError && e.tag === "Unauthorized")) throw e;
+          if (!once) return this.onRevoked();
+          // One just issued for a single request is another T3's (its CLI doesn't match the server), and is still there.
+          // One kept from an earlier call may only be out of date: one more, and nothing has been sent yet.
+          const s = this.session!;
+          this.session = null;
+          await this.auth.revoke(s.sessionId).catch(() => {});
+          if (!s.kept || reissued) throw e;
+          reissued = true;
+          continue;
         }
         this.live = false;
         this.client = client;
