@@ -48,6 +48,24 @@ const endpointOf = (r: Record_): Endpoint => ({ via: "serve", kind: "serve", pid
  */
 const STARTING_MS = 3 * 60_000;
 
+/**
+ * How often a server is started in all when OpenCode quits over something that clears by itself, and the wait in between.
+ * Nothing was sent by then, so starting over is safe. Its database locked: OpenCode opens it before it sets how long to
+ * wait for a lock (1.19.6), so any lock at that moment ends it. One is held for some milliseconds by whoever first opens
+ * a database whose last OpenCode was killed (a closed terminal is), to recover its log: another program, or this one's
+ * own reads. Its port taken: another program was given it between freePort and OpenCode's own use of it, seconds later.
+ */
+const STARTS = 3, AGAIN_MS = 250;
+const LOCKED = "its database was locked", PORT = "its port was taken", STOPPED = "OpenCode was stopped as it started";
+/** Why OpenCode quit, from what it printed. In our words: its own quote its settings, any keys in them included. */
+function reason(said: string): string | null {
+  if (/database is locked/i.test(said)) return LOCKED;
+  if (/not valid JSON|Configuration is invalid/i.test(said)) return "its settings have a mistake";
+  if (/file is not a database|database disk image is malformed/i.test(said)) return "its database is damaged";
+  if (/ServeError|EADDRINUSE/.test(said)) return PORT;
+  return null;
+}
+
 export class Serve {
   private readonly opts: ServeOptions;
   private readonly file: string;
@@ -56,6 +74,8 @@ export class Serve {
   private rec: Record_ | null = null;
   private child: ChildProcess | null = null;
   private starting: Promise<Endpoint> | null = null;
+  /** How many times it was stopped, for a start to tell that it was meanwhile. */
+  private stops = 0;
   /** When it was last given work or seen busy. */
   lastActive = 0;
 
@@ -101,7 +121,11 @@ export class Serve {
       // One started under another ceiling is replaced, once it's idle (the caller checks); until then it's still checked per session.
       return have;
     }
-    if (have) await this.stop();
+    if (have) {
+      // Only that one, and none is started beside the next: another call may have replaced it while this one waited.
+      if (this.rec?.pid === have.pid) await this.stop();
+      if (this.rec) return this.ensure();
+    }
     this.starting ??= this.spawn().finally(() => { this.starting = null; });
     return this.starting;
   }
@@ -109,7 +133,19 @@ export class Serve {
   matches(permission: string | null): boolean { return !this.rec || this.rec.ceiling === permission; }
 
   private async spawn(): Promise<Endpoint> {
+    const stops = this.stops, stopped = () => this.stops !== stops, deadline = Date.now() + (this.opts.startTimeoutMs ?? 30_000);
     mkdirSync(this.opts.stateDir, { recursive: true, mode: 0o700 });
+    for (let start = 1; ; start++) {
+      const got = await this.launch(deadline, stopped);
+      if (typeof got !== "string") return got;
+      if ((got !== LOCKED && got !== PORT) || start === STARTS || Date.now() + AGAIN_MS >= deadline) throw new Error(`OpenCode couldn't start (${got})`);
+      this.opts.log(`opencode: ${got} as the background OpenCode server started; starting it again`);
+      await sleep(AGAIN_MS);
+      if (stopped()) throw new Error(STOPPED);
+    }
+  }
+  /** Starts it once: the server, or why OpenCode quit. */
+  private async launch(deadline: number, stopped: () => boolean): Promise<Endpoint | string> {
     const port = await freePort(), password = randomBytes(24).toString("hex"), mark = randomBytes(8).toString("hex");
     const env: NodeJS.ProcessEnv = { ...process.env, OPENCODE_SERVER_PASSWORD: password, OPENCODE_SERVER_USERNAME: "opencode", TENANDTWO_OPENCODE_SERVE: mark };
     if (this.opts.permission) env.OPENCODE_PERMISSION = this.opts.permission;
@@ -122,14 +158,13 @@ export class Serve {
       // Detached, so it finishes a turn after the connector stops; with no window of its own on Windows (spawnCommand).
       child = spawnCommand(bin!, [...first, "serve", "--hostname", "127.0.0.1", "--port", String(port)], { cwd: homedir(), detached: true, env, stdio: ["ignore", log, log] });
     } finally { closeSync(log); }
-    let failed: string | null = null;
+    let failed: string | null = null, exited = false;
     child.on("error", (e) => { failed = e.message; });
-    child.on("exit", (code) => { failed ??= `exited ${code}`; if (this.child === child) this.child = null; if (this.rec?.pid === child.pid) this.forget(); });
+    child.on("exit", (code) => { exited = true; failed ??= `exited ${code}`; if (this.child === child) this.child = null; if (this.rec?.pid === child.pid) this.forget(); });
     child.unref();
-    const deadline = Date.now() + (this.opts.startTimeoutMs ?? 30_000);
-    while (Date.now() < deadline && !failed) {
-      let out = "";
-      try { out = readFileSync(this.logFile, "utf8"); } catch { /* not yet */ }
+    const said = () => { try { return readFileSync(this.logFile, "utf8"); } catch { return ""; } };
+    while (Date.now() < deadline && !failed && !stopped()) {
+      const out = said();
       if (new RegExp(`listening on http://127\\.0\\.0\\.1:${port}\\b`).test(out)) {
         this.child = child;
         this.rec = { pid: child.pid!, port, password, mark, ceiling: this.opts.permission, startedAt: Date.now(), dirs: [] };
@@ -140,7 +175,11 @@ export class Serve {
       await sleep(100);
     }
     if (child.pid) await this.kill(child.pid);
-    throw new Error(failed ? `OpenCode couldn't start (${failed})` : "OpenCode didn't start in time");
+    if (stopped()) throw new Error(STOPPED);
+    if (!failed) throw new Error("OpenCode didn't start in time");
+    if (!exited) return failed;
+    const why = reason(said());
+    return why === LOCKED || why === PORT ? why : `${failed}${why ? `, ${why}` : ""}; what it said is in serve.log`;
   }
 
   /** Keeps the record. One that can't be written leaves this connector using the server all the same. */
@@ -160,6 +199,7 @@ export class Serve {
    */
   async stop(patient = true): Promise<void> {
     const rec = this.rec, child = this.child;
+    this.stops++; // One still starting ends itself.
     this.forget(); this.child = null;
     if (!rec) return;
     // On Windows a server this connector didn't start is known only by answering with its password. One slow to answer
