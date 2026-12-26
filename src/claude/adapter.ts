@@ -258,6 +258,8 @@ export class ClaudeAdapter implements Adapter {
   private debounce: NodeJS.Timeout | null = null;
   private socket: Server | null = null;
   private ownsSocket = false;
+  /** Whether a hook can reach this adapter: false once started without its socket (not asked to, or another connector's). */
+  private hookable = true;
   private writes = new Set<Promise<Receipt>>();
   private collisions = new Set<string>();
   private worktrees = false;
@@ -319,6 +321,7 @@ export class ClaudeAdapter implements Adapter {
     this.scan(); this.loaded = true;
     this.rescan = setInterval(() => this.waits.soon(() => this.safeScan()), 30_000); this.rescan.unref();
     if (this.opts.listenHooks !== false) await this.listenHooks();
+    this.hookable = this.socket?.listening === true;
   }
   /**
    * Reads Claude Code's models, keeping the last list when it doesn't answer; the brain is told when they change. Read
@@ -1034,15 +1037,35 @@ export class ClaudeAdapter implements Adapter {
     return this.tracked(this.background ? this.launchBackground(action, key, id) : this.launch(action, key, id));
   }
 
-  /** Until the hook holds the question the session's transcript shows Claude asking, for up to HOOK_WAIT_MS. */
+  /**
+   * Until the hook holds the question the session's transcript shows Claude asking, for up to HOOK_WAIT_MS. Not where no
+   * hook can come: none reaches this adapter, or nobody has the session open, which shows its question for good once it's
+   * closed while Claude asks. Looked at twice, as Claude Code registers a session up to 90 ms after it starts (2.1.357).
+   */
   private async heldSoon(id: string): Promise<void> {
-    if (!answers(this.opts.policy, "claude")) return;
+    if (!this.hookable || !answers(this.opts.policy, "claude")) return;
+    let closed = false;
     for (const end = Date.now() + HOOK_WAIT_MS; !this.asks.has(id) && !this.gates.has(id) && !this.closing && Date.now() < end; ) {
-      if (this.stale(this.scannedAt)) { await this.ready(); this.scan(); }
+      // For `nobodyHas` too, which then finds the listing made.
+      await this.ready();
+      if (this.stale(this.scannedAt)) this.scan();
       const t = this.rows.get(id)?.transcript;
       if (!t?.asking && !(t?.tool && !t.tool.done && ASKING.includes(t.tool.name))) return;
+      const nobody = this.nobodyHas(id);
+      if (nobody && closed) return;
+      closed = nobody;
       await new Promise((r) => setTimeout(r, 100));
     }
+  }
+
+  /**
+   * Whether nobody has a session open now, looked up rather than from the last scan: a Claude Code registers its session
+   * before it can ask anything in it. False whenever that can't be told (an entry half written, a process that can't be
+   * checked), and for Driver's own run of it or a background job.
+   */
+  private nobodyHas(id: string): boolean {
+    const { live, uncertain } = registrySnapshot(this.configDir, this.opts.log, process.platform, this.images);
+    return !uncertain && !live.some((l) => l.sessionId === id) && !this.store.run(id) && !this.bgJob(id);
   }
 
   private async tracked(pending: Promise<Receipt>): Promise<Receipt> {
@@ -1403,9 +1426,9 @@ export class ClaudeAdapter implements Adapter {
   }
   /**
    * Keeps a PermissionRequest hook's connection while its session waits on an AskUserQuestion Driver may answer. The
-   * questions come from the hook, since Claude Code writes the call to its transcript only once it's answered; only
-   * their text and option labels are kept. False (the hook exits at once, leaving the question to the terminal) for a
-   * session Driver doesn't list, or no questions.
+   * questions come from the hook, since Claude Code 2.1.321 writes the call to its transcript only once it's answered
+   * (2.1.332 and later as it asks); only their text and option labels are kept. False (the hook exits at once, leaving the
+   * question to the terminal) for a session Driver doesn't list, or no questions.
    */
   private hold(id: string, socket: Socket, event: any): boolean {
     this.scan();
