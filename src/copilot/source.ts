@@ -35,6 +35,7 @@ export class CopilotSource implements Source {
   /** Those written too long ago to list, by what their folder was when it held no lock. */
   private readonly unlocked = new Map<string, Stamp>();
 
+  holders = new Set<number>();
   private readonly vscode: boolean;
 
   /** `vscode`: list the sessions VS Code runs too, which are in the same folder; off where VS Code's own adapter does. */
@@ -93,15 +94,15 @@ export class CopilotSource implements Source {
 
   open(found: Found[], own: Set<number>): Set<string> {
     const out = new Set<string>();
-    for (const f of found) {
-      const holders = (f as Found & { holders?: number[] }).holders ?? [];
-      if (holders.some((pid) => !own.has(pid) && alive(pid))) out.add(f.id);
+    this.holders = new Set();
+    for (const f of found) for (const pid of (f as Found & { holders?: number[] }).holders ?? []) {
+      if (!own.has(pid) && alive(pid)) { out.add(f.id); this.holders.add(pid); }
     }
     return out;
   }
 
   live(): Map<string, Reach> {
-    return new Map([...readLive(this.dir)].map(([id, l]) => [id, { status: l.status, questions: l.questions, socket: l.socket }]));
+    return new Map([...readLive(this.dir)].map(([id, l]) => [id, { pid: l.pid, status: l.status, questions: l.questions, socket: l.socket }]));
   }
   reachHint(): string | null {
     let state;
