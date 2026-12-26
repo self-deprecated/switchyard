@@ -124,6 +124,18 @@ test("a session that bypasses prompts gets bypass attested under a full-access c
   assert.match(sentB.find((l) => l.type === "user").message.content, /from-mode="prompting"/);
 });
 
+test("a message queued while this process was frozen past the deadline still counts", async (t) => {
+  const h = harness(t), f = h.completed(undefined, h.cwd, "auto"), sock = ipcPath(h.root, "inbox.sock");
+  // Frozen once the message is through and waited for, until it's queued and the deadline is past.
+  await inbox(t, sock, (line) => setTimeout(() => {
+    f.append({ type: "queue-operation", operation: "enqueue", content: line.message.content });
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, h.options.acceptanceTimeoutMs + 100);
+  }, 20));
+  h.registry(f.id, "busy", { messagingSocketPath: sock });
+  await h.adapter.start();
+  assert.deepEqual(await h.adapter.execute({ kind: "follow_up", itemId: f.id, message: "While frozen" }, "frozen"), { ok: true });
+});
+
 test("an inbox nobody answers, or one that takes nothing, is never retried", async (t) => {
   const h = harness(t, { acceptanceTimeoutMs: 200 }), f = h.completed(undefined, h.cwd, "auto");
   h.registry(f.id, "idle", { messagingSocketPath: ipcPath(h.root, "gone.sock") });
