@@ -87,6 +87,8 @@ export type Options = {
   entryScript?: string;
   /** How often the models are read again (6 hours), and after a read that failed (5 minutes). */
   modelsEveryMs?: number;
+  /** Whether the models are read, which starts the agent and leaves an unused session in it. On by default. */
+  readModels?: boolean;
 };
 
 const hash = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -182,7 +184,7 @@ export class AcpAdapter implements Adapter {
    * by itself first.
    */
   private async readModels(): Promise<void> {
-    if (this.closed || this.closing) return;
+    if (this.closed || this.closing || this.opts.readModels === false) return;
     const dir = join(this.opts.stateDir, "models");
     let failed = false;
     try {

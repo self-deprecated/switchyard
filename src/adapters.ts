@@ -18,6 +18,7 @@ import { visible, type Policy } from "./policy.ts";
 import { describe } from "./util.ts";
 import type { HeldSummary } from "./gate.ts";
 import type { Ledger } from "./ledger.ts";
+import type { Request } from "./request.ts";
 
 export { Ledger } from "./ledger.ts";
 export { parsePolicy } from "./policy.ts";
@@ -36,13 +37,17 @@ export type AdapterOptions = {
   onHolds?: (agent: "t3" | "claude", held: HeldSummary[]) => void;
   onUnheld?: () => void;
   onT3Error?: (error: string) => void;
-  /** For one request, then closed: `start` gives up on a T3 Code that's closed, rather than wait for it to be opened. */
-  once?: boolean;
+  /**
+   * For this one request, then closed: `start` gives up on a T3 Code that's closed, rather than wait for it to be
+   * opened, and asks the agents only for what the request uses. It never starts new work, so no agent lists its models.
+   */
+  once?: Request["action"];
 };
 
 export function createAdapters(opts: AdapterOptions) {
   const { directory, policy, ledger, log } = opts;
   const entryScript = opts.entryScript ?? join(import.meta.dirname, import.meta.url.endsWith(".ts") ? "cli.ts" : "cli.js");
+  const readModels = !opts.once;
   const settings = (name: string) => ({
     policy, log, db: join(directory, name + ".db"), stateDir: join(directory, name),
   });
@@ -56,20 +61,22 @@ export function createAdapters(opts: AdapterOptions) {
   }) : null;
   const claude = policy.claude ? new ClaudeAdapter({
     ...settings("claude"), configDir: opts.hooks?.configDir, hookSocketPath: opts.hooks?.path, listenHooks: !!opts.hooks,
+    // Only a send asks what this Claude Code can do: it goes as a background session where there are some.
+    readModels, readVersion: !opts.once || opts.once === "send",
     // A Claude session in T3 has its holds handled by T3.
     claimGate: t3 ? (session, socket, command, matched) => t3.claimGate(session, socket, command, matched) : undefined,
     onUnheld: opts.onUnheld, onHolds: (held) => opts.onHolds?.("claude", held),
   }) : null;
-  const acp = (source: Source) => new AcpAdapter({ ...settings(source.agent), source, entryScript });
+  const acp = (source: Source) => new AcpAdapter({ ...settings(source.agent), source, entryScript, readModels });
   const coding = [
     t3, claude,
-    policy.codex && new CodexAdapter({ ...settings("codex"), codexHome: defaultCodexHome(), client: opts.client }),
+    policy.codex && new CodexAdapter({ ...settings("codex"), codexHome: defaultCodexHome(), client: opts.client, readModels }),
     policy.pi && new PiAdapter({ ...settings("pi"), agentDir: piAgentDir(), entryScript }),
     policy.opencode && new OpenCodeAdapter(settings("opencode")),
     policy.gemini && acp(new GeminiSource()),
     policy.copilot && acp(new CopilotSource({ vscode: !policy.vscode })),
     policy.antigravity && acp(new AntigravitySource()),
-    policy.cursor && new CursorAdapter(settings("cursor")),
+    policy.cursor && new CursorAdapter({ ...settings("cursor"), readModels }),
     policy.vscode && new VSCodeAdapter({ ...settings("vscode"), client: opts.client }),
   ].filter((a) => !!a);
   // Only T3 has backend command IDs. An uncertain native send must never be repeated.

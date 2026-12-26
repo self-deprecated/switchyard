@@ -58,6 +58,8 @@ export type Options = {
   heartbeatMs?: number;
   /** How long connecting to Codex may take before it's given up on (10 s). */
   connectTimeoutMs?: number;
+  /** Whether the models new work can start on are read (Codex may fetch its catalog online first). On by default. */
+  readModels?: boolean;
   /** How long starting Codex's daemon may take before it's ended (10 min): its first start for a Codex version installs it. */
   daemonStartMs?: number;
   /** The system, for what differs on Windows: its sandbox, and folders whatever their case (tests set it). */
@@ -442,7 +444,7 @@ export class CodexAdapter implements Adapter {
    */
   private async readModels() {
     const rpc = this.rpc;
-    if (!rpc || !this.opts.policy.codex) return;
+    if (!rpc || !this.opts.policy.codex || this.opts.readModels === false) return;
     const models: CodingModel[] = [];
     try {
       let cursor: string | null = null;
