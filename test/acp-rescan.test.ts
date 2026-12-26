@@ -18,7 +18,7 @@ import { GeminiSession } from "../src/gemini/session.ts";
 import { GeminiSource } from "../src/gemini/source.ts";
 import type { Policy } from "../src/policy.ts";
 import { nodeCommand, removeDir } from "./fixtures/platform.ts";
-import { ago, away, DAY, follows, git, lost, observed, pause, refused, seeded, settle, shown, silent, traced } from "./fixtures/rescan.ts";
+import { ago, away, DAY, follows, git, lost, observed, pause, refused, seeded, settle, shown, silent, stillAt, traced } from "./fixtures/rescan.ts";
 
 /** Every session read, by its file or folder. */
 const log: string[] = [];
@@ -128,7 +128,7 @@ async function six(t: TestContext, agent: keyof typeof HOMES) {
 }
 
 test("gemini: an older release's file written again within the same tick, and to the same size, shows", async (t) => {
-  const x = await six(t, "gemini"), one = x.s[0], id = randomUUID(), path = join(dirname(one.path), `session-2026-12-01T00-00-${id.slice(0, 8)}.json`), at = new Date(); x.deaf();
+  const x = await six(t, "gemini"), one = x.s[0], id = randomUUID(), path = join(dirname(one.path), `session-2026-12-01T00-00-${id.slice(0, 8)}.json`), at = new Date(); x.deaf(); stillAt(t, at);
   for (const n of [1, 2]) {
     writeFileSync(path, JSON.stringify({ sessionId: id, projectHash: "h", summary: `Title ${n}`, messages: [{ id: "u", timestamp: time(), type: "user", content: "Hello." }] })); utimesSync(path, at, at);
     x.look(); assert.equal(x.a.rows.get(id).item.title, `Title ${n}`); x.look(); x.same();

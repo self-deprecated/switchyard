@@ -10,6 +10,8 @@ import { SLOW } from "./platform.ts";
 export const DAY = 86_400_000;
 export const pause = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 export const ago = (path: string, ms: number) => { const at = new Date(Date.now() - ms); utimesSync(path, at, at); };
+/** Holds the clock still at `at` for the rest of the test, however slow the machine: what's changed then counts as changed just now. */
+export const stillAt = (t: TestContext, at: Date) => { t.mock.method(Date, "now", () => at.getTime()); };
 /** A folder and those in it, and with `files` those too, as if not changed lately: what changed a moment ago is read again. */
 export function settle(folder: string, files = false) {
   for (const d of readdirSync(folder, { withFileTypes: true })) {

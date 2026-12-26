@@ -1504,9 +1504,9 @@ export class T3Adapter implements Adapter {
 
   iconPicks(): ReadonlyMap<string, IconPick> { return this.picks; }
 
-  docContext(id: string): ThreadDocContext | null {
+  docContext(id: string, check?: ProjectCheck): ThreadDocContext | null {
     const t = this.threads.get(id);
-    if (!t || !this.projectVisible(t.projectId)) return null;
+    if (!t || !this.projectVisible(t.projectId, check)) return null;
     const root = this.projectInfo.get(t.projectId)?.workspaceRoot ?? null;
     const cwd = t.worktreePath ?? root;
     return {

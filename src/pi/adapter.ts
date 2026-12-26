@@ -8,9 +8,9 @@ import { createHash, randomUUID } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import type { Action, ActionKind, Adapter, FirstAsk, PastReply, Place, Receipt, Report, WorkItem } from "../contract.ts";
 import { allows, answers, registeredPlaces, steers, visible, withinCeiling } from "../policy.ts";
-import type { Policy } from "../policy.ts";
+import type { Policy, ProjectCheck } from "../policy.ts";
 import type { ThreadDocContext } from "../documents.ts";
-import { addWorktree, changedAt, firstAsk, folderOf, gitRoot, group, lastActive, listedAt, seenFolders } from "../work.ts";
+import { addWorktree, changedAt, firstAsk, folderOf, gitRoot, isThere, lastActive, listedAt, seenFolders } from "../work.ts";
 import { Store } from "../claude/store.ts";
 import { pidState, procStart } from "../claude/registry.ts";
 import { answersFor } from "../claude/adapter.ts";
@@ -274,13 +274,13 @@ export class PiAdapter implements Adapter {
     // every header was read.
     if (only && !this.opts.exact && !copies.has(only)) { this.wide = true; return this.scan(); }
     for (const id of live.keys()) if (!copies.has(id)) copies.set(id, []);
-    const next = new Map<string, Row>();
-    for (const [id, sessions] of copies) { const row = this.rowOf(id, sessions, live.get(id) ?? null, cutoff); if (row) next.set(id, row); }
+    const next = new Map<string, Row>(), seen = seenFolders(this.opts.policy);
+    for (const [id, sessions] of copies) { const row = this.rowOf(id, sessions, live.get(id) ?? null, cutoff, seen); if (row) next.set(id, row); }
     this.rows = next; this.copies = copies; this.folders = folders; this.old = old;
     this.wanted = new Set([this.agentDir, join(this.agentDir, "10and2"), this.sessionsDir, ...folders.keys()]);
     // A folder or file that couldn't be looked at leaves nothing to compare the next look with.
     this.held = whole ? held : null;
-    this.refreshPlaces();
+    this.refreshPlaces(seen);
     this.announce(next, [...this.keys.keys()].filter((id) => !next.has(id)));
   }
   /**
@@ -319,7 +319,7 @@ export class PiAdapter implements Adapter {
       // The same as it was: nothing written, not open, its folder still there and its project's, not woken, not too old.
       if (row && !l && !written.has(id) && seen(row.cwd)?.group === row.item.group && !(row.item.snoozedUntil && Date.parse(row.item.snoozedUntil) <= this.now())
         && Date.parse(row.item.updatedAt) >= cutoff) continue;
-      const now = this.rowOf(id, sessions, l, cutoff);
+      const now = this.rowOf(id, sessions, l, cutoff, seen);
       if (!now !== !row) return false;
       if (now) next.set(id, now);
     }
@@ -330,10 +330,11 @@ export class PiAdapter implements Adapter {
     return true;
   }
   /** A session's row, from the newest of its files and the Pi that has it open; null for one 10 & 2 doesn't list. */
-  private rowOf(id: string, sessions: PiSession[], l: Live | null, cutoff: number): Row | null {
+  private rowOf(id: string, sessions: PiSession[], l: Live | null, cutoff: number, seen: ReturnType<typeof seenFolders>): Row | null {
     const policy = this.opts.policy, session = sessions.length ? sessions.reduce((newest, s) => s.mtime > newest.mtime ? s : newest) : null;
     const cwd = session?.cwd ?? l?.cwd;
-    if (!policy.pi || !cwd || !visible(policy, cwd) || (l && !visible(policy, l.cwd))) return null;
+    const folder = policy.pi && cwd ? seen(cwd) : null;
+    if (!cwd || !folder || (l && !seen(l.cwd))) return null;
     const overlay = this.store.overlay(id);
     if (overlay.archived) return null;
     const p = session?.projection ?? null;
@@ -345,9 +346,9 @@ export class PiAdapter implements Adapter {
     const questionId = !pending ? null : l!.questions[0]?.questionId ?? hash(id + (l!.prompt?.since ?? l!.updatedAt ?? "waiting")).slice(0, 16);
     const lastRunAt = p?.lastRunAt ?? null;
     const newer = (at: string | null) => !!at && !!lastRunAt && lastRunAt > at;
-    const title = session?.name ?? l?.name ?? (session?.first ? shortTitle(session.first.text) : null) ?? `a Pi session in ${group(cwd)}`;
+    const title = session?.name ?? l?.name ?? (session?.first ? shortTitle(session.first.text) : null) ?? `a Pi session in ${folder.group}`;
     const item: WorkItem = {
-      id, title: title || `a Pi session in ${group(cwd)}`, group: group(cwd),
+      id, title: title || `a Pi session in ${folder.group}`, group: folder.group,
       status: pending ? "waiting" : busy ? "running" : p?.status ?? "idle",
       updatedAt, settled: !!overlay.settledAt && !newer(overlay.settledAt), settledAt: overlay.settledAt,
       snoozedUntil: overlay.snoozedUntil && Date.parse(overlay.snoozedUntil) > this.now() && !pending && !newer(overlay.snoozedAt) ? overlay.snoozedUntil : null,
@@ -358,7 +359,7 @@ export class PiAdapter implements Adapter {
     };
     return { session, cwd, live: l, item };
   }
-  private refreshPlaces(seen = seenFolders(this.opts.policy)) {
+  private refreshPlaces(seen: ReturnType<typeof seenFolders>) {
     const roots = new Set([...this.rows.values()].flatMap((row) => seen(row.cwd)?.root ?? []));
     this.roots.clear();
     // A visible subfolder must not grant a launch into its hidden repository parent.
@@ -411,11 +412,11 @@ export class PiAdapter implements Adapter {
     const row = kind === "follow_up" ? this.rows.get(id) : undefined;
     return row && !row.live ? row.cwd : null;
   }
-  places(): Place[] {
+  places(check: ProjectCheck = visible): Place[] {
     if (!this.loaded || this.closed || !this.opts.policy.pi || !allows(this.opts.policy, "start_work", "pi")) return [];
-    const roots = [...this.roots].filter(([, root]) => visible(this.opts.policy, root));
+    const roots = [...this.roots].filter(([, root]) => check(this.opts.policy, root));
     if (!roots.length) return [];
-    const latest = lastActive([...this.rows.values()].map((r) => ({ cwd: r.cwd, at: r.item.updatedAt })));
+    const latest = lastActive([...this.rows.values()].map((r) => ({ cwd: r.cwd, at: r.item.updatedAt })), undefined, check);
     const counts = new Map<string, number>();
     for (const [, root] of roots) counts.set(basename(root), (counts.get(basename(root)) ?? 0) + 1);
     return roots.map(([id, root]) => ({ id, name: basename(root) + ((counts.get(basename(root)) ?? 0) > 1 ? ` (${id})` : ""), folder: folderOf(root),
@@ -435,10 +436,10 @@ export class PiAdapter implements Adapter {
     if (!row || !visible(this.opts.policy, row.cwd)) throw new Error("That session isn't visible to 10 & 2.");
     return row;
   }
-  docContext(id: string): ThreadDocContext | null {
+  docContext(id: string, check: ProjectCheck = visible): ThreadDocContext | null {
     const row = this.rows.get(id);
-    if (!row || !visible(this.opts.policy, row.cwd)) return null;
-    return { agent: "pi", cwd: row.cwd, projectRoot: gitRoot(row.cwd) ?? row.cwd };
+    if (!row || !check(this.opts.policy, row.cwd)) return null;
+    return { agent: "pi", cwd: row.cwd, projectRoot: gitRoot(row.cwd, check) ?? row.cwd };
   }
   async report(id: string, purpose?: "setup"): Promise<Report> {
     if (purpose === "setup") {
@@ -502,7 +503,7 @@ export class PiAdapter implements Adapter {
     if (run && run.pid !== null && pidState(run.pid, run.procStart) === "verified") return null;
     return "That session isn't running right now.";
   }
-  private followUpRefusal(id: string, row: Row): string | null {
+  private followUpRefusal(id: string, row: Row, check?: ProjectCheck): string | null {
     const policy = this.opts.policy;
     // An open session: the extension's question takes the answer; otherwise its socket takes the words. One open where
     // 10 & 2 can't reach it (an administrator's terminal on Windows) gets neither, and isn't run headless either.
@@ -518,15 +519,15 @@ export class PiAdapter implements Adapter {
     if (!this.extension) return NO_EXTENSION;
     if (!row.session) return "That session has nothing in it yet.";
     if ((row.session.version ?? 0) > 3) return "This session uses a Pi session format 10 & 2 doesn't understand yet.";
-    if (!existsSync(row.cwd)) return "That session's folder isn't on this computer anymore.";
+    if (!isThere(row.cwd, check)) return "That session's folder isn't on this computer anymore.";
     return null;
   }
   /** Follow-ups this machine would refuse right now, per session, from the last scan; checked again on execute. */
-  refusals(): Record<string, { follow_up?: string }> {
+  refusals(check?: ProjectCheck): Record<string, { follow_up?: string }> {
     if (!this.loaded || this.closed || !allows(this.opts.policy, "follow_up", "pi")) return {};
     const out: Record<string, { follow_up?: string }> = {};
     for (const [id, row] of this.rows) {
-      const why = this.followUpRefusal(id, row);
+      const why = this.followUpRefusal(id, row, check);
       if (why) out[id] = { follow_up: why };
     }
     return out;

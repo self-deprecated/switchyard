@@ -11,11 +11,11 @@ import { basename, join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import type { Action, Adapter, CodingModel, FirstAsk, PastReply, Place, Receipt, Report, WorkItem } from "../contract.ts";
-import { allows, answers, ceilingFor, ceilingRefusal, registeredPlaces, steers, visible, withinCeiling, RUNTIME_MODES, type Policy, type RuntimeMode } from "../policy.ts";
+import { allows, answers, ceilingFor, ceilingRefusal, registeredPlaces, steers, visible, withinCeiling, RUNTIME_MODES, type Policy, type ProjectCheck, type RuntimeMode } from "../policy.ts";
 import { talk, type Question } from "../pi/bridge.ts";
 import { answersFor } from "../claude/adapter.ts";
 import type { ThreadDocContext } from "../documents.ts";
-import { addWorktree, firstAsk, folderOf, gitRoot, group, lastActive, seenFolders } from "../work.ts";
+import { addWorktree, firstAsk, folderOf, gitRoot, isThere, lastActive, seenFolders } from "../work.ts";
 import { Store } from "../claude/store.ts";
 import { pidListing, pidState, procStart, runsAsked } from "../claude/registry.ts";
 import { Waits, type Lister, type Proof, type Rests } from "../listing.ts";
@@ -275,8 +275,8 @@ export class AcpAdapter implements Adapter {
    * many times a second. Checks and actions, and the rescan every 30 s, read everything.
    */
   private cutoff() { return this.now() - (this.opts.days ?? 14) * 86_400_000; }
-  private sessions(cutoff: number, running: Set<string>, look: boolean): Found[] {
-    const { only } = this.opts, seen = seenFolders(this.opts.policy);
+  private sessions(cutoff: number, running: Set<string>, look: boolean, seen = seenFolders(this.opts.policy)): Found[] {
+    const { only } = this.opts;
     return this.source.sessions(cutoff, running, only ? { only } : { look }).filter((f) => f.started && seen(f.cwd));
   }
   private scan(look = false): void {
@@ -288,7 +288,7 @@ export class AcpAdapter implements Adapter {
     for (const run of runs) if (run.pid && pidState(run.pid, run.procStart) === "dead") { this.ran(run.sessionId, this.now()); this.store.ended(run.sessionId, run.pid); }
     const running = new Map(this.store.runs().filter((r) => r.pid).map((r) => [r.sessionId, r.pid!]));
     const cutoff = this.cutoff(), records = this.store.version(), seen = seenFolders(policy), prior = this.rows, kept = look && records === this.records ? prior : null;
-    const found = this.sessions(cutoff, new Set(running.keys()), look);
+    const found = this.sessions(cutoff, new Set(running.keys()), look, seen);
     const open = this.source.open(found, new Set(running.values()));
     const lives = this.source.live?.() ?? new Map<string, Reach>();
     const next = new Map<string, Row>();
@@ -314,9 +314,9 @@ export class AcpAdapter implements Adapter {
       if (!isOpen && !running.has(f.id) && Date.parse(updatedAt) < cutoff) continue;
       const lastRunAt = p.lastRunAt;
       const newer = (at: string | null) => !!at && !!lastRunAt && lastRunAt > at;
-      const title = f.title ?? this.remembered(f.id).title ?? (p.first ? shortTitle(p.first.text) : null) ?? `a ${this.source.name} session in ${group(f.cwd)}`;
+      const title = f.title ?? this.remembered(f.id).title ?? (p.first ? shortTitle(p.first.text) : null) ?? `a ${this.source.name} session in ${seen(f.cwd)!.group}`;
       const item: WorkItem = {
-        id: f.id, title, group: group(f.cwd),
+        id: f.id, title, group: seen(f.cwd)!.group,
         status: pending ? "waiting" : busy ? "running" : p.status,
         updatedAt, settled: !!overlay.settledAt && !newer(overlay.settledAt), settledAt: overlay.settledAt,
         snoozedUntil: overlay.snoozedUntil && Date.parse(overlay.snoozedUntil) > this.now() && !pending && !newer(overlay.snoozedAt) ? overlay.snoozedUntil : null,
@@ -365,12 +365,12 @@ export class AcpAdapter implements Adapter {
     this.debounce = null; this.schedule();
   }
 
-  places(): Place[] {
+  places(check: ProjectCheck = visible): Place[] {
     const agent = this.source.agent;
     if (!this.loaded || this.closed || !this.opts.policy[agent] || !allows(this.opts.policy, "start_work", agent)) return [];
-    const roots = [...this.roots].filter(([, root]) => visible(this.opts.policy, root));
+    const roots = [...this.roots].filter(([, root]) => check(this.opts.policy, root));
     if (!roots.length) return [];
-    const latest = lastActive([...this.rows.values()].map((r) => ({ cwd: r.found.cwd, at: r.item.updatedAt })));
+    const latest = lastActive([...this.rows.values()].map((r) => ({ cwd: r.found.cwd, at: r.item.updatedAt })), undefined, check);
     const counts = new Map<string, number>();
     for (const [, root] of roots) counts.set(basename(root), (counts.get(basename(root)) ?? 0) + 1);
     return roots.map(([id, root]) => ({ id, name: basename(root) + ((counts.get(basename(root)) ?? 0) > 1 ? ` (${id})` : ""), folder: folderOf(root),
@@ -383,10 +383,10 @@ export class AcpAdapter implements Adapter {
     if (!row || !visible(this.opts.policy, row.found.cwd)) throw new Error("That session isn't visible to 10 & 2.");
     return row;
   }
-  docContext(id: string): ThreadDocContext | null {
+  docContext(id: string, check: ProjectCheck = visible): ThreadDocContext | null {
     const row = this.rows.get(id);
-    if (!row || !visible(this.opts.policy, row.found.cwd)) return null;
-    return { agent: this.source.agent, cwd: row.found.cwd, projectRoot: gitRoot(row.found.cwd) ?? row.found.cwd, sessionDir: row.found.sessionDir ?? null };
+    if (!row || !check(this.opts.policy, row.found.cwd)) return null;
+    return { agent: this.source.agent, cwd: row.found.cwd, projectRoot: gitRoot(row.found.cwd, check) ?? row.found.cwd, sessionDir: row.found.sessionDir ?? null };
   }
   async report(id: string, purpose?: "setup"): Promise<Report> {
     if (purpose === "setup") {
@@ -440,7 +440,7 @@ export class AcpAdapter implements Adapter {
     if (row.open) return `It's open in ${name}, where 10 & 2 can't stop it. Stop it there.`;
     return `10 & 2 can't stop that ${name} session.`;
   }
-  private followUpRefusal(id: string, row: Row): string | null {
+  private followUpRefusal(id: string, row: Row, check?: ProjectCheck): string | null {
     const name = this.source.name, policy = this.opts.policy, agent = this.source.agent;
     // Open where 10 & 2's extension reaches it: its question takes the answer; otherwise the words go in as typed.
     if (row.live) {
@@ -453,7 +453,7 @@ export class AcpAdapter implements Adapter {
       : `It's open in ${name}, where 10 & 2 can't reach it. Say it there, or close it${hint ? `. ${hint}` : "."}`;
     if (this.store.run(id)) return "10 & 2 is already running that session, or can't yet tell that its last run ended.";
     if (row.unsure) return this.source.listing?.unsure ?? "10 & 2 can't verify whether a terminal holds that session right now.";
-    if (!existsSync(row.found.cwd)) return "That session's folder isn't on this computer anymore.";
+    if (!isThere(row.found.cwd, check)) return "That session's folder isn't on this computer anymore.";
     return this.source.exceeds?.(this.runtimeOf(id)) ?? null;
   }
   /** The most a follow-up to a session may run with: what Driver started it with, within the ceiling. */
@@ -461,10 +461,10 @@ export class AcpAdapter implements Adapter {
     const ceiling = ceilingFor(this.opts.policy, this.source.agent), runtime = this.remembered(id).runtime;
     return runtime ? lower(runtime, ceiling) : ceiling;
   }
-  refusals(): Record<string, { follow_up?: string }> {
+  refusals(check?: ProjectCheck): Record<string, { follow_up?: string }> {
     if (!this.loaded || this.closed || !allows(this.opts.policy, "follow_up", this.source.agent)) return {};
     const out: Record<string, { follow_up?: string }> = {};
-    for (const [id, row] of this.rows) { const why = this.followUpRefusal(id, row); if (why) out[id] = { follow_up: why }; }
+    for (const [id, row] of this.rows) { const why = this.followUpRefusal(id, row, check); if (why) out[id] = { follow_up: why }; }
     return out;
   }
 

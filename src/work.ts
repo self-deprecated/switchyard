@@ -4,7 +4,7 @@ import { appendFileSync, existsSync, readFileSync, statSync, type Stats } from "
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import type { FirstAsk } from "./contract.ts";
 import { execFileCommand } from "./command.ts";
-import { visible, type Policy } from "./policy.ts";
+import { viewCheck, type Policy, type ProjectCheck } from "./policy.ts";
 
 /** A worktree a coding agent keeps inside its project (`<project>/.claude/worktrees/<name>`, and `.codex`, `.opencode`, `.pi`, `.gemini`, `.copilot`, `.cursor`). */
 const AGENT_WORKTREE = /^(.*?)[/\\]\.(?:claude|codex|opencode|pi|gemini|copilot|cursor)[/\\]worktrees[/\\][^/\\]+(?:[/\\]|$)/;
@@ -12,14 +12,22 @@ const AGENT_WORKTREE = /^(.*?)[/\\]\.(?:claude|codex|opencode|pi|gemini|copilot|
 /**
  * The nearest folder at or above `cwd` with a `.git` or `.jj` (a git checkout/worktree or Jujutsu repository), or null.
  * A coding agent's own worktree inside its project counts as that project, so it isn't offered as a project of its own.
+ * `check`: the view this is for (policy.ts `viewCheck`), which looks at each folder on the way up once.
  */
-export function gitRoot(cwd: string): string | null {
-  const inner = AGENT_WORKTREE.exec(resolve(cwd));
-  if (inner && inner[1]) return gitRoot(inner[1]);
-  for (let p = resolve(cwd);; p = dirname(p)) {
-    if (existsSync(join(p, ".git")) || existsSync(join(p, ".jj"))) return p;
-    if (dirname(p) === p) return null;
-  }
+export function gitRoot(cwd: string, check?: ProjectCheck): string | null {
+  const known = check?.roots?.get(cwd);
+  if (known !== undefined) return known;
+  const p = resolve(cwd), inner = AGENT_WORKTREE.exec(p), up = dirname(p);
+  const root = inner?.[1] ? gitRoot(inner[1], check)
+    : existsSync(join(p, ".git")) || existsSync(join(p, ".jj")) ? p : up === p ? null : gitRoot(up, check);
+  check?.roots?.set(cwd, root);
+  return root;
+}
+/** Whether a session's folder is still there; `check` as for `gitRoot`. */
+export function isThere(cwd: string, check?: ProjectCheck): boolean {
+  let there = check?.there?.get(cwd);
+  if (there === undefined) { there = existsSync(cwd); check?.there?.set(cwd, there); }
+  return there;
 }
 
 /**
@@ -27,11 +35,11 @@ export function gitRoot(cwd: string): string | null {
  * outside a checkout). Each distinct folder is looked up once per call, and nothing is kept for the next: a `.git` can
  * come or go between two.
  */
-export function lastActive(rows: Iterable<{ cwd: string; at: string }>, key = (root: string) => root): Map<string, string> {
+export function lastActive(rows: Iterable<{ cwd: string; at: string }>, key = (root: string) => root, check?: ProjectCheck): Map<string, string> {
   const keys = new Map<string, string>(), latest = new Map<string, string>();
   for (const { cwd, at } of rows) {
     let k = keys.get(cwd);
-    if (k === undefined) keys.set(cwd, k = key(gitRoot(cwd) ?? cwd));
+    if (k === undefined) keys.set(cwd, k = key(gitRoot(cwd, check) ?? cwd));
     const newest = latest.get(k);
     if (newest === undefined || at > newest) latest.set(k, at);
   }
@@ -66,17 +74,17 @@ export function firstAsk(text: string, at: string, complete: boolean): FirstAsk 
 export const folderOf = (root: string) => root.replace(/[/\\]+$/, "").split(/[/\\]/).filter((s) => s && !/^[A-Za-z]:$/.test(s)).slice(-2).join("/");
 
 /** What a session's work belongs to, as it's said: a workspace's project ("…/workspaces/driver/…"), else its checkout's name. */
-export function group(cwd: string): string {
+export function group(cwd: string, check?: ProjectCheck): string {
   const workspace = cwd.match(/[/\\]workspaces[/\\]([^/\\]+)[/\\][^/\\]+(?:[/\\]|$)/);
-  return workspace?.[1] ?? basename(gitRoot(cwd) ?? cwd);
+  return workspace?.[1] ?? basename(gitRoot(cwd, check) ?? cwd);
 }
 
 /** Each folder looked at once, however many sessions are in it: its checkout and group, or null when it can't be seen. */
 export function seenFolders(policy: Policy): (cwd: string) => { root: string | null; group: string } | null {
-  const known = new Map<string, { root: string | null; group: string } | null>();
+  const known = new Map<string, { root: string | null; group: string } | null>(), check = viewCheck(policy);
   return (cwd) => {
     let f = known.get(cwd);
-    if (f === undefined) known.set(cwd, f = visible(policy, cwd) ? { root: gitRoot(cwd), group: group(cwd) } : null);
+    if (f === undefined) known.set(cwd, f = check(policy, cwd) ? { root: gitRoot(cwd, check), group: group(cwd, check) } : null);
     return f;
   };
 }

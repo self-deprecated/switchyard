@@ -11,12 +11,12 @@ import { createHash } from "node:crypto";
 import type { ChildProcess } from "node:child_process";
 import type { Action, Adapter, CodingModel, FirstAsk, PastReply, Place, Receipt, Report, WorkItem } from "../contract.ts";
 import { allows, ceilingFor, ceilingRefusal, registeredPlaces, steers, visible, withinCeiling } from "../policy.ts";
-import type { Policy, RuntimeMode } from "../policy.ts";
+import type { Policy, ProjectCheck, RuntimeMode } from "../policy.ts";
 import { Store } from "../claude/store.ts";
 import { pidState, procStart, sessionId } from "../claude/registry.ts";
 import { spawnCommand } from "../command.ts";
 import type { ThreadDocContext } from "../documents.ts";
-import { addWorktree, firstAsk, folderOf, gitRoot, group, lastActive, seenFolders, type Stamp } from "../work.ts";
+import { addWorktree, firstAsk, folderOf, gitRoot, isThere, lastActive, seenFolders, type Stamp } from "../work.ts";
 import { CursorChat, PROMPT_CHARS } from "./chat.ts";
 import { bucketOf, cursorConfigDir, cursorDataDir } from "./paths.ts";
 import { openChats } from "./open.ts";
@@ -202,9 +202,9 @@ export class CursorAdapter implements Adapter {
       const lastRunAt = p.status === "completed" || p.status === "failed" || p.status === "cancelled" ? p.replies[0]?.at ?? updatedAt : null;
       const newer = (at: string | null) => !!at && !!lastRunAt && lastRunAt > at;
       const running = (held || !!run?.pid) && p.open;
-      const title = m.title ?? (chat.first ? shortTitle(chat.first) : null) ?? `a Cursor chat in ${group(cwd)}`;
+      const title = m.title ?? (chat.first ? shortTitle(chat.first) : null) ?? `a Cursor chat in ${folders(cwd)!.group}`;
       const item: WorkItem = {
-        id, title, group: group(cwd), status: running ? "running" : p.open ? "idle" : p.status,
+        id, title, group: folders(cwd)!.group, status: running ? "running" : p.open ? "idle" : p.status,
         updatedAt, settled: !!overlay.settledAt && !newer(overlay.settledAt), settledAt: overlay.settledAt,
         snoozedUntil: overlay.snoozedUntil && Date.parse(overlay.snoozedUntil) > this.now() && !newer(overlay.snoozedAt) ? overlay.snoozedUntil : null,
         parentId: null, pendingQuestion: false, questionId: null, lastRunAt, wroteAt: p.prompt ? updatedAt : null, createdAt: new Date(m.createdAtMs).toISOString(),
@@ -214,7 +214,7 @@ export class CursorAdapter implements Adapter {
       wanted.add(chat.dir);
     }
     for (const chat of policy.cursor ? this.editor.scan(cutoff, only) : []) {
-      const row = next.has(chat.id) ? null : this.editorRow(chat);
+      const row = next.has(chat.id) ? null : this.editorRow(chat, folders);
       if (row) next.set(chat.id, row);
     }
     for (const dir of this.editor.dirs()) if (existsSync(dir)) wanted.add(dir);
@@ -239,12 +239,12 @@ export class CursorAdapter implements Adapter {
     if (changed.length) for (const listener of this.listeners) listener(changed, false);
   }
   /** A chat of the editor's: open there by nature, and reached only while its hook waits. */
-  private editorRow(chat: EditorChat): Row | null {
-    const cwd = chat.cwd, p = chat.projection, overlay = this.store.overlay(chat.id);
-    if (!cwd || !p.first || overlay.archived || !visible(this.opts.policy, cwd)) return null;
+  private editorRow(chat: EditorChat, folders: ReturnType<typeof seenFolders>): Row | null {
+    const cwd = chat.cwd, p = chat.projection, overlay = this.store.overlay(chat.id), folder = cwd && p.first && !overlay.archived ? folders(cwd) : null;
+    if (!cwd || !p.first || !folder) return null;
     const newer = (at: string | null) => !!at && !!p.lastRunAt && p.lastRunAt > at;
     return { editor: chat, cwd, open: !chat.closed, item: {
-      id: chat.id, title: shortTitle(p.first.text) || `a Cursor chat in ${group(cwd)}`, group: group(cwd), status: chat.busy ? "running" : p.status, updatedAt: chat.updatedAt,
+      id: chat.id, title: shortTitle(p.first.text) || `a Cursor chat in ${folder.group}`, group: folder.group, status: chat.busy ? "running" : p.status, updatedAt: chat.updatedAt,
       settled: !!overlay.settledAt && !newer(overlay.settledAt), settledAt: overlay.settledAt,
       snoozedUntil: overlay.snoozedUntil && Date.parse(overlay.snoozedUntil) > this.now() && !newer(overlay.snoozedAt) ? overlay.snoozedUntil : null,
       parentId: null, pendingQuestion: false, questionId: null, lastRunAt: p.lastRunAt, wroteAt: p.wroteAt, createdAt: chat.createdAt,
@@ -274,11 +274,11 @@ export class CursorAdapter implements Adapter {
     this.debounce = null; this.schedule();
   }
 
-  places(): Place[] {
+  places(check: ProjectCheck = visible): Place[] {
     if (!this.loaded || this.closed || !this.opts.policy.cursor || !allows(this.opts.policy, "start_work", "cursor")) return [];
-    const roots = [...this.roots].filter(([, root]) => visible(this.opts.policy, root));
+    const roots = [...this.roots].filter(([, root]) => check(this.opts.policy, root));
     if (!roots.length) return [];
-    const latest = lastActive([...this.rows.values()].map((r) => ({ cwd: r.cwd, at: r.item.updatedAt })));
+    const latest = lastActive([...this.rows.values()].map((r) => ({ cwd: r.cwd, at: r.item.updatedAt })), undefined, check);
     const counts = new Map<string, number>();
     for (const [, root] of roots) counts.set(basename(root), (counts.get(basename(root)) ?? 0) + 1);
     return roots.map(([id, root]) => ({ id, name: basename(root) + ((counts.get(basename(root)) ?? 0) > 1 ? ` (${id})` : ""), folder: folderOf(root),
@@ -290,10 +290,10 @@ export class CursorAdapter implements Adapter {
     if (!row || !visible(this.opts.policy, row.cwd)) throw new Error("That chat isn't visible to 10 & 2.");
     return row;
   }
-  docContext(id: string): ThreadDocContext | null {
+  docContext(id: string, check: ProjectCheck = visible): ThreadDocContext | null {
     const row = this.rows.get(id);
-    if (!row || !visible(this.opts.policy, row.cwd)) return null;
-    return { agent: "cursor", cwd: row.cwd, projectRoot: gitRoot(row.cwd) ?? row.cwd };
+    if (!row || !check(this.opts.policy, row.cwd)) return null;
+    return { agent: "cursor", cwd: row.cwd, projectRoot: gitRoot(row.cwd, check) ?? row.cwd };
   }
   async report(id: string, purpose?: "setup"): Promise<Report> {
     if (purpose === "setup") {
@@ -351,18 +351,18 @@ export class CursorAdapter implements Adapter {
     if (row.open) return "It's open in Cursor, where 10 & 2 can't stop it. Stop it there.";
     return "10 & 2 can't stop that Cursor chat.";
   }
-  private followUpRefusal(id: string, row: Row): string | null {
+  private followUpRefusal(id: string, row: Row, check?: ProjectCheck): string | null {
     if (row.editor) return !steers(this.opts.policy, "cursor") ? "It's open in Cursor, and this computer doesn't let 10 & 2 send to open chats." : row.item.status === "running" ? WORKING : this.editor.reachable(id) ? null : UNREACHED;
     if (this.store.run(id)) return "10 & 2 is already running that chat, or can't yet tell that its last run ended.";
     if (row.open) return OPEN;
     if (!modeFlags(ceilingFor(this.opts.policy, "cursor"))) return NO_ASK;
-    if (!existsSync(row.cwd)) return "That chat's folder isn't on this computer anymore.";
+    if (!isThere(row.cwd, check)) return "That chat's folder isn't on this computer anymore.";
     return null;
   }
-  refusals(): Record<string, { follow_up?: string }> {
+  refusals(check?: ProjectCheck): Record<string, { follow_up?: string }> {
     if (!this.loaded || this.closed || !allows(this.opts.policy, "follow_up", "cursor")) return {};
     const out: Record<string, { follow_up?: string }> = {};
-    for (const [id, row] of this.rows) { const why = this.followUpRefusal(id, row); if (why) out[id] = { follow_up: why }; }
+    for (const [id, row] of this.rows) { const why = this.followUpRefusal(id, row, check); if (why) out[id] = { follow_up: why }; }
     return out;
   }
 
