@@ -296,6 +296,23 @@ export default function (pi: ExtensionAPI) {
 		return typeof entry.socket === "string" && PIPE.test(entry.socket) && (await ownerAlive(entry.socket));
 	}
 
+	// Takes this Pi's files away: its entry, then its socket's file, which closing the server removes. All of it at once and
+	// in that order, so another Pi that opens the session from then on keeps its own.
+	function forget(closed?: () => void) {
+		process.off("exit", exiting);
+		try {
+			if (regPath) fs.rmSync(regPath, { force: true });
+		} catch {
+			// The connector leaves it out while no process has this pid.
+		}
+		sockPath = regPath = "";
+		if (server) server.close(closed);
+		else closed?.();
+		server = undefined;
+	}
+	// Pi exits with no `session_shutdown` when it writes to a terminal that's gone.
+	const exiting = () => forget();
+
 	pi.on("session_start", async (_event, c) => {
 		if (c.mode !== "tui" && c.mode !== "rpc") return;
 		ctx = c;
@@ -323,6 +340,7 @@ export default function (pi: ExtensionAPI) {
 			ctx = undefined;
 			return;
 		}
+		process.once("exit", exiting);
 		writeRegistry();
 	});
 
@@ -353,11 +371,7 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_shutdown", async () => {
 		for (const s of subscribers) s.destroy();
 		subscribers.clear();
-		await new Promise<void>((r) => (server ? server.close(() => r()) : r()));
-		server = undefined;
-		if (sockPath && !WINDOWS) fs.rmSync(sockPath, { force: true });
-		if (regPath) fs.rmSync(regPath, { force: true });
-		sockPath = regPath = "";
+		await new Promise<void>((r) => forget(r));
 		ctx = undefined;
 	});
 }

@@ -18,7 +18,8 @@ export type Overlay = { settledAt: string | null; snoozedAt: string | null; snoo
 /** A session nothing was kept for. */
 export const NO_OVERLAY: Overlay = { settledAt: null, snoozedAt: null, snoozedUntil: null, archived: 0 };
 export type Operation = { hash: string; receipt: string | null };
-export type Run = { sessionId: string; pid: number | null; procStart: string | null };
+/** `before`: when the session's last turn had ended as the run began ("" for none), or null where that wasn't kept. */
+export type Run = { sessionId: string; pid: number | null; procStart: string | null; before: string | null };
 
 /** Claude state lives in its own database, independent of the connector transport ledger. */
 export class Store {
@@ -32,6 +33,9 @@ export class Store {
       CREATE TABLE IF NOT EXISTS claude_operations (key TEXT PRIMARY KEY, hash TEXT NOT NULL, receipt TEXT);
       CREATE TABLE IF NOT EXISTS claude_runs (sessionId TEXT PRIMARY KEY, pid INTEGER, procStart TEXT);
       CREATE TABLE IF NOT EXISTS claude_started (sessionId TEXT PRIMARY KEY);`);
+    // Added to a store from before it. Another process may be adding it at the same moment.
+    const kept = () => (this.db.prepare("PRAGMA table_info(claude_runs)").all() as { name: string }[]).some((c) => c.name === "before");
+    if (!kept()) try { this.db.exec(`ALTER TABLE claude_runs ADD COLUMN "before" TEXT`); } catch (e) { if (!kept()) throw e; }
   }
   overlay(id: string): Overlay {
     return (this.db.prepare("SELECT * FROM claude_overlay WHERE sessionId=?").get(id) as Overlay | undefined) ?? { ...NO_OVERLAY };
@@ -43,12 +47,12 @@ export class Store {
   operation(key: string): Operation | undefined { return this.db.prepare("SELECT hash, receipt FROM claude_operations WHERE key=?").get(key) as Operation | undefined; }
   /** Every operation's key: what an adapter's own sends were made from (Codex's message ids). */
   operationKeys(): string[] { return (this.db.prepare("SELECT key FROM claude_operations").all() as { key: string }[]).map((r) => r.key); }
-  begin(key: string, hash: string, id?: string): boolean {
+  begin(key: string, hash: string, id?: string, before: string | null = null): boolean {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       if (this.operation(key) || (id && this.run(id))) { this.db.exec("ROLLBACK"); return false; }
       this.db.prepare("INSERT INTO claude_operations(key,hash) VALUES(?,?)").run(key, hash);
-      if (id) this.db.prepare("INSERT INTO claude_runs(sessionId) VALUES(?)").run(id);
+      if (id) this.db.prepare('INSERT INTO claude_runs(sessionId,"before") VALUES(?,?)').run(id, before);
       this.db.exec("COMMIT"); return true;
     } catch (e) { this.db.exec("ROLLBACK"); throw e; }
   }

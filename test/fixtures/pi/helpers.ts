@@ -96,7 +96,7 @@ export function harness(t: TestContext, opts: Opts = {}) {
   // Acceptance precedes the detached runner's exit. On Windows the runner holds its
   // working folder open until it exits, even after Pi writes the last message.
   const finished = (id: string) => until(async () =>
-    (await adapter.list()).some((row) => row.id === id && row.status === "completed"));
+    (await adapter.list()).some((row) => row.id === id && row.status === "completed") && !(adapter as any).store.run(id));
   const calls = (): any[] => { try { return readFileSync(join(agent, "calls.jsonl"), "utf8").trim().split(/\r?\n/).map((l) => JSON.parse(l)); } catch { return []; } };
   t.after(async () => {
     for (const a of all) await a.close();

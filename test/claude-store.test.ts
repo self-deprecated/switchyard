@@ -1,6 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Store } from "../src/claude/store.ts";
+import { removeDir } from "./fixtures/platform.ts";
 
 for (const kind of ["settle", "snooze", "archive"] as const) test(`${kind} overlay and receipt commit or roll back together`, () => {
   const store = new Store(":memory:");
@@ -30,4 +35,17 @@ test("unsettle and unsnooze clear what settle and snooze kept", () => {
     store.completeOverlay("k4", "h4", "session", "unsnooze", "then");
     assert.deepEqual({ ...store.overlay("session") }, { sessionId: "session", settledAt: null, snoozedAt: null, snoozedUntil: null, archived: 0 });
   } finally { store.close(); }
+});
+
+test("a store from before runs kept the turn before them gains that, and the run it has goes on", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "store-before-")), path = join(dir, "a.db"); t.after(() => removeDir(dir));
+  const old = new DatabaseSync(path);
+  old.exec("CREATE TABLE claude_runs (sessionId TEXT PRIMARY KEY, pid INTEGER, procStart TEXT); INSERT INTO claude_runs VALUES('one',42,'7')"); old.close();
+  for (let opened = 0; opened < 2; opened++) {
+    const store = new Store(path);
+    assert.deepEqual({ ...store.run("one") }, { sessionId: "one", pid: 42, procStart: "7", before: null });
+    if (!opened) assert.ok(store.begin("k", "h", "two", "2026-11-10T07:00:00.000Z"));
+    assert.equal(store.run("two")?.before, "2026-11-10T07:00:00.000Z");
+    store.close();
+  }
 });

@@ -401,7 +401,10 @@ export class PiAdapter implements Adapter {
     const p = session?.projection ?? null;
     const run = this.store.run(id);
     const pending = !!l && (l.status === "waiting" || l.questions.length > 0);
-    const busy = l?.status === "busy" || (!l && !!run?.pid);
+    // A headless Pi takes its entry away a moment before its runner ends. The run's own turn is over by then, if the file
+    // says so: its newest entry ends one, and not the one that had ended before the run.
+    const over = !!run && run.before !== null && !!p && p.status !== "idle" && (p.lastRunAt ?? "") !== run.before;
+    const busy = l?.status === "busy" || (!l && !!run?.pid && !over);
     const updatedAt = [p?.updatedAt, l?.updatedAt].filter((x): x is string => !!x).sort().at(-1) ?? session?.mtime ?? new Date(this.now()).toISOString();
     if (!l && !run && Date.parse(updatedAt) < cutoff) return null;
     const questionId = !pending ? null : l!.questions[0]?.questionId ?? hash(id + (l!.prompt?.since ?? l!.updatedAt ?? "waiting")).slice(0, 16);
@@ -584,7 +587,7 @@ export class PiAdapter implements Adapter {
       return null;
     }
     const run = this.store.run(id);
-    if (run && run.pid !== null && pidState(run.pid, run.procStart) === "verified") return null;
+    if (row.item.status === "running" && run && run.pid !== null && pidState(run.pid, run.procStart) === "verified") return null;
     return "That session isn't running right now.";
   }
   private followUpRefusal(id: string, row: Row, check?: ProjectCheck): string | null {
@@ -653,7 +656,9 @@ export class PiAdapter implements Adapter {
     }
     const id = action.kind === "start_work" ? sessionForKey(key) : action.itemId;
     if (this.store.run(id)) return { ok: false, error: "10 & 2 is already running that session." };
-    if (!this.store.begin(key, digest, id)) return this.repeat(key, digest) ?? { ok: false, error: "10 & 2 is already running that session." };
+    // Without the extension nothing says that Pi is trying again after an error, so its run goes on until its runner ends.
+    const before = !this.extension ? null : action.kind === "start_work" ? "" : this.rows.get(id)?.item.lastRunAt ?? "";
+    if (!this.store.begin(key, digest, id, before)) return this.repeat(key, digest) ?? { ok: false, error: "10 & 2 is already running that session." };
     return this.tracked(this.launch(action, key, id));
   }
   /** The outcome of an operation key used before, or null for a new one. */
