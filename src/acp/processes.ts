@@ -15,6 +15,10 @@ export function processes(match: Match): Proc[] | null {
   try { return linux(match); } catch { return null; }
 }
 
+let reads = 0;
+/** Before a send's check, where that's quick (Linux): `recentProcesses` lists again, however recent what it has is. */
+export const readAnew = () => { reads++; };
+
 /** What's known of an agent's processes: the last listing that worked, and whether the newest one failed. */
 export type Listed = { procs: Proc[]; failed: boolean };
 
@@ -24,11 +28,11 @@ export type Listed = { procs: Proc[]; failed: boolean };
  * to closed, and says so. They're also listed again as soon as one of those listed has ended.
  */
 export function recentProcesses(list: (match: Match) => Proc[] | null = processes, ttlMs = 10_000, now = Date.now): (match: Match) => Listed {
-  const kept = new Map<Match, Listed & { at: number }>();
+  const kept = new Map<Match, Listed & { at: number; read: number }>();
   return (match) => {
     const last = kept.get(match);
-    if (last && now() - last.at < ttlMs && (process.platform !== "linux" || last.procs.every((p) => pidState(p.pid, null) !== "dead"))) return last;
-    const procs = list(match), next = { at: now(), procs: procs ?? last?.procs ?? [], failed: procs === null };
+    if (last && last.read === reads && now() - last.at < ttlMs && (process.platform !== "linux" || last.procs.every((p) => pidState(p.pid, null) !== "dead"))) return last;
+    const procs = list(match), next = { at: now(), read: reads, procs: procs ?? last?.procs ?? [], failed: procs === null };
     kept.set(match, next);
     return next;
   };
