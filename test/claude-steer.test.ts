@@ -3,7 +3,7 @@
 // work as background sessions. All against synthetic sockets, transcripts and a fake `claude`.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { join, resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
@@ -11,7 +11,7 @@ import { createServer } from "node:net";
 import type { TestContext } from "node:test";
 import { answersFor, goAhead, placeId } from "../src/claude/adapter.ts";
 import { attestedMode, envelope, heldFor, peerKeyFile, peerToken } from "../src/claude/inbox.ts";
-import { inboxPath } from "../src/claude/registry.ts";
+import { inboxPath, procStart } from "../src/claude/registry.ts";
 import { relayHook } from "../src/claude/hooks.ts";
 import type { Action, LaunchProfile } from "../src/contract.ts";
 import { filetime, harness, keyFile, PEER_TOKEN, until } from "./fixtures/claude/helpers.ts";
@@ -190,6 +190,54 @@ test("words sent when the transcript shows Claude asking, before its hook holds 
   await hook;
   assert.deepEqual(JSON.parse(printed).hookSpecificOutput.decision.updatedInput.answers, { "Seconds or milliseconds?": "Milliseconds" });
   assert.deepEqual(sent, [], "never sent as a message");
+});
+
+test("words for a session whose transcript shows Claude asking wait for a hook only where one can come", async (t) => {
+  const questions = [{ question: "Seconds or milliseconds?", multiSelect: false, options: [{ label: "Seconds" }, { label: "Milliseconds" }] }];
+  type H = ReturnType<typeof harness>;
+  const open = (h: H, id: string, sock: string) => { h.registry(id, "waiting", { messagingSocketPath: sock }); };
+  const nothing = () => {};
+  const INBOX = "its inbox", RESUMED = "a run of its own", REFUSED = "nowhere";
+  /** Whose hooks, who has the session (`before` the send, or a pause into it), the pauses of 100 ms, and where the words go. */
+  const cases: { name: string; hooks?: "none" | "another's"; before: (h: H, id: string, sock: string) => void; during?: typeof open; pauses: number; to: string }[] = [
+    { name: "no hooks, open", hooks: "none", before: open, pauses: 0, to: INBOX },
+    { name: "no hooks, closed", hooks: "none", before: nothing, pauses: 0, to: RESUMED },
+    { name: "another connector's hooks, open", hooks: "another's", before: open, pauses: 0, to: INBOX },
+    { name: "another connector's hooks, closed", hooks: "another's", before: nothing, pauses: 0, to: RESUMED },
+    // Closed while it asked, Claude Code leaves the call with no result (2.1.332, 2.1.357): one more look, and no wait.
+    { name: "closed", before: nothing, pauses: 1, to: RESUMED },
+    { name: "killed, its entry left behind", pauses: 1, to: RESUMED, before: (h, id) => {
+      const pid = Number(execFileSync(process.execPath, ["-p", "process.pid"], { encoding: "utf8" }));
+      writeFileSync(join(h.config, "sessions", `${pid}.json`), JSON.stringify({ pid, sessionId: id, cwd: h.cwd, version: "2.1.357", status: "waiting" }));
+    } },
+    // Whatever may still ask is waited for, here until it's answered (after the third pause).
+    { name: "open", before: open, pauses: 3, to: INBOX },
+    { name: "being opened: registered just after the send", before: nothing, during: open, pauses: 3, to: INBOX },
+    { name: "a holder that can't be checked", before: (h, id, sock) => { h.registry(id, "waiting", { procStart: undefined, messagingSocketPath: sock }); }, pauses: 3, to: INBOX },
+    { name: "an entry half written", before: (h) => { writeFileSync(join(h.config, "sessions", `${process.pid}.json`), '{"sessionId":'); }, pauses: 3, to: REFUSED },
+    { name: "Driver's own run", before: (h, id) => { const s = (h.adapter as any).store; s.begin("earlier", "x", id); s.started(id, process.pid, procStart(process.pid, process.platform, (h.adapter as any).images)); }, pauses: 3, to: REFUSED },
+    { name: "a background job not registered yet", before: (h, id) => { mkdirSync(join(h.config, "jobs", id.slice(0, 8)), { recursive: true }); writeFileSync(join(h.config, "jobs", id.slice(0, 8), "state.json"), JSON.stringify({ sessionId: id, state: "working" })); }, pauses: 3, to: RESUMED },
+  ];
+  for (const c of cases) {
+    const h = harness(t, { adapter: { listenHooks: c.hooks !== "none" } }), f = h.completed(undefined, h.cwd, "auto"), sock = ipcPath(h.root, "inbox.sock");
+    f.append({ type: "assistant", uuid: "ask-1", message: { content: [{ type: "tool_use", id: "toolu_ask", name: "AskUserQuestion", input: { questions } }], stop_reason: "tool_use" } });
+    const sent = await inbox(t, sock, (line) => f.append({ type: "queue-operation", operation: "enqueue", content: line.message.content }));
+    if (c.hooks === "another's") { mkdirSync(h.options.stateDir, { recursive: true }); await inbox(t, h.options.hookSocketPath); }
+    await h.adapter.start();
+    c.before(h, f.id, sock);
+    let pauses = 0;
+    const original = globalThis.setTimeout, timer = t.mock.method(globalThis, "setTimeout", ((done: () => void, ms?: number, ...rest: any[]) => {
+      // Only heldSoon's loop pauses for 100 ms here.
+      if (ms === 100 && ++pauses === 1) c.during?.(h, f.id, sock);
+      if (ms === 100 && pauses === 3) f.append({ type: "user", uuid: "answer-1", message: { content: [{ type: "tool_result", tool_use_id: "toolu_ask", content: "Seconds" }] } });
+      return original(done, ms, ...rest);
+    }) as typeof setTimeout);
+    const receipt = await h.adapter.execute({ kind: "follow_up", itemId: f.id, message: "Milliseconds" }, "words").finally(() => timer.mock.restore());
+    assert.equal(pauses, c.pauses, c.name);
+    assert.equal(receipt.ok, c.to !== REFUSED, c.name);
+    assert.equal(sent.filter((l) => l.type === "user").length, c.to === INBOX ? 1 : 0, c.name);
+    assert.equal(existsSync(join(h.config, "calls.jsonl")), c.to === RESUMED, c.name);
+  }
 });
 
 test("a question the hook holds is input, with its options as choices, and a tap with its questionId answers it with that option", async (t) => {
