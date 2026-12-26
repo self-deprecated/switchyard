@@ -8,7 +8,7 @@ import { randomUUID } from "node:crypto";
 import { PiSession } from "../src/pi/session.ts";
 import { MARKER } from "../src/pi/extension.ts";
 import { harness, until } from "./fixtures/pi/helpers.ts";
-import { ago, away, DAY, follows, git, lost, observed, refused, seeded, settle, shown, silent, traced } from "./fixtures/rescan.ts";
+import { acts, ago, away, countsScans, DAY, follows, git, lost, meanwhile, observed, QUIET, quiet, refused, seeded, settle, shown, silent, stillAt, traced } from "./fixtures/rescan.ts";
 
 /** Every session file read, by path. */
 const log: string[] = [];
@@ -47,12 +47,29 @@ test("a read or an event reads only the sessions that changed, and gives what re
   assert.equal(x.did.full, 0); x.same();
 });
 
+test("an action that sends nothing looks at its own session, and one that sends has everything read", async (t) => {
+  const x = await six(t), [one, two, three, four] = x.s as [Session, Session, Session, Session], check = (f: Session) => x.a.check({ kind: "settle", itemId: f.id });
+  // One that's gone, was archived by another process, or can't be seen now is refused as ever.
+  rmSync(two.path); assert.match(await check(two), /isn't visible/); x.same();
+  const beside = x.h.reopen() as any, at = new Date(x.h.clock.now + 60_000).toISOString(); beside.store.apply(three.id, "archive", at); assert.match(await check(three), /isn't visible/); x.same();
+  const projects = x.h.policy.projects; (x.h.policy as any).projects = []; assert.match(await check(one), /isn't visible/); (x.h.policy as any).projects = projects; assert.equal(await check(one), null); x.same();
+  // One whose file can't be seen now, or is empty, by a look at it alone: what that read, and then left, isn't lost on the next.
+  const five = x.s[4]!, whole = readFileSync(five.path, "utf8"); settle(join(x.h.agent, "sessions")); x.a.scan();
+  writeFileSync(five.path, whole.replaceAll(/"cwd":"[^"]*"/g, '"cwd":"/"')); assert.match(await check(five), /isn't visible/); x.same();
+  writeFileSync(five.path, ""); await check(five); x.same(); writeFileSync(five.path, whole); x.look(); x.same();
+  // Or an open one's, which has another file too.
+  const six_ = x.s[5]!, copy = join(x.h.agent, "sessions", `2026_${six_.id}.jsonl`); copyFileSync(six_.path, copy); ago(copy, 120_000); await x.h.live(six_.id, "idle"); x.look(); settle(join(x.h.agent, "sessions")); x.a.scan();
+  writeFileSync(six_.path, ""); assert.equal(await check(six_), null); x.look(); assert.equal(x.a.rows.get(six_.id).session.path, copy); x.same(); rmSync(registry(x.h, six_.id)); x.look();
+  // What another process wrote at the same moment is still seen at the next look, whatever this one wrote since.
+  meanwhile(x.a, () => beside.store.apply(four.id, "settle", at)); assert.deepEqual(await x.a.execute({ kind: "snooze", itemId: one.id, until: at }, "k1"), { ok: true }); x.look(); assert.equal(x.a.rows.get(four.id).item.settled, true); x.same();
+  const ids = [one.id, ...[...x.a.rows.keys()].filter((id) => id !== one.id)]; await countsScans(x.a, ids, () => x.h.clock.now, [{ kind: "follow_up", itemId: one.id, message: "Go on." }, { kind: "stop", itemId: one.id }, { kind: "start_work", placeId: "none", message: "Go.", profile: { name: "n", runtimeMode: "full-access", workspace: "root", interactionMode: "default" } } as any]);
+});
+
 test("a check and an action still read everything", async (t) => {
   const x = await six(t), all = x.s.map((s) => s.path).sort(), one = x.s[0]!;
   const reads = async (go: () => Promise<unknown>) => { log.length = x.did.full = 0; await go(); return [x.did.full, [...new Set(log)].sort()]; };
   assert.deepEqual(await reads(() => x.h.adapter.check({ kind: "follow_up", itemId: one.id, message: "Go on." })), [1, all]);
-  assert.deepEqual(await reads(() => x.h.adapter.execute({ kind: "settle", itemId: one.id }, "k1")), [3, all]);
-  assert.equal(x.a.rows.get(one.id).item.settled, true);
+  assert.deepEqual(await reads(() => x.h.adapter.execute({ kind: "stop", itemId: one.id }, "k1")), [1, all]);
 });
 
 test("reads within a second use the last look, and one after it looks again", async (t) => {
@@ -126,7 +143,7 @@ test("what no session's file tells is seen at the next look", async (t) => {
 test("a folder that couldn't be read, or changed as it was, has the next look read everything", async (t) => {
   const x = await six(t), dir = dirname(x.s[0]!.path);
   // Made within the same second as the scan before it, where the system keeps whole seconds.
-  const second = new Date(Math.floor(Date.now() / 1000) * 1000); utimesSync(dir, second, second); x.a.scan();
+  const second = new Date(Math.floor(Date.now() / 1000) * 1000); stillAt(t, second); utimesSync(dir, second, second); x.a.scan();
   const next = x.h.completed(); utimesSync(dir, second, second); assert.deepEqual(x.look().heard, [{ ids: [next.id], urgent: false }]); x.same();
   settle(join(x.h.agent, "sessions")); x.a.scan(); x.did.full = 0; x.look(); assert.equal(x.did.full, 0);
   const real = x.a.sessionFiles.bind(x.a); x.a.sessionFiles = () => ({ ...real(), complete: false }); x.a.scan(); x.a.sessionFiles = real;
@@ -179,11 +196,15 @@ test("after any changes, all of their events lost, a look leaves nothing for a s
     socket: `\\\\.\\pipe\\10and2-pi-${f.id}`, updatedAt: at(), ...more }));
   const now = (f: Session) => utimesSync(f.path, h.clock.now / 1000, h.clock.now / 1000);
   const write = () => { const f = there(); f.user(`p${++k}`); f.assistant(`r${k}`); now(f); };
+  // Whether a file was written over in place as another's (`again`), which Pi never does and only a look at every file tells
+  // (adapter.ts `refresh`). Until that look, which sees each file's size and time and so misses none, no session is acted on.
+  let inPlace = false; const look = x.a.look.bind(x.a); x.a.look = () => { look(); inPlace = false; };
   await lost(t, x, r, {
+    ...Object.fromEntries(QUIET.map((kind) => [kind, async () => { if (inPlace) return; const id = x.a.rows.size && r.rnd() < 0.8 ? r.pick([...x.a.rows.keys()] as string[]) : there().id; await acts(x.a, quiet(kind, id, h.clock.now) as any, `act-${++k}`, x.heard, r.rnd, `${kind} (RESCAN_SEED=${r.seed})`); }])),
     ...Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`write ${i}`, write])),
     name: () => there().add({ type: "session_info", name: `Name ${++k}` }), "mid-turn": () => there().assistant("Looking.", "toolUse"), failed: () => there().assistant("", "error"), branch: () => there().add({ type: "branch_summary" }, null),
     corrupt: () => appendFileSync(there().path, "{half a line"), "line end": () => appendFileSync(there().path, "\n"), empty: () => writeFileSync(there().path, ""),
-    again: () => { const f = there(), to = there(); if (f.path !== to.path) writeFileSync(f.path, readFileSync(to.path)); }, "same size": () => { const f = there(), text = readFileSync(f.path, "utf8"), y = String(++k % 10); writeFileSync(f.path, text.replaceAll(/answer./g, `answer${y}`)); ago(f.path, k); },
+    again: () => { const f = there(), to = there(); if (f.path !== to.path) { writeFileSync(f.path, readFileSync(to.path)); inPlace = true; } }, "same size": () => { const f = there(), text = readFileSync(f.path, "utf8"), y = String(++k % 10); writeFileSync(f.path, text.replaceAll(/answer./g, `answer${y}`)); ago(f.path, k); },
     replace: () => { const f = there(); copyFileSync(there().path, f.path + ".new"); renameSync(f.path + ".new", f.path); }, moved: () => { const f = there(), text = readFileSync(f.path, "utf8"); writeFileSync(f.path, text.replaceAll(/"cwd":"[^"]*"/g, `"cwd":${JSON.stringify(r.pick([...cwds, hidden])).replaceAll("$", "$$$$")}`)); },
     remove: () => rmSync(there().path), create: () => { files.push(h.completed(undefined, r.pick(cwds))); }, "create hidden": () => { files.push(h.completed(undefined, hidden)); }, flat: () => { files.push(h.session(undefined, h.cwd, true)); }, other: () => writeFileSync(join(sessions, `notes-${++k}.jsonl`), "not json\n"),
     copy: () => { const f = there(), to = join(sessions, `2026_${f.id}.jsonl`); if (!existsSync(to)) { copyFileSync(f.path, to); files.push({ ...f, path: to }); } },

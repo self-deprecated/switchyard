@@ -11,7 +11,7 @@ import { allows, answers, registeredPlaces, steers, visible, withinCeiling } fro
 import type { Policy, ProjectCheck } from "../policy.ts";
 import type { ThreadDocContext } from "../documents.ts";
 import { addWorktree, changedAt, firstAsk, folderOf, gitRoot, isThere, lastActive, listedAt, seenFolders, whenEnded, type Held } from "../work.ts";
-import { Store } from "../claude/store.ts";
+import { isOverlay, Store } from "../claude/store.ts";
 import { pidState, procStart } from "../claude/registry.ts";
 import { answersFor } from "../claude/adapter.ts";
 import { ended } from "../command.ts";
@@ -177,13 +177,29 @@ export class PiAdapter implements Adapter {
    * Something may have changed: whatever has, wherever the event came from. An event only says to look, never what
    * changed, since systems word them differently, leave names out, and lose some.
    */
-  private look() {
-    try { if (this.refresh()) return; } catch { /* The full scan below reads it all again, and says what still fails. */ }
-    this.scan();
+  private look() { if (!this.short()) this.scan(); }
+  /** `refresh`, where one that fails leaves it to a full scan, which reads it all again and says what still fails. */
+  private short(only?: string): boolean { try { return this.refresh(only); } catch { return false; } }
+  /**
+   * Before an action that sends nothing (`isOverlay`): what a full scan would say of its session, from a look at that one,
+   * or at everything when it isn't listed or more than it has changed. The others are looked at once after, however many
+   * actions come in a row.
+   */
+  private lookAt(id: string) {
+    if (!this.rows.has(id) || !this.short(id)) this.look();
+    this.schedule();
+  }
+  /** Just after such an action was written: its session's row and notice, as a full scan would have them. */
+  private written(id: string) {
+    const seen = seenFolders(this.opts.policy), row = this.rowOf(id, this.copies.get(id)!, this.rows.get(id)!.live, this.cutoff(), seen);
+    if (row) this.rows.set(id, row); else { this.rows.delete(id); this.refreshPlaces(seen); }
+    this.announce(row ? new Map([[id, row]]) : new Map(), row ? [] : [id]);
   }
 
   /** What decided which files the last full scan read, besides the files (`holders`); null for the next look to be a full scan. */
   private held: string | null = null;
+  /** Driver's own records as the rows were last made from them (`Store.version`). */
+  private records = "";
   /** When the sessions folder and each folder in it last had a file made, moved or deleted, as the last full scan saw it. */
   private folders = new Map<string, number | undefined>();
   /** Session files the last full scan left out as too old. */
@@ -191,11 +207,11 @@ export class PiAdapter implements Adapter {
   /** What the last full scan wanted watched. */
   private wanted = new Set<string>();
   /** Who has which session open, dropping Driver's runs that have ended; `held` differs once a scan could read other files. */
-  private holders(): { live: Map<string, Live>; held: string } {
+  private holders(): { live: Map<string, Live>; held: string; records: string } {
     const live = readRegistry(this.agentDir, this.opts.platform);
     for (const run of this.store.runs()) if (run.pid && pidState(run.pid, run.procStart) === "dead") this.store.ended(run.sessionId, run.pid);
     this.extension = (() => { try { return readFileSync(installedPath(this.agentDir), "utf8").startsWith(MARKER); } catch { return false; } })();
-    return { live, held: JSON.stringify([this.opts.policy.pi, [...live.values()].map((l) => [l.sessionId, l.sessionFile]), this.store.version()]) };
+    return { live, held: JSON.stringify([this.opts.policy.pi, [...live.values()].map((l) => [l.sessionId, l.sessionFile])]), records: this.store.version() };
   }
   private cutoff() { return this.now() - (this.opts.days ?? 14) * 86_400_000; }
   /** Whether a file last written then is left out: nobody has its session open, and Driver isn't running it. */
@@ -232,7 +248,7 @@ export class PiAdapter implements Adapter {
   private scan(): void {
     if (this.closed) return;
     this.scannedAt = Date.now(); this.held = null;
-    const { live, held } = this.holders(), { files, folders, complete } = this.sessionFiles();
+    const { live, held, records } = this.holders(), { files, folders, complete } = this.sessionFiles();
     const cutoff = this.cutoff(), tooOld = this.tooOld(live, cutoff);
     const only = this.wide ? undefined : this.opts.only;
     const paths = new Set<string>(), old: string[] = [];
@@ -279,7 +295,7 @@ export class PiAdapter implements Adapter {
     this.rows = next; this.copies = copies; this.folders = folders; this.old = old;
     this.wanted = new Set([this.agentDir, join(this.agentDir, "10and2"), this.sessionsDir, ...folders.keys()]);
     // A folder or file that couldn't be looked at leaves nothing to compare the next look with.
-    this.held = whole ? held : null;
+    this.held = whole ? held : null; this.records = records;
     this.refreshPlaces(seen);
     this.announce(next, [...this.keys.keys()].filter((id) => !next.has(id)));
   }
@@ -288,33 +304,36 @@ export class PiAdapter implements Adapter {
    * and every file event of a running one looks. It compares everything a full scan goes by with what the last one saw
    * or was read since: each file's size and time, the old ones' too, each folder of them, who has what open, Driver's own
    * records, and for every row its folder, snooze and age. False when more than what's in the listed sessions has
-   * changed: a full scan does it all then.
+   * changed: a full scan does it all then. `only`: of files and rows, just that listed session's, which is right as far as
+   * it goes, but for a file that was another session's and has been written over in place as this one's, which Pi never does.
    */
-  private refresh(): boolean {
+  private refresh(only?: string): boolean {
     if (this.closed || this.held === null) return false;
-    const at = Date.now(), { live, held } = this.holders();
-    if (held !== this.held) return false;
+    const at = Date.now(), { live, held, records } = this.holders();
+    if (held !== this.held || records !== this.records) return false;
     // A file made, moved, deleted or replaced changes its folder.
     for (const [folder, was] of this.folders) if (changedAt(folder) !== was) return false;
     const cutoff = this.cutoff(), tooOld = this.tooOld(live, cutoff), written = new Set<string>();
-    for (const path of this.old) if (!tooOld(statSync(path).mtimeMs, path)) return false;
+    for (const path of this.old) if ((only === undefined || path.includes(only)) && !tooOld(statSync(path).mtimeMs, path)) return false;
     // An open session's file can be in a folder not looked at, so it's always read: only what's new in it.
     const open = new Set([...live.values()].flatMap((l) => l.sessionFile ?? []));
-    for (const [path, reader] of this.readers) {
+    for (const reader of only === undefined ? this.readers.values() : this.copies.get(only)!) {
+      const { path } = reader;
       if (!open.has(path)) {
         // As the reader takes them: without bigints, Node rounds a file's time to another millisecond.
         const st = statSync(path, { bigint: true });
         if (tooOld(Number(st.mtimeMs), path)) return false;
         if (Number(st.size) === reader.offset && st.mtime.toISOString() === reader.mtime) continue;
       }
-      const { id } = reader; reader.read();
+      // What's read here isn't new to the next look: unless this one makes the rows from it, that one is a full scan.
+      const { id } = reader; this.held = null; reader.read();
       if (reader.id !== id) return false;
       if (id) written.add(id);
     }
     // One that wasn't there, or that Driver couldn't see, can be read now.
     for (const path of open) if (!this.readers.has(path) && existsSync(path) && this.open(path)) return false;
     const next = new Map<string, Row>(), seen = seenFolders(this.opts.policy);
-    for (const [id, sessions] of this.copies) {
+    for (const [id, sessions] of only === undefined ? this.copies : [[only, this.copies.get(only)!] as const]) {
       const row = this.rows.get(id), l = live.get(id) ?? null;
       // The same as it was: nothing written, not open, its folder still there and its project's, not woken, not too old.
       if (row && !l && !written.has(id) && seen(row.cwd)?.group === row.item.group && !(row.item.snoozedUntil && Date.parse(row.item.snoozedUntil) <= this.now())
@@ -324,8 +343,8 @@ export class PiAdapter implements Adapter {
       if (now) next.set(id, now);
     }
     for (const [id, row] of next) this.rows.set(id, row);
-    this.scannedAt = at;
-    this.refreshPlaces(seen);
+    this.held = held;
+    if (only === undefined) { this.scannedAt = at; this.refreshPlaces(seen); }
     this.announce(next);
     return true;
   }
@@ -480,7 +499,7 @@ export class PiAdapter implements Adapter {
   async check(action: Action): Promise<string | null> { return this.preflight(action); }
   private preflight(action: Action): string | null {
     if (this.closed || this.closing || !this.loaded) return "Pi sessions aren't loaded right now.";
-    this.scan();
+    if (isOverlay(action)) this.lookAt(action.itemId); else this.scan();
     const policy = this.opts.policy;
     if (!policy.pi) return "Pi sessions are disabled on this machine.";
     if (!allows(policy, action.kind, "pi")) return "This machine's local policy doesn't allow that action.";
@@ -556,11 +575,10 @@ export class PiAdapter implements Adapter {
     // follows uses this same scan.
     const changed = this.preflight(action);
     if (changed) return { ok: false, error: changed };
-    if (action.kind !== "follow_up" && action.kind !== "start_work" && action.kind !== "stop") {
-      const receipt = this.store.completeOverlay(key, digest, action.itemId, action.kind,
-        new Date(this.now()).toISOString(), action.kind === "snooze" ? action.until : undefined);
+    if (isOverlay(action)) {
+      const { receipt, version } = this.store.overlaid(this.records, key, digest, action, this.now());
       if (!receipt) return this.execute(action, key);
-      this.scan(); return receipt;
+      this.records = version; this.written(action.itemId); return receipt;
     }
     if (action.kind === "stop") return this.tracked(this.stopSession(action.itemId, key, digest));
     if (action.kind === "follow_up") {
