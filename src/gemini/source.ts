@@ -7,12 +7,12 @@
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve, sep } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import type { RuntimeMode } from "../policy.ts";
 import type { Found, Source, Which } from "../acp/adapter.ts";
 import type { Settings } from "../acp/turn.ts";
 import { recentProcesses, type Listed } from "../acp/processes.ts";
-import { stampOf, unchanged, type Stamp } from "../work.ts";
+import { changedAt, listedAt, statOf, stampOf, unchanged, type Stamp } from "../work.ts";
 import { GeminiSession } from "./session.ts";
 
 /** Gemini's own folder: `$GEMINI_CLI_HOME/.gemini`, else `~/.gemini`. */
@@ -39,6 +39,8 @@ export class GeminiSource implements Source {
   private readonly readers = new Map<string, GeminiSession>();
   /** What each file gave when `sessions` last read it, and its size and time then. */
   private readonly last = new Map<string, { stamp: Stamp; root: string; found: Found | null }>();
+  /** When the projects' folder and each one's sessions last had a file made, moved or deleted, as `sessions` last saw it; null when not every file could be read. */
+  private folders: Map<string, number | undefined> | null = null;
   private readonly roots = new Map<string, string>();
   /** No file named for `only` held it: every file is read, as without it. */
   private wide = false;
@@ -88,13 +90,14 @@ export class GeminiSource implements Source {
   }
 
   sessions(sinceMs: number, also: Set<string>, { look, only }: Which = {}): Found[] {
-    const out = new Map<string, Found>(), seen = new Set<string>();
-    let folders: string[] = [];
-    try { folders = readdirSync(this.tmp); } catch { return []; }
+    const out = new Map<string, Found>(), seen = new Set<string>(), times = new Map<string, number | undefined>();
+    let folders: string[] = [], whole = true;
+    if (!only) this.folders = null;
+    try { times.set(this.tmp, listedAt(this.tmp)); folders = readdirSync(this.tmp); } catch { return []; }
     for (const folder of folders) {
       const chats = join(this.tmp, folder, "chats");
       let files: string[];
-      try { files = readdirSync(chats).filter((f) => /^session-.*\.jsonl?$/.test(f)); } catch { continue; }
+      try { times.set(chats, listedAt(chats)); files = readdirSync(chats).filter((f) => /^session-.*\.jsonl?$/.test(f)); } catch { continue; }
       const root = this.rootOf(folder);
       if (!root) continue;
       for (const f of files) {
@@ -112,7 +115,7 @@ export class GeminiSource implements Source {
         } catch { continue; }
         seen.add(path);
         const was = this.last.get(path), same = look && was?.root === root && unchanged(was.stamp, stamp), found = same ? was!.found : this.read(path, root);
-        if (!same && !only) { if (this.readers.get(path)!.whole) this.last.set(path, { stamp, root, found }); else this.last.delete(path); }
+        if (!same && !only) { if (this.readers.get(path)!.whole) this.last.set(path, { stamp, root, found }); else { this.last.delete(path); whole = false; } }
         if (found && (!out.has(found.id) || out.get(found.id)!.mtimeMs < found.mtimeMs)) out.set(found.id, found);
       }
     }
@@ -120,7 +123,30 @@ export class GeminiSource implements Source {
     if (only) return [...out.values()];
     // Deleted, or too old to list by now: read again from the start if it's ever needed.
     for (const path of this.readers.keys()) if (!seen.has(path)) { this.readers.delete(path); this.last.delete(path); }
+    if (whole) this.folders = times;
     return [...out.values()];
+  }
+  /**
+   * From the files that were this session's, once no other was made, moved or deleted. One that was another's and has been
+   * written over in place as this one's, which Gemini never does, waits for the next look at them all.
+   */
+  again(f: Found, sinceMs: number, also: Set<string>): Found | null {
+    if (!this.folders) return null;
+    for (const [folder, at] of this.folders) if (changedAt(folder) !== at) return null;
+    let newest: Found | null = null;
+    for (const [path, was] of this.last) {
+      // By what it was last read as, listed or not.
+      if (this.readers.get(path)?.id !== f.id) continue;
+      const st = statOf(path), stamp = stampOf(st);
+      if (!st || (st.mtimeMs < sinceMs && !also.has(f.id)) || this.rootOf(basename(dirname(dirname(path)))) !== was.root) return null;
+      const found = unchanged(was.stamp, stamp) ? was.found : this.read(path, was.root);
+      if (found?.id !== f.id || !this.readers.get(path)?.whole) return null;
+      if (found !== was.found) this.last.set(path, { stamp, root: was.root, found });
+      // Of two of the same time, the folders' order says which, as `sessions` reads them.
+      if (newest?.mtimeMs === found.mtimeMs) return null;
+      if (!newest || newest.mtimeMs < found.mtimeMs) newest = found;
+    }
+    return newest;
   }
 
   find(id: string, purpose?: "setup"): Found | null {
