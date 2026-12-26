@@ -111,7 +111,10 @@ async function withFolders(found: Row[]): Promise<Proc[]> {
   if (!found.length) return [];
   const cwds = parseLsofCwd(await output("lsof", ["-a", "-p", found.map((p) => p.pid).join(","), "-d", "cwd", "-Fpn"], { timeout: 3000, env: darwinEnv() })
     .catch((e) => String(e.stdout ?? "")));
-  return found.map((p) => ({ ...p, cwd: cwds.get(p.pid) ?? null }));
+  // One with no folder counts for them all, so only one that's still there: not one that ended since ps had it, nor another
+  // account's, whose sessions aren't this user's (as on Linux).
+  const ours = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  return found.flatMap((p) => { const cwd = cwds.get(p.pid) ?? null; return cwd !== null || ours(p.pid) ? [{ ...p, cwd }] : []; });
 }
 
 async function powershell(): Promise<Row[]> {
