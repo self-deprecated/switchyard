@@ -345,3 +345,45 @@ test("processes that share the cache, one killed as it saves, all end right", as
   assert.equal((await once(t, h, list)).parsed, 0);
   await same(t, h);
 });
+
+test("a transcript rewritten in place, longer, at any step is right after a restart, as is one that grew past half a line", async (t) => {
+  const h = setup(t), T3 = "<t3_code_orchestration> x", steps = 6;
+  let n = 0;
+  const line = (words: string, record: object = {}) => JSON.stringify({ type: "assistant", version: "2.1.310", cwd: h.cwd, timestamp: new Date(at += 1000).toISOString(), uuid: `u${++n}`, message: { content: [{ type: "text", text: `${words} ${n}` }], stop_reason: "end_turn" }, ...record }) + "\n";
+  const turn = () => line("", { type: "user", promptSource: "typed", promptId: `p${n}`, message: { content: `ask ${n}` } }) + line("OLD");
+  // What each starts with, and what it ends in at every look: nothing, half a line, or half of one longer than a block.
+  const starts: Record<string, () => string> = { empty: () => "", "a turn": turn, "T3's": () => line("", { type: "user", isMeta: true, message: { content: T3 } }) + turn(), big: () => turn() + line("x".repeat(100_000)) };
+  const ends: Record<string, () => string> = { "whole lines": () => "", "half a line": () => line("OLD"), "a long half line": () => line("OLD " + "y".repeat(12_000)) };
+  // How it's rewritten: `first` is what the first start read, `now` what's there, `half` the line it ends in the start of.
+  type Was = { first: string; now: string; half: string };
+  const ways: Record<string, (was: Was) => string> = {
+    grown: ({ now, half }) => now + (half ? half.slice(half.length / 2) : "") + turn(),
+    "all of it": ({ now }) => { let text = turn(); while (text.length <= now.length) text += line("NEW " + "z".repeat(now.length / 4)); return text + turn(); },
+    "made T3's": ({ now }) => line("", { type: "user", isMeta: true, message: { content: T3 + "z".repeat(now.length) } }) + turn(),
+    "after its first part": ({ first, now }) => first.slice(0, first.lastIndexOf("\n") + 1) + line("NEW " + "z".repeat(now.length)) + turn(),
+    "but for its half line": ({ now, half }) => now.replace(/OLD \d/g, (w) => w.replace("OLD", "NEW")) + (half ? half.slice(half.length / 2) : "") + turn(),
+  };
+  const files = Object.entries(starts).flatMap(([s, start]) => Object.entries(ends).flatMap(([e, end]) => Object.entries(ways).flatMap(([w, way]) =>
+    Array.from({ length: steps }, (_, step) => { const f = h.transcript(), half = end(), first = start() + half.slice(0, half.length / 2); writeFileSync(f.path, first); return { name: `${s}, ${e}, ${w}, at step ${step}`, f, end, way, step, was: { first, now: first, half } }; }))));
+  /** What one process and the next do; before each, every transcript grows, and those whose step it is are rewritten. */
+  const change = (step: number) => { for (const { f, end, way, step: when, was } of files) {
+    if (step === when) { was.now = way(was); was.half = ""; } else if (step < when) { was.now = ways.grown!(was); was.half = end(); was.now += was.half.slice(0, was.half.length / 2); } else was.now += turn();
+    writeFileSync(f.path, was.now);
+  } };
+  const names = new Map<string, string>(files.map((x) => [x.f.id, x.name]));
+  const said = async (a: ClaudeAdapter) => new Map(await Promise.all((await a.list()).map(async (i) => [names.get(i.id)!, JSON.stringify([i, a.personWrites(i.id), await a.report(i.id), await a.replies(i.id)])] as const)));
+  const right = async (a: ClaudeAdapter, when: string) => {
+    const { value: want } = await once(t, h, said, { stateDir: join(h.root, randomUUID()), readCacheMs: 1e9 }), got = await said(a);
+    assert.deepEqual([...names.values()].filter((name) => got.get(name) !== want.get(name)), [], when);
+  };
+  const host = async (first: number, start: string) => {
+    const a = new ClaudeAdapter({ ...h.options, readCacheMs: 1e9 }) as any; await a.start();
+    if (start) await right(a, start);
+    change(first); a.scan();
+    // As when it has grown enough to be saved while the host runs.
+    change(first + 1); a.scan(); for (const r of a.readers.values()) a.cache.save(r, () => a.ruledOut(r, r.path), true);
+    change(first + 2); await a.close();
+  };
+  await host(0, ""); await host(3, "the second start");
+  await once(t, h, (a) => right(a, "the third start"), { readCacheMs: 1e9 });
+});
