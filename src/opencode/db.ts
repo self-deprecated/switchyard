@@ -75,18 +75,35 @@ export function withDb<T>(path: string, read: (db: DatabaseSync) => T): T {
   try { db.exec("PRAGMA busy_timeout=2000"); return read(db); } finally { db.close(); }
 }
 
-/** Top-level, unarchived sessions changed since `since`, plus any in `also` (ones a process says it's running). With `only`, that one at most. */
-export function sessions(db: DatabaseSync, since: number, also: string[] = [], only: string | null = null): SessionRow[] {
+/** Top-level, unarchived sessions changed since `since`, plus any in `also` (ones a process says it's running). With `only`, those at most: each one's newest message and part take reading every row it has. */
+export function sessions(db: DatabaseSync, since: number, also: string[] = [], only: string[] | null = null): SessionRow[] {
   const rows = db.prepare(`SELECT s.id, s.project_id, s.directory, s.title, s.agent, s.permission, s.time_created, s.time_updated, s.version,
       (SELECT max(time_updated) FROM message m WHERE m.session_id = s.id) AS m, (SELECT max(time_updated) FROM part p WHERE p.session_id = s.id) AS p
     FROM session s WHERE s.parent_id IS NULL AND s.time_archived IS NULL AND (s.time_updated >= ? OR s.id IN (SELECT value FROM json_each(?)))
-      AND (? IS NULL OR s.id = ?) ORDER BY s.time_updated DESC`).all(since, JSON.stringify(also), only, only) as any[];
+      AND (? OR s.id IN (SELECT value FROM json_each(?))) ORDER BY s.time_updated DESC`).all(since, JSON.stringify(also), only ? 0 : 1, JSON.stringify(only ?? [])) as any[];
   return rows.map((r) => {
     const permission = json(r.permission);
     return { id: r.id, projectId: r.project_id, directory: fromStorage(r.directory), title: r.title ?? "", agent: r.agent ?? null,
       permission: isRules(permission) ? permission : null, createdAt: r.time_created, updatedAt: r.time_updated, version: r.version ?? "",
       signature: `${r.time_updated}:${r.m ?? 0}:${r.p ?? 0}` };
   });
+}
+
+/** The newest row put in each table, to tell the ones put in after it. Null when its rows have no numbers. */
+export type Last = Record<"message" | "part", { row: number; id: string } | null>;
+export function lastRows(db: DatabaseSync): Last | null {
+  const last = (table: string) => (db.prepare(`SELECT rowid AS row, id FROM ${table} ORDER BY rowid DESC LIMIT 1`).get() as { row: number; id: string } | undefined) ?? null;
+  try { return { message: last("message"), part: last("part") }; } catch { return null; }
+}
+/** The sessions given messages or parts after `last`; null when that can't be told (it's gone, or another database is there now). */
+export function writtenAfter(db: DatabaseSync, last: Last): string[] | null {
+  const ids = new Set<string>();
+  for (const table of ["message", "part"] as const) {
+    const l = last[table];
+    if (!l || (db.prepare(`SELECT id FROM ${table} WHERE rowid = ?`).get(l.row) as { id: string } | undefined)?.id !== l.id) return null;
+    for (const r of db.prepare(`SELECT session_id AS id FROM ${table} WHERE rowid > ?`).all(l.row) as { id: string }[]) ids.add(r.id);
+  }
+  return [...ids];
 }
 
 /**

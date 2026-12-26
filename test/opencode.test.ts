@@ -129,7 +129,7 @@ test("a change made before a new watch is live shows with no event, by one more 
   Object.defineProperty(process, "platform", { ...platform, value: "darwin" }); t.after(() => { Object.defineProperty(process, "platform", platform); });
   const { adapter, db, cwd, data } = harness(t), wal = db.path + "-wal", seen = new Set<string>();
   const once = (adapter as any).scanOnce; let scans = 0;
-  (adapter as any).scanOnce = async (ask: boolean) => { scans++; await once.call(adapter, ask); listeners.get(data)?.("change", "opencode.db-shm"); };
+  (adapter as any).scanOnce = async (...how: unknown[]) => { scans++; await once.call(adapter, ...how); listeners.get(data)?.("change", "opencode.db-shm"); };
   adapter.watch((ids) => { for (const id of ids) seen.add(id); });
   await adapter.start();
   assert.ok(listeners.has(wal) && listeners.has(data));
@@ -942,7 +942,7 @@ test("a `ps` that ended while this process was frozen past its timeout is still 
   process.env.PATH = `${bin}:${path}`;
   const found = processes();
   setTimeout(() => freeze(3200), 25);
-  assert.deepEqual((await found).map((p) => p.pid), [process.ppid]);
+  assert.deepEqual((await found)?.map((p) => p.pid), [process.ppid]);
 });
 
 /** Makes a fake OpenCode hang: what it's asked from now on is kept in `open`, unanswered, until `resume`; `lost` leaves those unanswered for good. */
@@ -1072,12 +1072,109 @@ test("a terminal on a port that answers nothing is asked for its health once, an
   t.after(async () => { process.env.PATH = path; await adapter.close(); await fake.close(); });
   await adapter.start();
   for (let i = 0; i < 5; i++) assert.equal((await adapter.list()).length, 1);
+  await until(() => held.open.length === 2);
   assert.deepEqual(held.open.map(([req]) => req.url), ["/global/health", "/global/health"], "once, and the question left open");
   assert.match((await adapter.check(follow(mine, "x"))) ?? "", /can't reach/);
   held.resume();
   await until(() => !adapter.refusals()[mine]);
   assert.deepEqual(await adapter.execute(follow(mine, "Go on"), "k"), { ok: true });
   assert.equal(fake.writes().length, 1);
+});
+
+/** Which sessions each scan reads the messages and parts of, from here on: "all", or their ids. */
+function countReads(t: TestContext) {
+  const all = StatementSync.prototype.all, reads: (string[] | "all")[] = [];
+  t.mock.method(StatementSync.prototype, "all", function (this: any, ...args: any[]) {
+    if (/AS p\s+FROM session s/.test(this.sourceSQL)) reads.push(args[2] ? "all" : JSON.parse(args[3]));
+    return (all as any).apply(this, args);
+  });
+  return reads;
+}
+
+test("a report reads its own session's rows and no other's, and sees any edit or deletion there", async (t) => {
+  const h = harness(t), at = Date.now() - 3600_000;
+  const ids = [1, 2, 3].map((n) => h.db.finished(h.cwd, `Ask ${n}`, `Reply ${n}`, { title: `S${n}`, at: at - n }));
+  await h.adapter.start();
+  assert.equal((await h.adapter.list()).length, 3);
+  const reads = countReads(t), id = ids[1]!;
+  assert.equal((await h.adapter.report(id)).text, "Reply 2");
+  // As a program can through OpenCode's server: an old part edited in place, moving no time of the session's.
+  h.db.db.prepare(`UPDATE part SET data = json_set(data, '$.text', 'Edited'), time_updated = ? WHERE session_id = ? AND data LIKE '%Reply 2%'`).run(Date.now(), id);
+  assert.equal((await h.adapter.report(id)).text, "Edited");
+  assert.equal((await h.adapter.replies(id))[0]!.text, "Edited");
+  h.db.db.prepare("DELETE FROM part WHERE session_id = ?").run(id); h.db.db.prepare("DELETE FROM message WHERE session_id = ?").run(id);
+  assert.equal(await h.adapter.firstAsk(id), null);
+  assert.ok(reads.length >= 4 && reads.every((l) => l !== "all" && l.length === 1 && l[0] === id), JSON.stringify(reads));
+  h.db.db.prepare("UPDATE session SET time_archived = 1 WHERE id = ?").run(id);
+  await assert.rejects(h.adapter.report(id), /isn't visible/);
+  assert.equal((await h.adapter.list()).length, 2);
+  assert.equal(reads.at(-1), "all", "a list reads them all");
+});
+
+test("while OpenCode writes, all sessions are read every 3 s and only those with new rows in between; whatever that leaves out is told within 3 s, and there it ends", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  const h = harness(t), adapter = h.adapter as any, old = Date.now() - 3 * 3600_000;
+  const [a, b, c] = [1, 2, 3].map((n) => h.db.finished(h.cwd, `Ask ${n}`, `Reply ${n}`, { title: `S${n}`, at: old - n * 1000 })) as [string, string, string];
+  t.mock.method(adapter, "watchPaths", () => {});
+  await h.adapter.start();
+  const told: string[] = [], reads = countReads(t);
+  h.adapter.watch((ids) => { told.push(...ids); });
+  const pass = async (ms: number) => { t.mock.timers.tick(ms); while (adapter.scanning) await adapter.scanning; };
+  /** A file event, looked into 250 ms later. */
+  const event = () => { adapter.schedule(); return pass(250); };
+  h.db.user(a, "More", { at: Date.now() });
+  await event(); assert.deepEqual([reads.splice(0), told.splice(0)], [[[a]], [a]]);
+  // Edited in place, or renamed: no new row, so nothing yet, though the one with new rows is still read each time.
+  h.db.db.prepare("UPDATE part SET data = json_set(data, '$.text', 'Edited'), time_updated = ? WHERE session_id = ? AND data LIKE '%Reply 2%'").run(Date.now(), b);
+  h.db.db.prepare("UPDATE session SET title = 'Renamed' WHERE id = ?").run(c);
+  await event(); await event(); assert.deepEqual([reads.splice(0), told.splice(0)], [[[a], [a]], []]);
+  await pass(2249); assert.equal(reads.length, 0);
+  await pass(1); assert.deepEqual([reads.splice(0), told.splice(0).sort()], [["all"], [b, c].sort()], "3 s after the last whole one");
+  await pass(29_000); assert.equal(reads.length, 0, "and there it ends");
+  // An event a while later reads them all itself. One a list has already seen to brings no more.
+  await event(); assert.deepEqual(reads.splice(0), ["all"]);
+  await event(); await pass(10); await h.adapter.list(); assert.equal(reads.splice(0).at(-1), "all");
+  await pass(10_000); assert.equal(reads.length, 0);
+  // Written to without a pause, 4 times a second for 21 s.
+  for (let i = 0; i < 84; i++) await event();
+  assert.equal(reads.filter((r) => r === "all").length, 7);
+  assert.ok(reads.length <= 84 + 7, "one read a look, and the whole ones that fell due");
+  // Who's running what has changed, or the newest row seen is gone (a restored database): it may be any session.
+  await pass(10_000); await event(); const fake = await h.tui(); fake.state.status = { [b]: { type: "busy" } };
+  reads.length = 0; await event(); assert.deepEqual(reads.splice(0), ["all"]);
+  h.db.db.prepare("DELETE FROM part WHERE rowid = (SELECT max(rowid) FROM part)").run();
+  await event(); assert.deepEqual(reads, ["all"]);
+});
+
+test("tables without row numbers, as another OpenCode could make them, are read whole each time", async (t) => {
+  const h = harness(t), id = h.db.finished(h.cwd);
+  const made = h.db.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'part'").get() as { sql: string };
+  h.db.db.exec(`ALTER TABLE part RENAME TO was; ${made.sql} WITHOUT ROWID; INSERT INTO part SELECT * FROM was; DROP TABLE was`);
+  await h.adapter.start();
+  const looks = countReads(t);
+  assert.equal((await h.adapter.list()).length, 1); assert.equal((await h.adapter.report(id)).text, "Added the lap counter.");
+  h.db.user(id, "Another"); await (h.adapter as any).look();
+  assert.equal((await h.adapter.list())[0]!.status, "idle");
+  assert.ok(looks.length >= 4 && looks.every((l) => l === "all"));
+});
+
+test("reads share a listing of processes for 10 s; a check before a send takes its own, a terminal closed since is gone at once, and a listing that fails isn't kept", { skip: WINDOWS && "no ps there" }, async (t) => {
+  const h = harness(t), bin = join(h.root, "bin"), calls = join(h.root, "calls"), path = process.env.PATH, id = h.db.finished(h.cwd);
+  const terminal = spawn(NODE, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" }); t.after(() => { terminal.kill("SIGKILL"); });
+  mkdirSync(bin); writeFileSync(calls, "");
+  const ps = (does: string) => { writeFileSync(join(bin, "ps"), `#!/bin/sh\necho x >> "${calls}"\n${does}\n`); chmodSync(join(bin, "ps"), 0o755); };
+  const count = () => readFileSync(calls, "utf8").length / 2, shown = `echo "${terminal.pid} opencode ${h.cwd}"`;
+  ps("exit 1"); process.env.PATH = `${bin}:${path}`;
+  const adapter = new OpenCodeAdapter({ ...h.options, scanProcesses: true });
+  t.after(async () => { process.env.PATH = path; await adapter.close(); });
+  await adapter.start(); await adapter.list(); assert.equal(count(), 2, "one that failed is asked again");
+  ps(shown);
+  for (let i = 0; i < 4; i++) { await adapter.list(); await adapter.report(id); }
+  assert.equal(count(), 3);
+  assert.match(adapter.refusals()[id]!.follow_up!, /can't reach/);
+  assert.match((await adapter.check(follow(id, "x"))) ?? "", /can't reach/); assert.equal(count(), 4);
+  terminal.kill("SIGKILL"); await new Promise((r) => terminal.once("exit", r));
+  await adapter.list(); assert.deepEqual(adapter.refusals(), {}); assert.equal(count(), 4);
 });
 
 test("OpenCode 2 starts and interrupts Driver's own turn, leaving other sessions alone", async (t) => {
