@@ -298,6 +298,7 @@ export class ClaudeAdapter implements Adapter {
     }
     // Its models are read beside its version, so the first view has them.
     await Promise.all([this.probeWorktrees(), this.probeModels()]);
+    await this.readAll();
     if (this.closed || this.closing) throw new Error("Claude adapter is closed");
     this.scan(); this.loaded = true;
     this.rescan = setInterval(() => this.safeScan(), 30_000); this.rescan.unref();
@@ -373,16 +374,23 @@ export class ClaudeAdapter implements Adapter {
   }
   private safeScan() { if (!this.closed) { try { this.scan(); } catch { this.opts.log("claude: local scan failed; will retry"); } } }
 
+  /**
+   * Reads every transcript before the first scan, which then finds them read. A first start can have GBs to parse, so other
+   * work runs between files. Nothing is listed until that scan, which sees everything as it is then.
+   */
+  private async readAll(): Promise<void> {
+    this.rejudge();
+    let since = performance.now();
+    for (const path of this.transcripts([]).paths) {
+      if (performance.now() - since > 20) { await new Promise((next) => setImmediate(next)); since = performance.now(); }
+      if (this.closed || this.closing) return;
+      if (!this.readers.has(path)) this.open(path, basename(path, ".jsonl"));
+    }
+  }
   /** Synchronous projection updates keep filesystem events and concurrent action checks on one consistent snapshot. */
   private scan(): void {
     if (this.closed) return;
-    if (this.scannedProjects !== this.opts.policy.projects) {
-      // The inode of a session in a newly allowed folder hasn't changed. Reconsider its first
-      // records, and discard readers for folders that are no longer in scope.
-      this.skipped.clear();
-      for (const [path, reader] of this.readers) if (this.leftOut(reader, basename(path, ".jsonl"))) this.readers.delete(path);
-      this.scannedProjects = this.opts.policy.projects;
-    }
+    this.rejudge();
     this.scannedAt = Date.now();
     const live = readRegistry(this.configDir, this.opts.log, this.images);
     for (const run of this.store.runs()) {
@@ -393,59 +401,15 @@ export class ClaudeAdapter implements Adapter {
         this.opts.log(`claude: session ${run.sessionId} has another live holder; concurrent transcript writes are possible`);
       }
     }
-    const wanted = new Set<string>([this.configDir, join(this.configDir, "sessions"), join(this.configDir, "projects")]);
-    const paths = new Set<string>();
-    const projectDir = join(this.configDir, "projects");
-    const cutoff = this.now() - (this.opts.days ?? 14) * 86_400_000;
-    let complete = false;
-    try {
-      for (const dir of readdirSync(projectDir, { withFileTypes: true })) {
-        if (!dir.isDirectory()) continue;
-        const folder = join(projectDir, dir.name); wanted.add(folder);
-        for (const file of readdirSync(folder, { withFileTypes: true })) {
-          if (!file.isFile() || !file.name.endsWith(".jsonl") || !sessionId(file.name.slice(0, -6))) continue;
-          const path = join(folder, file.name), id = file.name.slice(0, -6);
-          // A session is known by its file's name, whatever its records say.
-          if (this.opts.only && id !== this.opts.only) continue;
-          try {
-            const st = statSync(path);
-            if (st.mtimeMs < cutoff && !live.some((l) => l.sessionId === id) && !this.store.run(id)) continue;
-            // Left out on its first records (below): never read further, and not watched, while it's the same file.
-            if (this.skipped.get(path) === st.ino && !this.store.startedByDriver(id)) continue;
-          } catch { continue; }
-          paths.add(path); wanted.add(path);
-        }
-      }
-      complete = true;
-    } catch { /* A first launch may not have created projects yet. The periodic scan discovers it. */ }
+    const { paths, wanted, cutoff, complete } = this.transcripts(live);
     for (const path of this.readers.keys()) if (!paths.has(path)) this.readers.delete(path);
     const candidates = new Map<string, Transcript>();
     for (const path of this.skipped.keys()) if (!existsSync(path)) this.skipped.delete(path);
     for (const path of paths) {
       const id = basename(path, ".jsonl");
-      let reader = this.readers.get(path);
-      const known = !!reader;
-      if (!reader) {
-        // Never listed again, and never cached (cache.ts), so it isn't read.
-        if (this.store.overlay(id).archived) { paths.delete(path); wanted.delete(path); continue; }
-        // Most transcripts are other programs' (T3's, headless runs, SDK apps), and some are hundreds of MB. Their
-        // first records say so, so a new one is read that far first, and no further if it's left out. T3's mark or an
-        // SDK's settles it at once; its folder only there, since it can still change.
-        reader = this.cache.load(path, this.opts.log, this.opts.policy.checks) ?? new Transcript(path, this.opts.log, this.opts.policy.checks);
-        if (!reader.offset) reader.read(FIRST_BYTES);
-        if (reader.offset < HEAD_BYTES && !reader.t3 && !reader.entrypoint?.startsWith("sdk-")) {
-          reader.read(HEAD_BYTES);
-          if (reader.offset >= HEAD_BYTES) reader.head = reader.cwd;
-        }
-        if (this.leftOut(reader, id, reader.head)) {
-          try { this.skipped.set(path, statSync(path).ino); } catch { /* gone: the next scan drops it */ }
-          paths.delete(path); wanted.delete(path);
-          continue;
-        }
-      }
-      this.readers.set(path, reader); reader.read();
-      // Kept as each is parsed, so a first start that's cut short has less to parse next time.
-      if (!known && !reader.sidechain && Date.parse(reader.updatedAt ?? reader.mtime) >= cutoff && !this.leftOut(reader, id)) this.cache.save(reader);
+      let reader = this.readers.get(path) ?? null;
+      if (reader) this.readOn(reader, id);
+      else if (!(reader = this.open(path, id))) { paths.delete(path); wanted.delete(path); continue; }
       const prior = candidates.get(id);
       if (!prior || reader.mtime > prior.mtime) candidates.set(id, reader);
     }
@@ -484,9 +448,15 @@ export class ClaudeAdapter implements Adapter {
       next.set(id, { transcript: t, cwd, live: holders, item });
     }
     this.rows = next; this.refreshPlaces(); this.releaseAnswered();
-    for (const row of next.values()) this.cache.save(row.transcript);
+    for (const [path, reader] of this.readers) {
+      const id = basename(path, ".jsonl");
+      // Archived since the last scan: it's never listed again, so it isn't read or kept again either (`open`).
+      if (!next.has(id) && this.keys.has(id) && this.store.overlay(id).archived) this.readers.delete(path);
+      else this.cache.save(reader, () => this.ruledOut(reader, id));
+    }
     // A one-shot read (`only`) looked at no other session, so it says nothing of theirs.
-    this.cache.sweep((id) => next.has(id) || (!!this.opts.only && id !== this.opts.only), !this.loaded, complete || !existsSync(projectDir));
+    this.cache.sweep((path) => this.readers.has(path) || this.skipped.has(path) || (!!this.opts.only && basename(path, ".jsonl") !== this.opts.only),
+      !this.loaded, complete);
     const changed: string[] = []; let urgent = false;
     for (const [id, row] of next) {
       const w = row.item, reply = row.transcript.reply;
@@ -502,15 +472,90 @@ export class ClaudeAdapter implements Adapter {
     if (!this.closing) this.watchPaths(wanted);
     if (changed.length) for (const listener of this.listeners) listener(changed, urgent);
   }
+  /** Another set of projects since the last scan: what was left out may not be now, and the other way round. */
+  private rejudge() {
+    if (this.scannedProjects === this.opts.policy.projects) return;
+    // The inode of a session in a newly allowed folder hasn't changed. Reconsider its first
+    // records, and discard readers for folders that are no longer in scope.
+    this.skipped.clear();
+    for (const [path, reader] of this.readers) if (this.leftOut(reader, basename(path, ".jsonl"))) this.readers.delete(path);
+    this.scannedProjects = this.opts.policy.projects;
+  }
+  /**
+   * The transcripts to read: written to since `cutoff`, or of a session that's open (`live`) or Driver runs, and not left
+   * out before. `wanted`: them and the folders they're in, to watch. `complete`: every folder could be read.
+   */
+  private transcripts(live: Live[]): { paths: Set<string>; wanted: Set<string>; cutoff: number; complete: boolean } {
+    const projectDir = join(this.configDir, "projects"), wanted = new Set<string>([this.configDir, join(this.configDir, "sessions"), projectDir]);
+    const paths = new Set<string>(), cutoff = this.now() - (this.opts.days ?? 14) * 86_400_000;
+    let complete = false;
+    try {
+      for (const dir of readdirSync(projectDir, { withFileTypes: true })) {
+        if (!dir.isDirectory()) continue;
+        const folder = join(projectDir, dir.name); wanted.add(folder);
+        for (const file of readdirSync(folder, { withFileTypes: true })) {
+          if (!file.isFile() || !file.name.endsWith(".jsonl") || !sessionId(file.name.slice(0, -6))) continue;
+          const path = join(folder, file.name), id = file.name.slice(0, -6);
+          // A session is known by its file's name, whatever its records say.
+          if (this.opts.only && id !== this.opts.only) continue;
+          try {
+            const st = statSync(path);
+            if (st.mtimeMs < cutoff && !live.some((l) => l.sessionId === id) && !this.store.run(id)) continue;
+            // Left out on its first records (below): never read further, and not watched, while it's the same file.
+            if (this.skipped.get(path) === st.ino && !this.store.startedByDriver(id)) continue;
+          } catch { continue; }
+          paths.add(path); wanted.add(path);
+        }
+      }
+      complete = true;
+    } catch { /* A first launch may not have created projects yet. The periodic scan discovers it. */ }
+    return { paths, wanted, cutoff, complete: complete || !existsSync(projectDir) };
+  }
   /**
    * Whether a transcript's first records already rule it out, as the listing below would: T3's own, a headless run or
-   * an SDK app's that Driver didn't start, or in a folder Driver may not see. Unknown so far means read on. `cwd`: its
-   * folder at that point, for one read further since.
+   * an SDK app's that Driver didn't start, or in a folder Driver may not see. Unknown so far means read on.
    */
-  private leftOut(t: Transcript, id: string, cwd: string | null = t.cwd): boolean {
+  private leftOut(t: NonNullable<Transcript["head"]>, id: string): boolean {
     if (this.store.startedByDriver(id)) return false;
     if (t.t3 || t.entrypoint?.startsWith("sdk-")) return true;
-    return cwd !== null && (t3Cwd(cwd) || !visible(this.opts.policy, cwd));
+    return t.cwd !== null && (t3Cwd(t.cwd) || !visible(this.opts.policy, t.cwd));
+  }
+  /** Whether what a transcript says so far keeps it off the list, whoever has it open: all the cache keeps of it then. */
+  private ruledOut(t: Transcript, id: string): boolean { return t.t3 || t.sidechain || this.leftOut(t, id); }
+  /** Reads what's new in a transcript. One restored only as ruled out (`stub`) that no longer is, is read whole. */
+  private readOn(t: Transcript, id: string) {
+    t.read();
+    if (t.stub && !this.ruledOut(t, id)) t.whole();
+  }
+  /** Reads a transcript this process hasn't, from where the cache has it; null for one left out on its first records. */
+  private open(path: string, id: string): Transcript | null {
+    // Never listed again, and never kept (`scan`), so it isn't read.
+    if (this.store.overlay(id).archived) return null;
+    const { log, policy: { checks } } = this.opts, settled = (t: Transcript) => t.t3 || !!t.entrypoint?.startsWith("sdk-");
+    let t = this.cache.load(path, log, checks);
+    if (t && !t.head && t.more) this.readOn(t, id);
+    // It was left out, and isn't now: another policy, or Driver started it since.
+    if (t?.stub && !this.leftOut(t.head ?? t, id) && !this.ruledOut(t, id)) t = null;
+    if (!t) {
+      // Most transcripts are other programs' (T3's, headless runs, SDK apps), and some are hundreds of MB. Their first
+      // records say so, so a new one is read that far first, and no further if it's left out. T3's mark or an SDK's
+      // settles it at once; its folder only there, since it can still change.
+      t = new Transcript(path, log, checks);
+      t.read(FIRST_BYTES);
+      if (t.more && !settled(t)) t.read(HEAD_BYTES);
+      if (t.offset >= HEAD_BYTES || settled(t)) t.head = { cwd: t.cwd, t3: t.t3, entrypoint: t.entrypoint };
+    }
+    const reader = t;
+    if (this.leftOut(t.head ?? t, id)) {
+      try { this.skipped.set(path, statSync(path).ino); } catch { /* gone: the next scan drops it */ }
+      this.cache.save(t, () => true, true);
+      return null;
+    }
+    if (t.more) this.readOn(t, id);
+    this.readers.set(path, t);
+    // Kept as each is parsed, so a first start that's cut short has less to parse next time.
+    this.cache.save(t, () => this.ruledOut(reader, id));
+    return t;
   }
   private watchPaths(wanted: Set<string>) {
     for (const [path, watcher] of this.watchers) if (!wanted.has(path)) { watcher.close(); this.watchers.delete(path); }
@@ -616,8 +661,8 @@ export class ClaudeAdapter implements Adapter {
   async replies(id: string): Promise<PastReply[]> {
     this.fresh();
     const { transcript } = this.row(id);
-    // The cache keeps only the latest reply, so the first ask reads this one transcript whole, and judges it again.
-    if (transcript.partial) { transcript.whole(); this.scan(); }
+    // The older ones may still be only in the transcript. If it isn't as it was, the session is judged again too.
+    if (!transcript.recall()) this.scan();
     return this.row(id).transcript.replies().map((r) => ({ ...r }));
   }
   /** Read from the transcript's start, so it's complete. */
@@ -1183,7 +1228,7 @@ export class ClaudeAdapter implements Adapter {
     for (const watcher of this.watchers.values()) watcher.close(); this.watchers.clear();
     // Finish acceptance bookkeeping; the child itself stays detached and keeps its log descriptors.
     await Promise.allSettled([...this.writes]);
-    if (this.loaded) for (const row of this.rows.values()) this.cache.save(row.transcript, true);
+    if (this.loaded) for (const [path, reader] of this.readers) this.cache.save(reader, () => this.ruledOut(reader, basename(path, ".jsonl")), true);
     this.cache.close();
     this.closed = true; this.loaded = false; this.listeners.clear();
     for (const ask of this.asks.values()) ask.socket.end(); this.asks.clear();
