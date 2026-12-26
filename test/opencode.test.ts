@@ -1220,7 +1220,8 @@ test("a row rewritten with its time left as it was is told once its session is a
   assert.equal((await adapter.replies(quiet))[0]!.text, "Again");
 
   // One that's written all along has its rows kept, and each write read by its time.
-  const write = async () => { h.db.user(busy, "And then?"); await (adapter as any).scan(); };
+  // Each a millisecond after the last: a fast computer writes two in one, which look like no change.
+  let at = Date.now(); const write = async () => { h.db.user(busy, "And then?", { at: ++at }); await (adapter as any).scan(); };
   skew = 0; await adapter.report(busy); await write(); rewrite(busy, "Rewritten"); read.length = 0;
   for (let i = 0; i < 3; i++) { skew += 2 * 60_000; await write(); }
   assert.deepEqual(read, ["2", "2", "2"], "only what was written since");
