@@ -1,3 +1,5 @@
+<img src="https://raw.githubusercontent.com/self-deprecated/switchyard/main/assets/logo.png" alt="" width="128">
+
 # Switchyard
 
 Read and message the coding agent sessions on your computer, from one CLI and Node.js SDK.

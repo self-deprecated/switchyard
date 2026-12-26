@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-74 -74 660 660" role="img" aria-label="Switchyard">
+  <rect x="-74" y="-74" width="660" height="660" rx="140" fill="#FFFFFF"/>
+  <g fill="#111111">
+    <rect x="76" y="132" width="360" height="360" rx="80"/>
+    <rect x="34" y="250" width="444" height="124" rx="24"/>
+    <path d="M236 58h40v84h-40z"/>
+    <circle cx="256" cy="58" r="38"/>
+  </g>
+  <g fill="none" stroke-width="46" stroke-linecap="round">
+    <path stroke="#FFFFFF" d="M160 250L214.3 304.3"/>
+    <path stroke="#FFFFFF" stroke-linecap="butt" d="M256 493V397.4A124 124 0 0 1 292.3 309.7L352 250"/>
+  </g>
+  <circle cx="160" cy="250" r="46" fill="#FFFFFF"/>
+  <circle cx="352" cy="250" r="46" fill="#FFFFFF"/>
+</svg>
