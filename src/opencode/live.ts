@@ -43,9 +43,11 @@ export class CallError extends Error {
   readonly sent: boolean;
   constructor(message: string, sent: boolean) { super(message); this.sent = sent; }
 }
+/** Whether a call ended because nothing came back in its time: a suspended or hung process, never one that's gone. */
+export const timedOut = (e: unknown) => e instanceof CallError && e.message === "timed out";
 export type Reply = { status: number; body: any };
 
-export function call(ep: Endpoint, method: string, path: string, opts: { body?: unknown; directory?: string | null; timeoutMs?: number } = {}): Promise<Reply> {
+export function call(ep: Endpoint, method: string, path: string, opts: { body?: unknown; directory?: string | null; timeoutMs?: number; signal?: AbortSignal } = {}): Promise<Reply> {
   const headers: Record<string, string> = { accept: "application/json" };
   if (opts.directory) headers["x-opencode-directory"] = encodeURIComponent(opts.directory);
   if (ep.auth) headers.authorization = ep.auth;
@@ -55,7 +57,7 @@ export function call(ep: Endpoint, method: string, path: string, opts: { body?: 
   return new Promise((resolvePromise, reject) => {
     let connected = false;
     // A connection of its own: OpenCode may be closing one kept since the last call, and what goes out on it is lost.
-    const req = httpRequest({ ...target, method, path, headers, agent: false }, (res) => {
+    const req = httpRequest({ ...target, method, path, headers, agent: false, signal: opts.signal }, (res) => {
       let out = ""; res.setEncoding("utf8");
       res.on("data", (c) => { if (out.length < 8 * 1024 * 1024) out += c; });
       res.on("end", () => { let body: any = out; try { body = out ? JSON.parse(out) : null; } catch { /* text */ } resolvePromise({ status: res.statusCode ?? 0, body }); });
@@ -195,11 +197,11 @@ export async function activeSessions(ep: Endpoint, timeoutMs = 1500): Promise<st
   return Object.keys(data).filter((id) => data[id]?.type === "running");
 }
 
-/** Whether a process at this address answers as OpenCode. */
-export async function healthy(ep: Endpoint, timeoutMs = 1500): Promise<boolean> {
+/** Whether a process at this address answers as OpenCode; `late` is called when it answers nothing in time. */
+export async function healthy(ep: Endpoint, timeoutMs = 1500, late?: () => void): Promise<boolean> {
   try {
     const r = await call(ep, "GET", "/global/health", { timeoutMs });
     if (r.status === 200 && r.body?.healthy === true) return true;
     return ep.via === "serve" && await activeSessions(ep, timeoutMs) !== null;
-  } catch { return false; }
+  } catch (e) { if (timedOut(e)) late?.(); return false; }
 }
