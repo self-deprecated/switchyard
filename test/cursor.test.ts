@@ -2,7 +2,7 @@
 // (fixtures/cursor/cursor.mjs) for its runs. No real Cursor, no model, no network.
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -364,4 +364,28 @@ test("a resumed chat's transcript, rewritten in place without the older turn's e
   assert.deepEqual(chat.projection.replies.map((r) => r.text), ["ACK TWO", "ACK ONE"]);
   assert.equal(chat.projection.replies[1]!.messageId, first.messageId);
   assert.equal(chat.projection.status, "completed");
+});
+
+test("a transcript with nothing new is read into no buffer; one rewritten or replaced at the same length is read again", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "10and2-cursor-chat-")); t.after(() => removeDir(dir));
+  const cwd = join(dir, "p"), id = randomUUID(), chatDir = join(dir, "chats", bucketOf(cwd), id), path = transcriptPaths(dir, cwd, id)[0]!;
+  mkdirSync(chatDir, { recursive: true }); mkdirSync(join(path, ".."), { recursive: true });
+  writeFileSync(join(chatDir, "meta.json"), JSON.stringify({ createdAtMs: 1, updatedAtMs: 2, hasConversation: true, cwd }));
+  const said = (reply: string) => [user("Go"), assistant(reply), ended()].map((l) => JSON.stringify(l) + "\n").join(""), whole = said("One"), half = whole.length - 5;
+  const chat = new CursorChat(id, chatDir), replies = () => { chat.read(dir); return chat.projection.replies.map((r) => r.text); };
+  writeFileSync(path, whole.slice(0, half));
+  assert.deepEqual(replies(), []);
+  const made = t.mock.method(Buffer, "alloc");
+  assert.deepEqual([replies(), replies()], [[], []]);
+  assert.deepEqual(made.mock.calls.map((c) => c.arguments[0]).filter((size) => size >= 64 * 1024), []);
+  t.mock.restoreAll();
+  appendFileSync(path, whole.slice(half));
+  assert.deepEqual(replies(), ["One"], "its last line was finished");
+  writeFileSync(path, [user("Go"), ended(), assistant("Two")].map((l) => JSON.stringify(l) + "\n").join(""));
+  assert.equal(readFileSync(path).length, whole.length);
+  chat.read(dir); assert.equal(chat.projection.status, "completed"); assert.deepEqual(chat.projection.replies, [], "rewritten in place");
+  writeFileSync(`${path}.new`, said("Six")); renameSync(`${path}.new`, path);
+  assert.deepEqual(replies(), ["Six"], "replaced");
+  truncateSync(path, 0);
+  assert.deepEqual(replies(), [], "cut short");
 });

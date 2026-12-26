@@ -370,6 +370,7 @@ test("T3's mark is found however its letters are written, and a record that can'
     for (let i = 0; i < mark.length; i++) assert.equal(marked(user("MARK").replace("MARK", () => mark.slice(0, i) + escaped(mark[i]!, i % 2 === 0) + mark.slice(i + 1))), true, `${mark} at ${i}`);
     assert.equal(marked(user("MARK").replace("MARK", () => [...mark].map((c) => escaped(c)).join(""))), true, `${mark}, all of it`);
     assert.equal(marked(JSON.stringify({ type: "api-request-blob", [mark]: 1 }) + "\n"), true, `${mark} as a key`);
+    assert.equal(marked(user("MARK").replace("MARK", () => `a\\/b \\u003c\\u002F caf\\u00e9 \\u6F22\\uD83E\\udd86${escaped(mark[0]!)}${mark.slice(1).replace("chestr", `${escaped("c")}hestr`)}\\/\\u00E9`)), true, `${mark} among other escapes`);
   }
 });
 

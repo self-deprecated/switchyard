@@ -71,8 +71,11 @@ export class JsonLines {
     let fd: number;
     try { fd = openSync(this.path, "r"); } catch { return { records: [], reset: false }; }
     try {
+      const { size } = fstatSync(fd);
       let reset = false;
-      if (fstatSync(fd).size < this.offset) { this.offset = 0; this.tail.clear(); reset = true; }
+      if (size < this.offset) { this.offset = 0; this.tail.clear(); reset = true; }
+      // Most reads find nothing new, and every one of the Cursor editor's chats is read at each look.
+      if (size === this.offset) return { records: [], reset };
       const buffer = Buffer.alloc(256 * 1024), records: any[] = [];
       let n: number;
       while ((n = readSync(fd, buffer, 0, buffer.length, this.offset)) > 0) {
