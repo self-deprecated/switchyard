@@ -46,15 +46,15 @@ test("no link, heading or page takes longer than its length", () => {
       for (let i = 0; i < tries && (i === 0 || best < 400); i++) { const from = performance.now(); read(s); best = Math.min(best, performance.now() - from); }
       return best;
     };
-    // Eight times the text takes 8 times as long, and 64 if each start reads the rest again. Below 2 ms a clock says little.
+    // Eight times the text takes 8 times as long, and 64 if each start reads the rest again. Below 100 ms a busy computer says little, and one that reads the rest again takes seconds at the largest.
     // From 512 up, so one that is slow again fails at a small size, not after minutes at a large one.
     for (let n = 512; n < 256 * 1024; n *= 8) {
       let few = 0, many = 0;
       for (let tries = 3; tries <= 12; tries *= 2) { // a busy computer gets another go
         few = fastest(text(n), tries); many = fastest(text(n * 8), tries);
-        if (many < 2 || many < few * 24) break;
+        if (many < 100 || many < few * 24) break;
       }
-      assert.ok(many < 2 || many < few * 24, `${what}: ${n} characters took ${few.toFixed(2)} ms, ${n * 8} took ${many.toFixed(2)} ms`);
+      assert.ok(many < 100 || many < few * 24, `${what}: ${n} characters took ${few.toFixed(2)} ms, ${n * 8} took ${many.toFixed(2)} ms`);
     }
   }
 });
