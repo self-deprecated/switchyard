@@ -13,7 +13,8 @@ const cli = resolve(import.meta.dirname, "../src/cli.ts");
 const run = (args: string[], input = "") => new Promise<{ code: number | null; out: string; err: string }>((done, fail) => {
   // No managed settings of this computer's own decide the answer.
   const { TENANDTWO_MANAGED_CONFIG: _, ...env } = process.env;
-  const child = spawn(process.execPath, [cli, ...args], { env });
+  // Node 22 says on stderr that its SQLite is experimental: Node's words, not the command's.
+  const child = spawn(process.execPath, [cli, ...args], { env: { ...env, NODE_NO_WARNINGS: "1" } });
   let out = "", err = "";
   child.stdout.on("data", (d) => { out += d; }); child.stderr.on("data", (d) => { err += d; });
   child.on("error", fail); child.on("close", (code) => done({ code, out: out.trim(), err: err.trim() }));
@@ -28,7 +29,10 @@ test("help and the version are printed, and paths that aren't absolute are said"
 });
 
 test("a request or policy that can't be used says why, on stderr alone", async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "switchyard-cli-")), state = join(root, "state"); t.after(() => removeDir(root));
+  const root = mkdtempSync(join(tmpdir(), "switchyard-cli-")), state = join(root, "state");
+  let held: Ledger | undefined;
+  // Closed first: Windows removes no folder with an open file in it.
+  t.after(async () => { await held?.close(); removeDir(root); });
   const file = (name: string, text: string) => { const path = join(root, name); writeFileSync(path, text); return path; };
   const good = file("good.json", '{"agents":{"pi":true}}'), list = '{"version":1,"agent":"pi","action":"list"}';
   const cases: [string, string, RegExp][] = [
@@ -44,6 +48,6 @@ test("a request or policy that can't be used says why, on stderr alone", async (
   const got = await Promise.all(cases.map(([policy, input]) => run([policy, state], input)));
   got.forEach((r, i) => { assert.equal(r.code, 1); assert.equal(r.out, ""); assert.match(r.err, cases[i]![2]); });
 
-  const held = new Ledger(join(state, "sessions", "pi")); t.after(() => held.close());
+  held = new Ledger(join(state, "sessions", "pi"));
   assert.match((await run([good, state], list)).err, /^Another request for this agent is using the state directory/);
 });
