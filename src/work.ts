@@ -1,9 +1,10 @@
 // Helpers every coding-agent adapter shares: where a folder's checkout is, what to call its project, and a place's
 // `folder`.
-import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import type { FirstAsk } from "./contract.ts";
 import { execFileCommand } from "./command.ts";
+import { visible, type Policy } from "./policy.ts";
 
 /** A worktree a coding agent keeps inside its project (`<project>/.claude/worktrees/<name>`, and `.codex`, `.opencode`, `.pi`, `.gemini`, `.copilot`, `.cursor`). */
 const AGENT_WORKTREE = /^(.*?)[/\\]\.(?:claude|codex|opencode|pi|gemini|copilot|cursor)[/\\]worktrees[/\\][^/\\]+(?:[/\\]|$)/;
@@ -70,6 +71,27 @@ export function group(cwd: string): string {
   return workspace?.[1] ?? basename(gitRoot(cwd) ?? cwd);
 }
 
+/** Each folder looked at once, however many sessions are in it: its checkout and group, or null when it can't be seen. */
+export function seenFolders(policy: Policy): (cwd: string) => { root: string | null; group: string } | null {
+  const known = new Map<string, { root: string | null; group: string } | null>();
+  return (cwd) => {
+    let f = known.get(cwd);
+    if (f === undefined) known.set(cwd, f = visible(policy, cwd) ? { root: gitRoot(cwd), group: group(cwd) } : null);
+    return f;
+  };
+}
+
+/** When a folder last had something in it made, moved or deleted; undefined when it isn't there. */
+export const changedAt = (folder: string) => statSync(folder, { throwIfNoEntry: false })?.mtimeMs;
+/**
+ * The same, to compare with later: taken before the folder is listed, so what's made meanwhile shows as a change. One
+ * changed just now can change again within the same tick of the system's clock (16 ms on Windows; up to 2 s where only
+ * whole seconds are kept, as on FAT and some shares) and look the same, so it counts as changed next time (NaN).
+ */
+export function listedAt(folder: string): number | undefined {
+  const at = changedAt(folder);
+  return at !== undefined && Date.now() - at < (at % 1000 ? 100 : 2000) ? NaN : at;
+}
 
 /**
  * Where a new worktree of the project in `root` starts, given the policy's `worktreeBase`: null when the folder isn't in
