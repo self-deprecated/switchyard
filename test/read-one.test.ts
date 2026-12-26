@@ -284,3 +284,78 @@ test("Codex: only the thread's own turns and question are asked for, by a read a
   assert.ok(resumed.every((id) => id === one.id || id === asking.id) && resumed.includes(one.id), `resumed ${resumed}, not ${other.id}`);
   assert.equal(fake.count("turn/start"), 1);
 });
+
+test("Codex: one its index and its file agree on is asked for alone; for any other the list says what it always did", { skip: WINDOWS }, async (t) => {
+  const h = home(t, "codex"), fake = await FakeCodex.start(join(h.root, "codex"));
+  t.after(() => fake.stop());
+  const days = (n: number) => Math.floor(Date.now() / 1000) - n * 86_400;
+  const thread = (more: object = {}, first: object = {}, said?: string) => fake.file(fake.thread(h.project, { reply: "one.", ...more }), first, said);
+  // How often the whole list was asked for.
+  const lists = () => fake.calls.filter((c) => c.method === "thread/list" && !c.params.includedThreadIds).length;
+  let n = 0;
+  const same = async (what: string, id: string, read: Result, whole: boolean) => {
+    fake.calls.length = 0;
+    assert.deepEqual(await h.read(id), read, what);
+    assert.equal(lists() > 0, whole, `${what}: the whole list`);
+    fake.calls.length = 0;
+    const waits = read.ok && "report" in read && read.report.question !== null;
+    assert.deepEqual(await h.ask({ action: "send", id: `codex:${id}`, key: `k${n++}`, message: "More" }), read.ok && !waits ? { ok: true } : { ok: false, code: waits ? "waiting" : "unavailable", unknown: false }, what);
+    assert.equal(fake.count("turn/start"), read.ok && !waits ? 1 : 0, what);
+    assert.equal(lists() > 0, whole, `${what}: the whole list, by a send`);
+  };
+  for (let i = 0; i < 3; i++) thread();
+  await same("one nothing has open", thread().id, says("one."), false);
+  await same("one that's open, however old", thread({ status: { type: "idle" }, updatedAt: days(20) }).id, says("one."), false);
+  const running = thread(), asking = thread(), parent = thread();
+  const turn = fake.begin(running.id, "And?");
+  turn.items.push({ type: "agentMessage", id: "m", text: "On it", phase: "commentary" });
+  assert.deepEqual(await h.read(running.id), says("one.", { progress: "On it" }));
+  assert.equal(lists(), 0);
+  fake.begin(asking.id, "And?");
+  fake.ask(asking.id, "item/tool/requestUserInput", { questions: [{ id: "q", question: "Which one?", options: [] }] });
+  await same("one that waits on the user", asking.id, says("one.", { question: "Which one?" }), false);
+  // Its subagent isn't listed, by id or at all, but it's loaded.
+  const sub = fake.thread(h.project, { parentThreadId: parent.id, name: "Look into it" });
+  fake.begin(sub.id, "Look");
+  fake.calls.length = 0;
+  assert.deepEqual(await h.read(parent.id), says("one.", { progress: "Waiting on subagent: Look into it." }));
+  assert.equal(lists(), 0);
+
+  await same("a subagent", sub.id, UNAVAILABLE, true);
+  await same("one that isn't there", randomUUID(), UNAVAILABLE, true);
+  await same("one in a folder the policy hides", thread({ cwd: h.hidden }).id, UNAVAILABLE, true);
+  await same("T3 Code's", thread({ originator: "T3 Code" }).id, UNAVAILABLE, true);
+  await same("one too old", thread({ updatedAt: days(20) }).id, UNAVAILABLE, true);
+  await same("one whose file isn't where the index says", fake.thread(h.project, { reply: "one." }).id, says("one."), true);
+  await same("one whose file is empty", (() => { const x = thread(); writeFileSync(x.path!, ""); return x.id; })(), says("one."), true);
+  await same("one whose file says nothing was said", thread({}, {}, "{}").id, says("one."), true);
+  // The index is behind: the file, which the list goes by, says something else.
+  const behind = (now: Partial<Parameters<FakeCodex["thread"]>[1]> & object, first: object) => {
+    const x = thread({}, first);
+    fake.indexed.set(x.id, { ...x });
+    fake.threads.set(x.id, { ...x, ...now });
+    return x.id;
+  };
+  await same("moved to a hidden folder since", behind({ cwd: h.hidden }, { cwd: h.hidden }), UNAVAILABLE, true);
+  await same("T3 Code's, which the index doesn't say", behind({ originator: "T3 Code" }, { originator: "T3 Code" }), UNAVAILABLE, true);
+  for (const first of [{ id: randomUUID() }, { source: "exec" }, { thread_source: "thread_title" }]) await same(`its file says ${Object.keys(first)[0]}`, behind({}, first), says("one."), true);
+  const grown = thread();
+  utimesSync(grown.path!, new Date(), new Date());
+  await same("written since it was indexed", grown.id, says("one."), true);
+
+  // A Codex before the filter: one that refuses it, and one that takes no notice and gives its newest.
+  const one = thread(), next = thread(), list = (p: any) => ({ data: [...fake.threads.values()].filter((x) => !p.limit || p.limit > 1 || x.id !== next.id).slice(0, p.limit).map((x) => ({ ...x, turns: [] })), nextCursor: null });
+  fake.handlers["thread/list"] = (p) => { if (p.includedThreadIds) throw Object.assign(new Error("unknown field `includedThreadIds`"), { code: -32600 }); return list(p); };
+  await same("a Codex that refuses the filter", one.id, says("one."), true);
+  fake.handlers["thread/list"] = list;
+  await same("a Codex that takes no notice of it", next.id, says("one."), true);
+});
+
+test("Codex: only a one-shot call asks for a thread alone", { skip: WINDOWS }, async (t) => {
+  const h = home(t, "codex"), fake = await FakeCodex.start(join(h.root, "codex"));
+  t.after(() => fake.stop());
+  fake.file(fake.thread(h.project));
+  const all = await h.ask({ action: "list" });
+  assert.ok(all.ok && "sessions" in all && all.sessions.length === 1);
+  assert.ok(fake.calls.every((c) => !c.params?.includedThreadIds));
+});

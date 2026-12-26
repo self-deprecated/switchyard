@@ -2,7 +2,7 @@
 // unix socket speaking the part of its JSON-RPC the adapter uses, with threads, turns and server requests (questions,
 // approvals) a test sets up and drives. Every request is recorded; any method can be overridden per test.
 import { createServer, type Server } from "node:http";
-import fs, { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import fs, { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -33,6 +33,8 @@ export class FakeCodex {
   readonly home: string;
   readonly socketPath: string;
   readonly threads = new Map<string, FakeThread>();
+  /** What Codex's index still says of a thread whose file, which `threads` is, has changed behind it. */
+  readonly indexed = new Map<string, FakeThread>();
   readonly calls: { method: string; params: any }[] = [];
   /** Answers clients sent to server requests: the request's method, and the result. */
   readonly answers: { method: string; result: any }[] = [];
@@ -124,6 +126,14 @@ export class FakeCodex {
     this.threads.set(id, t);
     return t;
   }
+  /** Writes a thread's session file where its `path` then is, as Codex does: what it is on the first line, then what was said. */
+  file(t: FakeThread, first: object = {}, said = '{"type":"event_msg","payload":{"type":"user_message","message":"Synthetic request."}}') {
+    const at = new Date(t.updatedAt * 1000);
+    t.path = join(this.home, `rollout-${t.id}.jsonl`);
+    writeFileSync(t.path, `${JSON.stringify({ type: "session_meta", payload: { id: t.id, cwd: t.cwd, source: t.source, originator: t.originator, ...first } })}\n${said}\n`);
+    utimesSync(t.path, at, at);
+    return t;
+  }
   turnOf(prompt: string, reply: string | null, at = now(), status: FakeTurn["status"] = "completed"): FakeTurn {
     const items: FakeItem[] = [{ type: "userMessage", id: randomUUID(), clientId: randomUUID(), content: [{ type: "text", text: prompt, text_elements: [] }], startedAtMs: at * 1000 }];
     if (reply !== null) items.push({ type: "agentMessage", id: `msg_${randomUUID().slice(0, 8)}`, text: reply, phase: null });
@@ -210,6 +220,8 @@ export class FakeCodex {
     switch (method) {
       case "initialize": return { userAgent: `fake-codex/0.167.0 (test; ${p.clientInfo?.name})`, codexHome: this.home, platformFamily: "unix", platformOs: "linux" };
       case "thread/list": {
+        // By id (0.180.0): from the index alone, and interactive ones only, as any list there; `limit` counts what's left.
+        if (p.includedThreadIds) return { data: p.includedThreadIds.flatMap((id: string) => { const t = this.indexed.get(id) ?? this.threads.get(id); return t && !t.ephemeral && !t.parentThreadId ? [this.view(t)] : []; }).slice(0, p.limit), nextCursor: null };
         const data = [...this.threads.values()].filter((t) => !t.ephemeral).sort((a, b) => b.updatedAt - a.updatedAt).map((t) => this.view(t));
         return { data, nextCursor: null };
       }
