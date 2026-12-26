@@ -476,6 +476,8 @@ export class Transcript {
    * later than the start of the run it waited behind (the previous prompt's time), never when Claude Code took it, which
    * can be the end of a 30-minute run.
    */
+  /** Whether words typed while it was busy still wait for Claude to take them. */
+  get queued(): boolean { return this.enqueued.length > 0; }
   private dequeue(match: (content: string) => boolean, at: string | null): string | null {
     const i = this.enqueued.findIndex((q) => match(q.content) && (!at || q.at <= at));
     return i >= 0 ? this.enqueued.splice(i, 1)[0].at : null;

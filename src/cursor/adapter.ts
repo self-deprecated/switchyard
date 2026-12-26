@@ -16,7 +16,7 @@ import { isOverlay, Store } from "../claude/store.ts";
 import { pidState, procStart, sessionId } from "../claude/registry.ts";
 import { spawnCommand } from "../command.ts";
 import type { ThreadDocContext } from "../documents.ts";
-import { addWorktree, firstAsk, folderOf, gitRoot, isThere, lastActive, seenFolders, whenEnded, type Held, type Stamp } from "../work.ts";
+import { addWorktree, finished, firstAsk, folderOf, gitRoot, isThere, lastActive, seenFolders, Soon, whenEnded, type Held, type Stamp } from "../work.ts";
 import { CursorChat, PROMPT_CHARS } from "./chat.ts";
 import { bucketOf, cursorConfigDir, cursorDataDir } from "./paths.ts";
 import { chatOpen, openChats } from "./open.ts";
@@ -213,11 +213,26 @@ export class CursorAdapter implements Adapter {
     if (!told) this.scan(true);
     this.schedule();
   }
-  /** Looks at one listed chat alone, and makes its row again if anything it's made from has changed; false when it can't. */
-  private one(id: string): boolean {
+  /**
+   * A chat whose run of 10 & 2's own has just ended is looked at by itself, and its turn's end told well before the next look
+   * at everything. Nothing else is: a chat open in Cursor may be between two writes, or about to take a message queued in
+   * it, which that look, still due, tells of whole.
+   */
+  private soon = new Soon((id, records) => { if (!this.closed && !this.closing) this.one(id, records ?? this.records); });
+  /** 10 & 2's run of a chat has ended. */
+  private over(id: string, pid: number) {
+    this.soon.add(id, this.store.after(this.records, () => this.store.ended(id, pid)));
+    this.schedule();
+  }
+  /**
+   * Looks at one listed chat alone, and makes its row again if anything it's made from has changed; false when it can't.
+   * `early`: and nothing is changed or told but that its turn is over; the records it may be made from, if all that was
+   * written to them since is that its run ended.
+   */
+  private one(id: string, early?: string): boolean {
     this.dropEnded();
-    const was = this.rows.get(id), cutoff = this.cutoff(), folders = seenFolders(this.opts.policy);
-    if (!was || !this.opts.policy.cursor || this.store.version() !== this.records) return false;
+    const was = this.rows.get(id), cutoff = this.cutoff(), folders = seenFolders(this.opts.policy), records = this.store.version();
+    if (!was || !this.opts.policy.cursor || (records !== this.records && records !== early)) return false;
     let row: Row | null;
     if (was.editor) {
       if (statSync(was.editor.path).mtimeMs < cutoff) return false;
@@ -226,10 +241,10 @@ export class CursorAdapter implements Adapter {
       const { chat } = was, held = this.held(chat), ours = !!this.store.run(id);
       if (statSync(join(chat.dir, "meta.json")).mtimeMs < cutoff && !held && !ours) return false;
       if (!chat.unchanged()) chat.read(this.dataDir);
-      row = this.rowOf(chat, held, ours, cutoff, folders, was);
+      row = this.rowOf(chat, held, ours, cutoff, folders, early === undefined ? was : undefined);
     }
-    if (!row) return false;
-    this.rows.set(id, row); this.announce([[id, row]]);
+    if (!row || (early !== undefined && (row.open || !finished(row.item)))) return false;
+    this.rows.set(id, row); this.records = records; this.announce([[id, row]]);
     return true;
   }
   /** Just after such an action was written: its chat's row and notice, as a full scan would have them. */
@@ -530,7 +545,7 @@ export class CursorAdapter implements Adapter {
     if (pid) this.store.started(id, pid, procStart(pid)); else this.store.ended(id);
     let failed = false, code: number | null | undefined;
     child.on("error", () => { failed = true; if (!this.closed) this.store.ended(id); });
-    child.on("exit", (c) => { code = c; if (!this.closed && pid) { this.store.ended(id, pid); this.schedule(); } });
+    child.on("exit", (c) => { code = c; if (!this.closed && pid) this.over(id, pid); });
     // The words go on stdin, so they never show in a process list.
     child.stdin!.on("error", () => {});
     child.stdin!.end(action.message);
@@ -557,7 +572,7 @@ export class CursorAdapter implements Adapter {
     this.shutdown = (async () => {
       if (this.rescan) clearInterval(this.rescan);
       this.watchHeld();
-      if (this.debounce) clearTimeout(this.debounce);
+      if (this.debounce) clearTimeout(this.debounce); this.soon.stop();
       if (this.modelsTimer) clearInterval(this.modelsTimer);
       for (const watcher of this.watchers.values()) watcher.close(); this.watchers.clear();
       await Promise.allSettled([...this.writes]);
