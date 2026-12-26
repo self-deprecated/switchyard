@@ -1,29 +1,13 @@
 import { openSync, closeSync, readSync, fstatSync, type BigIntStats } from "node:fs";
-import { createHash, hash } from "node:crypto";
 import { homedir } from "node:os";
 import { posix, win32 } from "node:path";
 import type { Checks, ItemStatus, PastReply, ReplyRef } from "../contract.ts";
 import { checksIn, fold, receipts, stepsOf, type OwnChecks, type Places, type Ran, type Step } from "../checks.ts";
 import { iso, knownVersion } from "./registry.ts";
 import { limited } from "../work.ts";
+import { digest, joins, recordAt, seenOf, type Reader, type Ref, type Seen, type State } from "../cache.ts";
 import { Tail } from "../util.ts";
 import { digestOf, newest, type Write } from "../typed.ts";
-
-/**
- * What's compared of what was read before a file that grew is read on from there: this many blocks, both ends and evenly
- * between, so 72 KB of a file of any size, and all of a smaller one.
- */
-const BLOCKS = 18, BLOCK = 4096;
-/** A hash of the sampled blocks of the first `to` bytes. */
-export function sampleOf(fd: number, to: number): string {
-  const hash = createHash("sha256"), all = to <= BLOCKS * BLOCK, b = Buffer.alloc(all ? to : BLOCK);
-  for (let i = 0; i < (all ? 1 : BLOCKS); i++) hash.update(b.subarray(0, readSync(fd, b, 0, b.length, Math.floor(i * (to - b.length) / (BLOCKS - 1)))));
-  return hash.digest("hex");
-}
-/** Which file it is and which version of it. As bigints, since a Windows file id or a time in ns is past 2^53. */
-export const fileOf = (s: BigIntStats) => [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join();
-/** What was read of a file: the `file` as it was then (`fileOf`), up to where, and a sample of it (`sampleOf`). */
-export type Seen = { file: string; to: number; sample: string };
 
 /** Claude Code's tools that change files: a check run before one of them is stale (stage 3.10). */
 const EDITS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
@@ -129,16 +113,6 @@ const docsIn = (r: any): string[] => (Array.isArray(r.message?.content) ? r.mess
   && (b.name === "Write" || (b.name === "Edit" && /[\\/]plans[\\/][^\\/]+$/.test(b.input.file_path)))
   && /\.(?:md|markdown|mdx|txt|rst|adoc|org)$/i.test(b.input.file_path)).map((b: any) => b.input.file_path);
 
-/** Where a record is in its transcript, and a digest of it: what's kept outside the transcript in place of its words. */
-type Ref = [at: number, length: number, digest: string];
-const digest = (bytes: Buffer | string) => hash("sha256", bytes, "hex").slice(0, 32);
-/** The record `ref` is of, read again; throws when what's there isn't the very same bytes. */
-function recordAt(fd: number, [at, length, was]: Ref): any {
-  const bytes = Buffer.alloc(length);
-  for (let n = 0, got; n < length; n += got) if (!(got = readSync(fd, bytes, n, length - n, at + n))) throw new Error("The transcript is shorter than it was.");
-  if (digest(bytes) !== was) throw new Error("The transcript isn't as it was.");
-  return JSON.parse(bytes.toString("utf8"));
-}
 /** A reply, with the records its words and its prompt's are in; undefined words are still only there (`recall`). */
 type Said = ReplyRef & { text?: string; prompt?: string | null; from: Ref; asked: Ref | null };
 /**
@@ -153,7 +127,7 @@ const wordless = (ran: Ran): Ran => ({ ...ran, found: ran.found.map((f) => {
 }) });
 
 /** Keeps only the projection Driver needs. Raw records and tool inputs never survive a parsing step. */
-export class Transcript {
+export class Transcript implements Reader {
   readonly path: string;
   offset = 0;
   private tail = new Tail();
@@ -252,7 +226,7 @@ export class Transcript {
    * read again, and never a word of the session: where each is in the transcript goes in its place. `stub`: only what
    * says it isn't listed, for one that's another program's or hidden.
    */
-  save(stub: boolean): object {
+  save(stub: boolean): State {
     const { path: _path, log: _log, own: _own, tail: _tail, file: _file, seen: _seen, line: _line, title, first, progress, asking, prompt: _prompt, writtenDocs, enqueued, past, ran, calls, from, ...rest } = this;
     const { inode, dropping, topLevel, sidechain, cwd, t3, entrypoint, head, parsed: offset } = this;
     if (stub) return { inode, dropping, topLevel, sidechain, cwd, t3, entrypoint, head, offset, stub };
@@ -278,6 +252,8 @@ export class Transcript {
     for (const ref of t.from.docs) t.wrote(docsIn(recordAt(fd, ref)));
     const latest = t.newestFirst()[0];
     if (latest) latest.text = textOf(recordAt(fd, latest.from));
+    // As `read` has it, which this may not need: of a session's transcripts in several folders, the newest counts.
+    t.mtime = fstatSync(fd).mtime.toISOString();
     return t;
   }
   /**
@@ -320,8 +296,8 @@ export class Transcript {
       }
       this.inode = st.ino; this.file = file;
       this.mtime = st.mtime.toISOString();
-      const now = fileOf(file), from = this.offset;
-      let joined = !from || (!!this.seen && (this.seen.file === now || st.size <= from || sampleOf(fd, this.seen.to) === this.seen.sample)), last = 0;
+      const joined = joins(fd, file, this.offset, this.seen);
+      let last = 0;
       const buffer = Buffer.alloc(this.offset < st.size ? 64 * 1024 : 0);
       while (this.offset < Math.min(st.size, limit)) {
         const n = readSync(fd, buffer, 0, Math.min(buffer.length, st.size - this.offset), this.offset);
@@ -342,15 +318,7 @@ export class Transcript {
         // API request blobs can be enormous. Do not retain an unbounded unfinished line.
         if (this.tail.length > 16 * 1024 * 1024) { this.tail.clear(); this.dropping = true; }
       }
-      if (last) {
-        const sample = sampleOf(fd, this.offset);
-        // Written to meanwhile: only after what was read, if what was read last is still there.
-        if (fileOf(fstatSync(fd, { bigint: true })) !== now) {
-          const again = Buffer.alloc(last);
-          joined &&= readSync(fd, again, 0, last, this.offset - last) === last && again.equals(buffer.subarray(0, last));
-        }
-        this.seen = joined ? { file: now, to: this.offset, sample } : null;
-      }
+      if (last) this.seen = seenOf(fd, file, this.offset, joined, buffer.subarray(0, last));
     } finally { this.line = null; closeSync(fd); }
   }
   /** Where the record being applied is: worked out once, and only for one whose words are kept. */

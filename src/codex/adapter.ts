@@ -33,7 +33,7 @@ export type Options = {
   policy: Policy;
   /** Codex's home ($CODEX_HOME, else ~/.codex). */
   codexHome?: string;
-  /** A one-shot read's session: no other thread's turns or question are read (adapters.ts `AdapterOptions`). */
+  /** A one-shot call's session: no other thread's turns or question are read (adapters.ts `AdapterOptions`). */
   only?: string;
   /** How Codex is run: `codex` on PATH, or a program and its first arguments (tests). */
   codexCommand?: string[];

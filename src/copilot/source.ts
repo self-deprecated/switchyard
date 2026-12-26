@@ -4,15 +4,16 @@
 // (off: it asks before any tool that changes something, which Driver refuses). Copilot has no mode that accepts edits
 // without also running commands, so a launch below full access runs with `allow_all` off. A Copilot that runs 10 & 2's
 // extension (copilot/extension.ts) can be sent to and have its question answered while it's open (copilot/bridge.ts).
-import { readdirSync, statSync } from "node:fs";
+import { readdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, resolve, sep } from "node:path";
 import type { RuntimeMode } from "../policy.ts";
-import type { Found, Reach, Source } from "../acp/adapter.ts";
+import type { Found, Reach, Source, Which } from "../acp/adapter.ts";
 import { readLive } from "./bridge.ts";
 import { copilotExtensionStatus } from "./extension.ts";
 import type { Settings } from "../acp/turn.ts";
 import { CopilotSession } from "./session.ts";
+import { statOf, stampOf, unchanged, type Stamp } from "../work.ts";
 
 export const copilotDir = (env: NodeJS.ProcessEnv = process.env) => env.COPILOT_HOME || join(homedir(), ".copilot");
 
@@ -29,6 +30,10 @@ export class CopilotSource implements Source {
   readonly worktrees = join(".copilot", "worktrees");
   readonly dir: string;
   private readonly readers = new Map<string, CopilotSession>();
+  /** What each session gave when `sessions` last read it, and the sizes and times of its folder and files then. */
+  private readonly last = new Map<string, { stamp: Stamp; found: Found | null }>();
+  /** Those written too long ago to list, by what their folder was when it held no lock. */
+  private readonly unlocked = new Map<string, Stamp>();
 
   private readonly vscode: boolean;
 
@@ -57,20 +62,31 @@ export class CopilotSource implements Source {
       question: s.question, userCount: s.userCount, says: (w, after) => session.says(w, after), holders: s.holders() };
   }
 
-  sessions(sinceMs: number, also: Set<string>, only?: string): Found[] {
+  sessions(sinceMs: number, also: Set<string>, { look, only }: Which = {}): Found[] {
     let ids: string[];
     try { ids = readdirSync(this.state).filter((d) => uuid.test(d) && (!only || d === only)); } catch { return []; }
     const out: Found[] = [];
+    // Added up by hand: with thousands of sessions, `join` takes as long as looking at them.
+    const state = this.state + sep;
     for (const id of ids) {
-      let recent = also.has(id);
+      const dir = state + id, folder = statOf(dir), events = statOf(`${dir}${sep}events.jsonl`);
       // Open now, or written lately (its events, or its lock).
-      try { recent ||= Math.max(statSync(join(this.state, id)).mtimeMs, statSync(join(this.state, id, "events.jsonl")).mtimeMs) >= sinceMs; } catch { /* no events yet */ }
-      if (!recent && !this.readers.has(id)) { try { recent = readdirSync(join(this.state, id)).some((f) => /^inuse\.\d+\.lock$/.test(f)); } catch { continue; } }
+      let recent = also.has(id) || (!!folder && !!events && Math.max(folder.mtimeMs, events.mtimeMs) >= sinceMs);
+      // A lock made or removed changes its folder.
+      if (!recent && !this.readers.has(id)) {
+        const stamp = stampOf(folder);
+        if (look && unchanged(this.unlocked.get(id), stamp)) continue;
+        try { recent = readdirSync(dir).some((f) => /^inuse\.\d+\.lock$/.test(f)); } catch { continue; }
+        if (!recent && !only) this.unlocked.set(id, stamp);
+      }
       if (!recent) continue;
-      const found = this.read(id);
+      const stamp = stampOf(folder, events, statOf(`${dir}${sep}workspace.yaml`)), was = this.last.get(id), same = look && unchanged(was?.stamp, stamp), found = same ? was!.found : this.read(id);
+      if (!same && !only) { if (this.readers.get(id)!.whole) this.last.set(id, { stamp, found }); else this.last.delete(id); }
       if (found) out.push(found);
     }
-    for (const id of this.readers.keys()) if (!ids.includes(id)) this.readers.delete(id);
+    if (only) return out;
+    const there = new Set(ids);
+    for (const kept of [this.readers, this.last, this.unlocked]) for (const id of kept.keys()) if (!there.has(id)) kept.delete(id);
     return out;
   }
   find(id: string, purpose?: "setup"): Found | null { return uuid.test(id) ? this.read(id, purpose) : null; }

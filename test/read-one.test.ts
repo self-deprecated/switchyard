@@ -1,4 +1,4 @@
-// A one-shot read of one session leaves the others unread, and answers what a read of them all would: each agent's
+// A one-shot read or send of one session leaves the others unread, and answers what a read of them all would: each agent's
 // sessions laid out as it writes them, with the files opened, queries run and requests made counted, never timed.
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
@@ -13,6 +13,7 @@ import { request, type AgentName, type Result } from "../src/request.ts";
 import { procStart } from "../src/claude/registry.ts";
 import { Store } from "../src/claude/store.ts";
 import { bucketOf, transcriptPaths } from "../src/cursor/paths.ts";
+import { MARKER } from "../src/pi/extension.ts";
 import { FakeCodex } from "./fixtures/codex/fake-daemon.ts";
 import { FakeDb } from "./fixtures/opencode/db.ts";
 import { removeDir, WINDOWS } from "./fixtures/platform.ts";
@@ -74,6 +75,8 @@ test("Claude: only the session's own transcripts are opened; a live, hidden, old
   if (!WINDOWS) assert.deepEqual(await opened(paths, async () => assert.deepEqual(await h.read(ids.asking!), says("asking.", { question: "Which one? Options: A." }))), ["asking"]);
   assert.deepEqual(await h.read(ids.moved!), says("moved again."));
   for (const id of [ids.hidden!, ids.old!, randomUUID()]) assert.deepEqual(await h.read(id), UNAVAILABLE);
+  // Its transcript doesn't say what it may do, so nothing is sent; the others still aren't opened.
+  assert.deepEqual(await opened(paths, async () => assert.deepEqual(await h.ask({ action: "send", id: `claude:${ids.one}`, key: "k", message: "Go" }), { ok: false, code: "refused", unknown: false })), ["one"]);
   const list = await h.ask({ action: "list" });
   assert.equal("sessions" in list && list.sessions.length, 8, "a list still has them all");
 });
@@ -94,6 +97,37 @@ test("Pi: a name of another's leaves its file unopened, any other name is read a
   session("swapped", swapped, `2026-12-25T10-00-00-000Z_${randomUUID()}`);
   assert.deepEqual(await h.read(swapped), says("swapped."), "known by its header, not its name");
   for (const id of [hidden, randomUUID()]) assert.deepEqual(await h.read(id), UNAVAILABLE);
+});
+
+test("Pi: a send finds a newer copy of its session under another's name, and reads no other file past its header", async (t) => {
+  const h = home(t, "pi"), sessions = join(h.root, "pi", "sessions", "--p--"), one = randomUUID(), asking = randomUUID();
+  const session = (id: string, file: string, version = 3) => put(join(sessions, `2026-12-25T10-00-00-000Z_${file}.jsonl`), [{ type: "session", version, id, cwd: h.project, timestamp: at(9) },
+    ...Array.from({ length: 40 }, (_, i) => ({ type: "message", id: `${i}`, parentId: i ? `${i - 1}` : null, timestamp: at(8), message: { role: "assistant", stopReason: "stop", content: "x".repeat(5000) } }))]);
+  put(join(h.root, "pi", "extensions", "10and2.ts"), []); writeFileSync(join(h.root, "pi", "extensions", "10and2.ts"), `${MARKER}\n`);
+  writeFileSync(join(h.root, "policy.json"), JSON.stringify({ projects: [h.project], actions: ["follow_up"], maxRuntimeMode: "full-access", agents: { pi: true } }));
+  const others = Array.from({ length: 5 }, () => session(randomUUID(), randomUUID()));
+  // The newest copy is in a format 10 & 2 doesn't know, so the send is refused; the older one alone would have been sent to.
+  const mine = session(one, one), copy = session(one, randomUUID(), 4), hour = new Date(Date.now() - 3_600_000);
+  utimesSync(mine, hour, hour);
+  // The most read of each file in one go.
+  const real = fs.readSync, open = fs.openSync, names = new Map<number, string>(), read = new Map<string, number>(), now = new Map<number, number>();
+  Object.assign(fs, { openSync: (p: any, ...a: any[]) => { const fd = (open as any)(p, ...a); names.set(fd, String(p)); now.set(fd, 0); return fd; },
+    readSync: (fd: any, ...a: any[]) => { const n = (real as any)(fd, ...a), p = names.get(fd)!; now.set(fd, now.get(fd)! + n); read.set(p, Math.max(read.get(p) ?? 0, now.get(fd)!)); return n; } });
+  syncBuiltinESMExports();
+  let result: Result;
+  try { result = await h.ask({ action: "send", id: `pi:${one}`, key: "k", message: "Go" }); } finally { Object.assign(fs, { readSync: real, openSync: open }); syncBuiltinESMExports(); }
+  assert.deepEqual(result, { ok: false, code: "refused", unknown: false });
+  assert.ok(read.has(copy), "the copy is looked at");
+  for (const other of others) assert.ok(read.get(other)! <= 64 * 1024, `read ${read.get(other)} bytes of another session`);
+  assert.deepEqual(await h.ask({ action: "send", id: `pi:${asking}`, key: "k2", message: "Go" }), { ok: false, code: "unavailable", unknown: false });
+});
+
+test("Gemini: a send still reads every session, since a later line can change a file's id", async (t) => {
+  const h = home(t, "gemini"), dir = join(h.root, ".gemini", "tmp", "project"), one = randomUUID(), other = randomUUID();
+  const head = (id: string) => ({ sessionId: id, projectHash: "h", startTime: at(9), lastUpdated: at(7), kind: "main" }), said = { id: "1", timestamp: at(8), type: "user", content: "Go" };
+  const paths = { one: put(join(dir, "chats", `session-2026-12-25T10-00-${one.slice(0, 8)}.jsonl`), [head(one), said]), other: put(join(dir, "chats", `session-2026-12-25T10-00-${other.slice(0, 8)}.jsonl`), [head(other), said]) };
+  writeFileSync(join(dir, ".project_root"), h.project);
+  assert.deepEqual(await opened(paths, () => h.ask({ action: "send", id: `gemini:${randomUUID()}`, key: "k", message: "Go" })), ["one", "other"]);
 });
 
 test("Gemini: a name holds only the start of an id, so the whole id inside decides, and none that fits reads them all", async (t) => {
@@ -216,7 +250,7 @@ test("OpenCode 2: one of 10 & 2's own sessions is found among them; one it didn'
 });
 
 // FakeCodex exposes a Unix socket. On Windows the adapter needs an installed Codex proxy.
-test("Codex: only the thread's own turns and question are asked for; a send still reads every thread", { skip: WINDOWS }, async (t) => {
+test("Codex: only the thread's own turns and question are asked for, by a read and by a send", { skip: WINDOWS }, async (t) => {
   const h = home(t, "codex"), fake = await FakeCodex.start(join(h.root, "codex"));
   t.after(() => fake.stop());
   const ask = (id: string) => fake.ask(id, "item/tool/requestUserInput", { questions: [{ id: "q", question: "Which one?", options: [] }] });
@@ -240,5 +274,13 @@ test("Codex: only the thread's own turns and question are asked for; a send stil
   assert.deepEqual(await h.read(parent.id), says("parent.", { progress: "Waiting on subagent: Look into it." }));
   for (const id of [sub.id, randomUUID()]) assert.deepEqual(await h.read(id), UNAVAILABLE);
   calls = await asked(async () => assert.deepEqual(await h.ask({ action: "send", id: `codex:${asking.id}`, key: "k", message: "A" }), { ok: false, code: "waiting", unknown: false }));
-  assert.equal(calls("thread/turns/list").length, 9);
+  assert.deepEqual(calls("thread/turns/list"), [asking.id]);
+  // Sent once, to that thread, whatever else waits; the same key again sends nothing.
+  const send = { action: "send", id: `codex:${one.id}`, key: "k2", message: "More" };
+  calls = await asked(async () => { for (let i = 0; i < 2; i++) assert.deepEqual(await h.ask(send), { ok: true }); });
+  assert.deepEqual([calls("thread/turns/list"), calls("turn/start")], [[one.id], [one.id]]);
+  // The call before may have closed as its own resume was still on its way, so only the thread nobody asked for is told.
+  const resumed = calls("thread/resume");
+  assert.ok(resumed.every((id) => id === one.id || id === asking.id) && resumed.includes(one.id), `resumed ${resumed}, not ${other.id}`);
+  assert.equal(fake.count("turn/start"), 1);
 });

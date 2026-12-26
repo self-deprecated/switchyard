@@ -71,5 +71,7 @@ export class Store {
     if (kind === "unsettle") this.db.prepare("UPDATE claude_overlay SET settledAt=NULL WHERE sessionId=?").run(id);
     if (kind === "unsnooze") this.db.prepare("UPDATE claude_overlay SET snoozedAt=NULL,snoozedUntil=NULL WHERE sessionId=?").run(id);
   }
+  /** Differs once anything is written here, by this process or another. */
+  version(): string { return JSON.stringify([this.db.prepare("PRAGMA data_version").get(), this.db.prepare("SELECT total_changes()").get()]); }
   close() { this.db.close(); }
 }

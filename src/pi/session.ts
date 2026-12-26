@@ -2,10 +2,11 @@
 // first line is a header `{type:"session",id,cwd,timestamp}`; every other line is an entry `{type,id,parentId,timestamp}`
 // and the entries form a tree. The active branch is the parent chain up from the file's last entry, which is where Pi
 // puts its leaf when it opens the session. Messages: `{type:"message",message:{role,content,stopReason?}}`.
-import { openSync, closeSync, readSync, fstatSync } from "node:fs";
+import { openSync, closeSync, readSync, fstatSync, type BigIntStats } from "node:fs";
 import type { ItemStatus, PastReply } from "../contract.ts";
 import { limited } from "../work.ts";
 import { Tail } from "../util.ts";
+import { digest, joins, recordAt, seenOf, type Reader, type Ref, type Seen, type State } from "../cache.ts";
 import { digestOf, newest, type Write } from "../typed.ts";
 
 /** A message's text: a string, or its text blocks joined. */
@@ -35,7 +36,25 @@ const PROMPT_CHARS = 20_000, NOTE_CHARS = 4000;
  * Every entry keeps only its parent, so the branch can be walked; messages keep what the briefing and reports read.
  * `u`: a user message (its words). `a`: an assistant message (how it stopped, its text). `t`: a tool result.
  */
-type Node = { id: string; p: string | null; at: string | null } & ({ k: "u"; text: string } | { k: "a"; stop: string | null; text: string } | { k: "t" } | { k: "o" });
+type Node = { id: string; p: string | null; at: string | null } & ({ k: "u"; text: string } | { k: "a"; stop: string | null; text: string; from: Where } | { k: "t" } | { k: "o" });
+/** Which bytes of the file an entry is. */
+type Where = [at: number, length: number];
+/** The words 10 & 2 keeps of an entry, from the entry itself: read once as it's met, and again when they're restored. */
+const nameIn = (e: any): string | null => e.name.trim() || null;
+const firstIn = (e: any): string => limited(asked(textOf(e.message.content).trim()));
+const saidIn = (e: any): { stop: string | null; text: string } => {
+  const stop = typeof e.message.stopReason === "string" ? e.message.stopReason : null, text = textOf(e.message.content);
+  return { stop, text: stop === "stop" || stop === "length" ? text : text.slice(0, NOTE_CHARS) };
+};
+
+/** What the entries of a branch come to so far, one after another (`step`): all that the ones after them go by. */
+type Reply = { runId: string | null; id: string; at: string; text: string; prompt: string | null; from: Where };
+type Fold = Omit<Projection, "progress" | "replies"> & {
+  progress: { text: string; from: Where } | null; prompt: { id: string; text: string } | null; replies: Map<string, Reply>;
+};
+const START: Fold = { status: "idle", unanswered: false, updatedAt: null, lastRunAt: null, wroteAt: null, progress: null, prompt: null, writes: [], replies: new Map() };
+/** The newest reply; of two at the same time, the one whose run came first. */
+const newestOf = (f: Fold): Reply | undefined => [...f.replies.values()].reduce<Reply | undefined>((a, b) => a && a.at.localeCompare(b.at) >= 0 ? a : b, undefined);
 
 export type Projection = {
   status: ItemStatus;
@@ -55,7 +74,7 @@ export type Projection = {
   writes: Write[];
 };
 
-export class PiSession {
+export class PiSession implements Reader {
   readonly path: string;
   offset = 0;
   id: string | null = null;
@@ -67,7 +86,8 @@ export class PiSession {
    * The first user message in the file (`asked`: a skill's own words), cut to its start and end (`limited`), and its time
    * (the header's, if the entry has none).
    */
-  first: { text: string; at: string | null } | null = null;
+  first: { text: string; at: string | null; from: Where } | null = null;
+  private named: Where | null = null;
   mtime = new Date(0).toISOString();
   /** The header was read and isn't a Pi session's. */
   invalid = false;
@@ -78,6 +98,21 @@ export class PiSession {
   private dropping = false;
   private inode: bigint | null = null;
   private cached: Projection | null = null;
+  /** What `cached` was made from. */
+  private folded: Fold = START;
+  file: BigIntStats | null = null;
+  seen: Seen | null = null;
+  stub = false;
+  /** Where the entry being applied is. */
+  private here: Where = [0, 0];
+  /**
+   * What another process had made of the file up to where this one read on (`restore`): the active branch, folded, with only
+   * its newest reply's words, and the ids of all the entries. Null once it's been read from its start.
+   */
+  private base: { fold: Fold; ids: string } | null = null;
+  private known: Set<string> | null = null;
+  /** Something came after `base` that it doesn't say enough for: all of it is read again before it's looked at. */
+  private lost = false;
   constructor(path: string) { this.path = path; }
 
   /** Reads what's new since the last read; with `limit`, stops once that many bytes of the file have been read. */
@@ -87,20 +122,24 @@ export class PiSession {
     try {
       // File ids as bigints: a Windows one (NTFS's, a sequence number in its high bits) is too big for a number.
       const st = fstatSync(fd, { bigint: true }), size = Number(st.size);
+      let last = 0;
       if ((this.inode !== null && this.inode !== st.ino) || size < this.offset) Object.assign(this, new PiSession(this.path));
-      this.inode = st.ino;
+      this.inode = st.ino; this.file = st;
       this.mtime = st.mtime.toISOString();
-      const buffer = Buffer.alloc(64 * 1024);
+      const joined = joins(fd, st, this.offset, this.seen);
+      const buffer = Buffer.alloc(this.offset < size ? 64 * 1024 : 0);
       while (this.offset < Math.min(size, limit)) {
         const n = readSync(fd, buffer, 0, Math.min(buffer.length, size - this.offset), this.offset);
         if (!n) break;
-        this.offset += n;
+        this.offset += n; last = n;
         const chunk = buffer.subarray(0, n);
         let pos = 0, end: number;
         while ((end = chunk.indexOf(10, pos)) !== -1) {
           if (!this.dropping) {
             let entry: unknown;
-            try { entry = JSON.parse(this.tail.end(chunk.subarray(pos, end)).toString("utf8")); } catch { entry = null; }
+            const bytes = this.tail.end(chunk.subarray(pos, end));
+            this.here = [this.offset - n + end - bytes.length, bytes.length];
+            try { entry = JSON.parse(bytes.toString("utf8")); } catch { entry = null; }
             this.apply(entry);
           }
           this.dropping = false;
@@ -111,6 +150,7 @@ export class PiSession {
         if (this.tail.length > 16 * 1024 * 1024) { this.tail.clear(); this.dropping = true; }
         this.cached = null;
       }
+      if (last) this.seen = seenOf(fd, st, this.offset, joined, buffer.subarray(0, last));
     } finally { closeSync(fd); }
   }
 
@@ -128,18 +168,24 @@ export class PiSession {
     const id = typeof e.id === "string" ? e.id : `#${this.lines}`;
     const parent = "parentId" in e ? (typeof e.parentId === "string" ? e.parentId : null) : this.last;
     const at = iso(e.timestamp);
-    if (e.type === "session_info" && typeof e.name === "string") this.name = e.name.trim() || null;
+    if (e.type === "session_info" && typeof e.name === "string") { this.name = nameIn(e); this.named = this.here; }
     let node: Node = { id, p: parent, at, k: "o" };
     if (e.type === "message" && e.message && typeof e.message === "object") {
       const m = e.message;
       if (m.role === "user") {
         const text = textOf(m.content);
         node = { id, p: parent, at, k: "u", text: text.slice(0, PROMPT_CHARS) };
-        if (this.first === null && text.trim()) this.first = { text: limited(asked(text.trim())), at: at ?? this.createdAt };
+        if (this.first === null && text.trim()) this.first = { text: firstIn(e), at: at ?? this.createdAt, from: this.here };
       } else if (m.role === "assistant") {
-        const stop = typeof m.stopReason === "string" ? m.stopReason : null, text = textOf(m.content);
-        node = { id, p: parent, at, k: "a", stop, text: stop === "stop" || stop === "length" ? text : text.slice(0, NOTE_CHARS) };
+        node = { id, p: parent, at, k: "a", ...saidIn(e), from: this.here };
       } else if (m.role === "toolResult") node = { id, p: parent, at, k: "t" };
+    }
+    if (this.base) {
+      // Only an entry that goes on from the last can be added to what was made of them: not one on another branch, nor one
+      // that takes an earlier one's id.
+      this.known ??= new Set(this.base.ids.split("\n"));
+      if (parent !== this.last || this.known.has(id)) this.lost = true;
+      this.known.add(id);
     }
     this.nodes.set(id, node);
     this.last = id;
@@ -157,36 +203,100 @@ export class PiSession {
     return out.reverse();
   }
 
-  /** What the active branch says: how its latest run ended, and every finished run's reply with the words that started it. */
+  /** What the active branch comes to, from `base` on when there is one. */
+  private fold(): Fold {
+    const from = this.base?.fold ?? START, f: Fold = { ...from, writes: [...from.writes], replies: new Map(from.replies) };
+    for (const node of this.base ? this.nodes.values() : this.branch()) this.step(f, node);
+    f.writes = newest(f.writes);
+    return f;
+  }
+  private step(f: Fold, node: Node) {
+    if (node.k === "o") return;
+    f.updatedAt = node.at ?? f.updatedAt;
+    if (node.k === "u") {
+      if (f.prompt && node.at) f.writes.push({ at: node.at, digest: digestOf(node.text), desk: false });
+      f.prompt = { id: node.id, text: node.text }; f.wroteAt = node.at;
+      f.status = "idle"; f.unanswered = true; f.progress = null;
+    } else if (node.k === "t") f.unanswered = true;
+    else {
+      f.unanswered = false;
+      if (node.text.trim()) f.progress = { text: node.text.slice(0, NOTE_CHARS), from: node.from };
+      const outcome: ItemStatus | null = node.stop === "stop" || node.stop === "length" ? "completed" : node.stop === "error" ? "failed" : node.stop === "aborted" ? "cancelled" : null;
+      if (outcome) {
+        f.status = outcome; f.lastRunAt = node.at ?? f.lastRunAt; f.progress = null;
+        if (outcome === "completed" && node.text.trim() && node.at) {
+          const runId = f.prompt?.id ?? null, before = this.base && newestOf(f);
+          // A clock that went back: which reply is the newest now can be one `base` doesn't have.
+          if (before && before.at.localeCompare(node.at) >= 0) this.lost = true;
+          f.replies.set(runId ?? node.id, { runId, id: node.id, at: node.at, text: node.text, prompt: f.prompt?.text ?? null, from: node.from });
+        }
+      } else f.status = "idle";
+    }
+  }
+  /**
+   * What the active branch says: how its latest run ended, and every finished run's reply with the words that started it
+   * (once restored, only the newest one's, without them, until it's read `whole`).
+   */
   get projection(): Projection {
     if (this.cached) return this.cached;
-    let status: ItemStatus = "idle", unanswered = false, updatedAt: string | null = null, lastRunAt: string | null = null, wroteAt: string | null = null;
-    let progress: string | null = null;
-    let prompt: { id: string; text: string } | null = null;
-    const writes: Write[] = [];
-    const replies = new Map<string, PastReply>();
-    for (const node of this.branch()) {
-      if (node.k === "o") continue;
-      updatedAt = node.at ?? updatedAt;
-      if (node.k === "u") {
-        if (prompt && node.at) writes.push({ at: node.at, digest: digestOf(node.text), desk: false });
-        prompt = { id: node.id, text: node.text }; wroteAt = node.at;
-        status = "idle"; unanswered = true; progress = null;
-      } else if (node.k === "t") unanswered = true;
-      else {
-        unanswered = false;
-        if (node.text.trim()) progress = node.text.slice(0, NOTE_CHARS);
-        const outcome: ItemStatus | null = node.stop === "stop" || node.stop === "length" ? "completed" : node.stop === "error" ? "failed" : node.stop === "aborted" ? "cancelled" : null;
-        if (outcome) {
-          status = outcome; lastRunAt = node.at ?? lastRunAt; progress = null;
-          if (outcome === "completed" && node.text.trim() && node.at) {
-            const runId = prompt?.id ?? null;
-            replies.set(runId ?? node.id, { runId, messageId: node.id, at: node.at, text: node.text, prompt: prompt?.text ?? null });
-          }
-        } else status = "idle";
-      }
-    }
-    this.cached = { status, unanswered, updatedAt, lastRunAt, wroteAt, progress, replies: [...replies.values()].sort((a, b) => b.at.localeCompare(a.at)), writes: newest(writes) };
-    return this.cached;
+    let f = this.fold();
+    if (this.lost) { this.whole(); f = this.fold(); }
+    this.folded = f;
+    const { prompt: _prompt, progress, replies, ...rest } = f;
+    return this.cached = { ...rest, progress: progress?.text ?? null, replies: [...replies.values()].sort((a, b) => b.at.localeCompare(a.at)).map(({ runId, id, at, text, prompt }) => ({ runId, messageId: id, at, text, prompt })) };
+  }
+
+  /** Whether the file was longer than what's been read of it when last looked at (true when it never was). */
+  get more(): boolean { return !this.file || this.offset < Number(this.file.size); }
+  /** Reads a restored one from its start, for all that `save` leaves out. One that's gone stays as it was. */
+  whole(): void {
+    if (!this.base && !this.stub) return;
+    const whole = new PiSession(this.path);
+    whole.read();
+    if (whole.offset) Object.assign(this, whole);
+  }
+  /**
+   * What another process needs to read on from the last whole line (cache.ts): never a word of the session, only where its
+   * name, its first words and its newest are. Null when those aren't there any more.
+   */
+  save(stub: boolean): State | null {
+    const { id, cwd, createdAt, version, invalid, lines, dropping } = this, offset = dropping ? this.offset : this.offset - this.tail.length;
+    const header = { stub, id, cwd, createdAt, version, invalid, lines, dropping, offset };
+    if (stub) return header;
+    void this.projection;
+    const { prompt, progress, replies, ...run } = this.folded, reply = newestOf({ ...START, replies }), ids = [...(this.base?.ids ? [this.base.ids] : []), ...this.nodes.keys()];
+    if ([...this.nodes.keys()].some((id) => id.includes("\n"))) return null;
+    let fd: number;
+    try { fd = openSync(this.path, "r"); } catch { return null; }
+    /** An entry's place and digest, when what's there still says `words`. */
+    const ref = <T,>([at, length]: Where, of: (e: any) => T, words: T): Ref => {
+      const bytes = Buffer.alloc(length);
+      if (readSync(fd, bytes, 0, length, at) !== length || of(JSON.parse(bytes.toString("utf8"))) !== words) throw new Error("The file isn't as it was.");
+      return [at, length, digest(bytes)];
+    };
+    const { first } = this;
+    try {
+      return { ...header, last: this.last, ids: ids.join("\n"), run, prompt: prompt?.id ?? null, name: this.name !== null && this.named ? ref(this.named, nameIn, this.name) : null,
+        first: first && { at: first.at, from: ref(first.from, firstIn, first.text) }, progress: progress && ref(progress.from, (e) => saidIn(e).text.slice(0, NOTE_CHARS), progress.text),
+        reply: reply && { runId: reply.runId, id: reply.id, at: reply.at, from: ref(reply.from, (e) => saidIn(e).text, reply.text) } };
+    } catch { return null; } finally { closeSync(fd); }
+  }
+  /**
+   * What `save` gave, with its words read from `fd`, the same file: throws when an entry isn't as it was. `header`: only
+   * that is wanted of it.
+   */
+  static restore(path: string, state: any, fd: number, header = false): PiSession {
+    const t = new PiSession(path), { id, cwd, createdAt, version, invalid, lines, dropping, offset } = state, st = fstatSync(fd, { bigint: true });
+    Object.assign(t, { id, cwd, createdAt, version, invalid, lines, dropping, offset, stub: state.stub || header, inode: st.ino, mtime: st.mtime.toISOString() });
+    if (t.stub) return t;
+    const words = <T,>(ref: Ref | null, of: (e: any) => T): { words: T; from: Where } | null => ref && { words: of(recordAt(fd, ref)), from: [ref[0], ref[1]] };
+    const name = words(state.name, nameIn), first = words(state.first?.from ?? null, firstIn), progress = words(state.progress, (e) => saidIn(e).text.slice(0, NOTE_CHARS)), said = words(state.reply?.from ?? null, (e) => saidIn(e).text);
+    if (name) { t.name = name.words; t.named = name.from; }
+    if (first) t.first = { text: first.words, at: state.first.at, from: first.from };
+    const { runId, id: messageId, at } = state.reply ?? {};
+    t.last = state.last;
+    t.base = { ids: state.ids, fold: { ...state.run, prompt: state.prompt === null ? null : { id: state.prompt, text: "" }, progress: progress && { text: progress.words, from: progress.from },
+      replies: new Map(said ? [[runId ?? messageId, { runId, id: messageId, at, text: said.words, prompt: null, from: said.from }]] : []) } };
+    return t;
   }
 }
