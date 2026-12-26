@@ -24,6 +24,17 @@ export type OwnChecks = Readonly<Record<string, CheckKind>>;
 
 type Entry = { re: RegExp; kind: CheckKind | ((m: RegExpExecArray) => CheckKind); label: (m: RegExpExecArray) => string; suite?: (m: RegExpExecArray) => string };
 /**
+ * The options before a script or a target, for a pattern: each a word (` -s`, ` --filter=api`), or one of `valued` with the
+ * word after it (` --filter api`). Every word is read one way only. Read two ways (`-w --silent` as one option with its
+ * value, or as two), each doubled the work for a command that's no check in the end: 26 options took 3 s, 40 hours.
+ * Only a run of valued options in a row (`-w -w x`) can still end in two ways: in pairs, each the value of the one before
+ * it, or with the last one taking `x`. Its pairs come first, as they always did, so what follows is found where it was.
+ */
+function options(valued: string, name = String.raw`[\w-]`): string {
+  const v = ` (?:${valued})(?= )`, word = String.raw` -${name}+(?:=\S+)?(?= )`, value = String.raw`(?!${word}) \S+`;
+  return `(?:(?:${v}${v})*(?:${v}(?!${v})(?:${value})?|${v}${v}${value}|(?!${v}))|(?!${v})${word})*`;
+}
+/**
  * The fixed table: a command's start (after `cd`, env assignments, `npx` and such) and what it is. The label is the
  * table's, so nothing from the command itself (a path, a test name) leaves the machine. `suite`, kept on the machine,
  * is what ran it when that's more than the label (`npm run test:unit` is `npm test:unit`); a `flags` group is options
@@ -31,7 +42,7 @@ type Entry = { re: RegExp; kind: CheckKind | ((m: RegExpExecArray) => CheckKind)
  */
 const TABLE: Entry[] = [
   // npm test, pnpm run check, yarn lint, bun run typecheck, npm run test:unit
-  { re: /^(npm|pnpm|yarn|bun)(?<flags>(?: (?:--filter|-F|-C|--dir|--prefix|--workspace|-w|--cwd) \S+| -{1,2}[\w-]+(?:=\S+)?)*)(?<run> run(?:-script)?)? (test|t|check|build|lint|typecheck|type-check|tsc)(?<suffix>:[\w:-]+)?(?=\s|$)/, kind: (m) => scriptKind(m[4]), label: (m) => `${m[1]} ${m[4] === "t" ? "test" : m[4]}`, suite: (m) => `${m[1]}${m[1] === "bun" && m.groups?.run ? " run" : ""} ${m[4] === "t" ? "test" : m[4]}${m.groups?.suffix ?? ""}` },
+  { re: new RegExp(String.raw`^(npm|pnpm|yarn|bun)(?<flags>${options("--filter|-F|-C|--dir|--prefix|--workspace|-w|--cwd")})(?<run> run(?:-script)?)? (test|t|check|build|lint|typecheck|type-check|tsc)(?<suffix>:[\w:-]+)?(?=\s|$)`), kind: (m) => scriptKind(m[4]), label: (m) => `${m[1]} ${m[4] === "t" ? "test" : m[4]}`, suite: (m) => `${m[1]}${m[1] === "bun" && m.groups?.run ? " run" : ""} ${m[4] === "t" ? "test" : m[4]}${m.groups?.suffix ?? ""}` },
   { re: /^(vitest|jest|mocha|ava|playwright test|deno test)(?=\s|$)/, kind: "test", label: (m) => m[1] },
   { re: /^node(?: [\w=-]+)* --test(?=\s|$)/, kind: "test", label: () => "node --test" },
   { re: /^(?:python3? -m )?(pytest|py\.test|unittest|tox|nox)(?=\s|$)/, kind: "test", label: (m) => (m[1] === "py.test" ? "pytest" : m[1]) },
@@ -40,9 +51,9 @@ const TABLE: Entry[] = [
   { re: /^swift (test|build)(?=\s|$)/, kind: (m) => (m[1] === "build" ? "build" : "test"), label: (m) => `swift ${m[1]}` },
   { re: /^xcodebuild(?=\s|$)(?=.*\s(test|build|build-for-testing|test-without-building)(?:\s|$))/, kind: (m) => (m[1].startsWith("test") ? "test" : "build"), label: () => "xcodebuild" },
   // make test, make -i test, just check, make -C api test
-  { re: /^(make|just)(?<flags>(?: (?:-[CfIjlo]|--directory|--file|--makefile|--include-dir|--jobs) \S+| -{1,2}[\w-]+(?:=\S+)?)*) (test|tests|check|build|lint)(?=\s|$)/, kind: (m) => scriptKind(m[3]), label: (m) => `${m[1]} ${m[3]}` },
+  { re: new RegExp(String.raw`^(make|just)(?<flags>${options("-[CfIjlo]|--directory|--file|--makefile|--include-dir|--jobs")}) (test|tests|check|build|lint)(?=\s|$)`), kind: (m) => scriptKind(m[3]), label: (m) => `${m[1]} ${m[3]}` },
   // ./gradlew test, mvn -q test, ./gradlew -p api test, mvn -pl api test
-  { re: /^(?:\.\/)?(gradlew|gradle|mvn)(?<flags>(?: (?:-p|--project-dir|-b|--build-file|-c|--settings-file|-f|--file|-pl|--projects|-rf|--resume-from|-D|-P|-x|--exclude-task) \S+| -{1,2}[\w.-]+(?:=\S+)?)*) (test|check|build)(?=\s|$)/, kind: (m) => scriptKind(m[3]), label: (m) => `${m[1]} ${m[3]}` },
+  { re: new RegExp(String.raw`^(?:\./)?(gradlew|gradle|mvn)(?<flags>${options("-p|--project-dir|-b|--build-file|-c|--settings-file|-f|--file|-pl|--projects|-rf|--resume-from|-D|-P|-x|--exclude-task", String.raw`[\w.-]`)}) (test|check|build)(?=\s|$)`), kind: (m) => scriptKind(m[3]), label: (m) => `${m[1]} ${m[3]}` },
   { re: /^(tsc|vue-tsc)(?=\s|$)/, kind: "build", label: (m) => m[1] },
   { re: /^(eslint|ruff check|biome (?:check|lint|ci)|oxlint|swiftlint|golangci-lint run|mypy|pyright|shellcheck|prettier --check)(?=\s|$)/, kind: (m) => (m[1] === "mypy" || m[1] === "pyright" ? "build" : "lint"), label: (m) => m[1].split(" ")[0] },
 ];
@@ -75,7 +86,8 @@ const WHOLE_RUNNERS = new Set(["npm test", "pnpm test", "yarn test", "vitest", "
 /** What runs a command without changing what it is: `npx`, `pnpm exec`, `uv run`, `time`, `timeout 600`. */
 const WRAPPER = String.raw`(?:env|time|nice|command|exec)\s+|timeout\s+(?:-\S+\s+)*\d+[smh]?\s+|(?:npx|bunx|pnpx)(?:\s+-y|\s+--yes)?\s+|(?:pnpm|yarn|npm)\s+exec\s+(?:--\s+)?|(?:uv|poetry|pipenv|hatch)\s+run\s+|nix\s+develop\s+(?:\S+\s+)?-c\s+|devenv\s+shell\s+`;
 /** An env var set for a command: `FOO=1`, `FOO="-k 'not slow'"`. */
-const ASSIGN = String.raw`[A-Za-z_]\w*=(?:"(?:[^"\\]|\\.)*"|'[^']*'|(?:[^\s"'\\]|\\.)*)`;
+const QUOTED = String.raw`(?:"(?:[^"\\]|\\.)*"|'[^']*')`, UNQUOTED = String.raw`(?:[^\s"'\\]|\\.)`;
+const ASSIGN = String.raw`[A-Za-z_]\w*=(?:${QUOTED}|${UNQUOTED}*)`;
 /** What a command starts with that isn't what it is: its env vars and wrappers (`CI=1 timeout 600 npx`). */
 const PREFIX = new RegExp(String.raw`^(?:${ASSIGN}\s+|${WRAPPER})+`);
 /** A shell running the command as a string, as Codex gives it: `bash -lc 'npm test'`; which shell (its string: `word`). */
@@ -279,7 +291,11 @@ function narrowingEnv(assignment: string): boolean {
 const SETS = new RegExp(String.raw`^(${ASSIGN})(?:\s+|$)`);
 const ONE_WRAPPER = new RegExp(`^(?:${WRAPPER})`);
 const EXPORT = /^(?:export|declare|typeset|readonly|local)(?:\s+-\w+)*\s+/;
-const ONLY_SETS = new RegExp(String.raw`^(?:${ASSIGN}\s*)+$`);
+/**
+ * Nothing but env vars. A value not in quotes ends at a space (`A=b=c` is one, never `A=b` and more, which doubled the work
+ * for each `=`), or before a quote as the next one's name (`A=bC="d"`), whose letter no backslash is for.
+ */
+const ONLY_SETS = new RegExp(String.raw`^(?:[A-Za-z_]\w*=(?:${QUOTED}|${UNQUOTED}*(?=\s|$)|${UNQUOTED}+(?<=(?:\w|(?<!\\)(?:\\\\)*)[A-Za-z_]\w*=)${QUOTED})\s*)+$`);
 /** The env vars a command sets for what it runs: `FOO=1 npm test`, `env FOO=1 …`, `export FOO=1`. */
 function assignments(cmd: string): string[] {
   let c = cmd.replace(/\s+/g, " ").trim().replace(/^[({]\s*/, "").replace(/^(?:do|then|else|if|elif|while|until)\s+/, "").replace(EXPORT, "");
@@ -320,7 +336,7 @@ const WHERE: { re: RegExp; folder: string[]; valued: string[]; flags: string[] }
 
 /**
  * Where a check ran and what it ran, never sent: `suite\tdir\targs`. `suite` is what ran it with the options that pick
- * its package (`WHERE`); `dir` the folder the line's `cd`s (and a folder option) moved to (`folderOf`; `stepsOf` puts it
+ * its package (`WHERE`); `dir` the folder the line's `cd`s (and a folder option) moved to (`foldersOf`; `stepsOf` puts it
  * under the folder the work system ran it in); `args` the rest of its words as written, but redirections. Undefined
  * for the label's own runner with nothing else, from where the line started.
  */
@@ -354,14 +370,14 @@ function moved(dir: string, target: string | undefined): string {
 }
 
 /**
- * The folder line command `i` runs in, relative to where the line started, from the `cd`s (and `pushd`s) before it: a
- * subshell's (`(cd api) && npm test`) only while it lasts. "?" when one can't be read.
+ * The folder each of a line's commands runs in, relative to where the line started, from the `cd`s (and `pushd`s) before
+ * it: a subshell's (`(cd api) && npm test`) only while it lasts. "?" when one can't be read.
  */
-function folderOf(segs: { cmd: string }[], i: number): string {
-  const frames: string[] = [];
+function foldersOf(segs: { cmd: string }[]): string[] {
+  const frames: string[] = [], out: string[] = [];
   let dir = "";
-  for (let n = 0; n < i; n++) {
-    const raw = segs[n].cmd;
+  for (const { cmd: raw } of segs) {
+    out.push(dir);
     for (let k = /^\(*/.exec(raw)![0].length; k > 0; k--) frames.push(dir);
     const c = bare(raw);
     const cd = /^(?:cd|pushd)(?:\s+-[LPe@]+)*(?:\s+(.+))?$/.exec(c);
@@ -369,7 +385,7 @@ function folderOf(segs: { cmd: string }[], i: number): string {
     else if (/^popd(?=\s|$)/.test(c)) dir = "?";
     for (let k = /\)*$/.exec(raw)![0].length; k > 0 && frames.length; k--) dir = frames.pop()!;
   }
-  return dir;
+  return out;
 }
 
 /**
@@ -480,9 +496,10 @@ export function checksIn(line: string, own: OwnChecks = {}): Ran | null {
   const lined = exit && segs.slice(0, last).every(before) && (tee < 0 || plainWords(segs[tee].cmd)?.[0] === "tee");
   const of = (k: CheckKind) => hits.filter((h) => h.kind === k).length;
   const several = segs.some((s) => LOOP.test(lead(s.cmd))) || hits.some((h) => of(h.kind) > 1) || at.some((i) => severalWorkspaces(segs[i].cmd));
+  const dirs = foldersOf(segs);
   const found = hits.map((h, n) => {
     const i = at[n];
-    const dir = folderOf(segs, i);
+    const dir = dirs[i];
     const scope = scopeOf(h, dir);
     if (h.kind === "test") {
       const w = lined ? plainWords(segs[i].cmd) : null;
