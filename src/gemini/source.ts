@@ -11,7 +11,7 @@ import { dirname, join, resolve } from "node:path";
 import type { RuntimeMode } from "../policy.ts";
 import type { Found, Source } from "../acp/adapter.ts";
 import type { Settings } from "../acp/turn.ts";
-import { recentProcesses, type Proc } from "../acp/processes.ts";
+import { recentProcesses, type Listed } from "../acp/processes.ts";
 import { GeminiSession } from "./session.ts";
 
 /** Gemini's own folder: `$GEMINI_CLI_HOME/.gemini`, else `~/.gemini`. */
@@ -37,9 +37,11 @@ export class GeminiSource implements Source {
   readonly dir: string;
   private readonly readers = new Map<string, GeminiSession>();
   private readonly roots = new Map<string, string>();
-  private readonly procs: (match: (args: string[]) => boolean) => Proc[];
+  private readonly procs: (match: (args: string[]) => boolean) => Listed;
+  /** Left out of the last `open` only because processes couldn't be listed (`Source.unsure`). */
+  unsure = new Set<string>();
 
-  constructor(opts: { dir?: string; command?: string[]; processes?: (match: (args: string[]) => boolean) => Proc[] } = {}) {
+  constructor(opts: { dir?: string; command?: string[]; processes?: (match: (args: string[]) => boolean) => Listed } = {}) {
     this.dir = resolve(opts.dir ?? geminiDir());
     this.command = opts.command ?? ["gemini", "--acp"];
     this.procs = opts.processes ?? recentProcesses();
@@ -121,9 +123,10 @@ export class GeminiSource implements Source {
 
   open(found: Found[], own: Set<number>): Set<string> {
     const out = new Set<string>();
+    this.unsure = new Set();
     // No session to tell open: no need to list processes, which is the slow part of a scan.
     if (!found.length) return out;
-    const running = this.procs(isGemini).filter((p) => !own.has(p.pid));
+    const { procs, failed } = this.procs(isGemini), running = procs.filter((p) => !own.has(p.pid));
     for (const f of found) {
       for (const p of running) {
         // Started before the session was last written, in its folder (or anywhere, where the folder can't be read).
@@ -131,6 +134,7 @@ export class GeminiSource implements Source {
         const named = p.args.some((a) => a === f.id || (a.length >= 8 && f.id.startsWith(a) && /^[0-9a-f-]+$/.test(a)));
         if (named || (here && p.startMs <= f.mtimeMs + 2000)) { out.add(f.id); break; }
       }
+      if (failed && !out.has(f.id)) this.unsure.add(f.id);
     }
     return out;
   }

@@ -2,13 +2,13 @@
 // (fixtures/acp/agent.mjs) continuing and starting sessions through the detached runner, and what a launch sets.
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { AcpAdapter } from "../src/acp/adapter.ts";
 import { changes } from "../src/acp/turn.ts";
-import { parseLsofCwd, parsePs, processes, recentProcesses, windowsArgs, type Proc } from "../src/acp/processes.ts";
+import { parseLsofCwd, parsePs, processes, recentProcesses, windowsArgs, type Listed, type Proc } from "../src/acp/processes.ts";
 import { GeminiSession } from "../src/gemini/session.ts";
 import { linuxStartMs } from "../src/claude/registry.ts";
 import { GeminiSource, isGemini } from "../src/gemini/source.ts";
@@ -20,7 +20,7 @@ import { createServer } from "node:net";
 import { spawn, type ChildProcess } from "node:child_process";
 import type { Action, LaunchProfile } from "../src/contract.ts";
 import type { Policy } from "../src/policy.ts";
-import { NODE, nodeBin, nodeCommand, removeDir, SLOW } from "./fixtures/platform.ts";
+import { NODE, nodeBin, nodeCommand, removeDir, SLOW, WINDOWS } from "./fixtures/platform.ts";
 
 const agentScript = resolve(import.meta.dirname, "fixtures", "acp", "agent.mjs");
 const runner = resolve(import.meta.dirname, "fixtures", "acp", "turn.ts");
@@ -197,8 +197,8 @@ test("processes on Linux: a process's start from its start ticks and the compute
   const marker = `acp-start-${randomUUID()}`, spawnedAt = Date.now();
   const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)", marker], { stdio: "ignore" });
   t.after(() => child.kill());
-  await until(() => processes((args) => args.includes(marker), "linux").length > 0);
-  const [p] = processes((args) => args.includes(marker), "linux");
+  await until(() => !!processes((args) => args.includes(marker), "linux")?.length);
+  const [p] = processes((args) => args.includes(marker), "linux") ?? [];
   assert.equal(p?.pid, child.pid);
   // btime is in whole seconds.
   assert.ok(Math.abs(p!.startMs - spawnedAt) < 1500, `started ${p!.startMs - spawnedAt} ms from when it was spawned`);
@@ -208,17 +208,17 @@ test("processes are listed at most once in a while, and not at all when there's 
   let clock = 0, lists = 0;
   const procs: Proc[] = [{ pid: 7, args: ["gemini"], cwd: "/p", startMs: 0 }];
   const recent = recentProcesses(() => { lists++; return procs; }, 10_000, () => clock);
-  assert.equal(recent(isGemini), procs); assert.equal(recent(isGemini), procs);
+  assert.equal(recent(isGemini).procs, procs); assert.equal(recent(isGemini).procs, procs);
   assert.equal(lists, 1, "a burst of scans lists once");
   clock = 10_000; recent(isGemini);
   assert.equal(lists, 2, "listed again once it's old");
   let asked = 0;
-  const source = new GeminiSource({ dir: "/nonexistent", processes: () => { asked++; return procs; } });
+  const source = new GeminiSource({ dir: "/nonexistent", processes: () => { asked++; return { procs, failed: false }; } });
   assert.deepEqual([...source.open([], new Set())], []);
   assert.equal(asked, 0, "no sessions: no process listing");
 });
 
-type Opts = { policy?: Partial<Policy>; procs?: Proc[]; env?: Record<string, string> };
+type Opts = { policy?: Partial<Policy>; procs?: Proc[]; processes?: (match: (args: string[]) => boolean) => Listed; env?: Record<string, string> };
 /** A private Gemini folder, a project, the fake ACP agent as `gemini --acp`, and an adapter over them. */
 function harness(t: TestContext, opts: Opts = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "acp-test-"))), gemini = join(root, ".gemini"), cwd = join(root, "project"), log = join(root, "acp.jsonl");
@@ -228,7 +228,7 @@ function harness(t: TestContext, opts: Opts = {}) {
   const policy: Policy = { brain: "wss://brain.invalid/connector", projects: [cwd], actions: ["follow_up", "settle", "snooze", "archive", "start_work"], maxRuntimeMode: "full-access",
     claude: false, t3: false, codex: false, opencode: false, pi: false, gemini: true, steer: true, answer: true, limits: {}, worktreeBase: "HEAD", ...opts.policy };
   const procs = opts.procs ?? [];
-  const source = new GeminiSource({ dir: gemini, command: nodeCommand(agentScript), processes: () => procs });
+  const source = new GeminiSource({ dir: gemini, command: nodeCommand(agentScript), processes: opts.processes ?? (() => ({ procs, failed: false })) });
   const logs: string[] = [];
   const adapter = new AcpAdapter({ policy, source, db: join(root, "gemini.db"), stateDir: join(root, "state"), nodeBin, entryScript: runner, readCacheMs: 0,
     log: (s) => logs.push(s), acceptanceTimeoutMs: 8000 * SLOW });
@@ -309,6 +309,41 @@ test("Gemini through ACP: a permission is never granted, a plan starts in plan m
   assert.deepEqual(await h.adapter.execute(follow(s.id, "x"), "p2"), { ok: false, error: refused });
   // Not what Driver's own run wrote, though: that's its own (once that run has ended).
   await until(async () => (await h.adapter.check(follow(id, "x"))) === null);
+});
+
+/** A `powershell.exe` on PATH that answers with `say`'s processes, or fails while they're null. */
+function fakePowershell(t: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), "fake-powershell-")), answer = join(dir, "answer.json");
+  writeFileSync(join(dir, "powershell.exe"), `#!/bin/sh\necho x >> "${dir}/starts"\nexec cat "${answer}"\n`);
+  chmodSync(join(dir, "powershell.exe"), 0o755);
+  const say = (procs: { pid: number; line: string; startMs: number }[] | null) => {
+    if (procs) writeFileSync(answer, JSON.stringify(procs.map((p) => ({ ProcessId: p.pid, CommandLine: p.line, Start: new Date(p.startMs).toISOString() }))));
+    else if (existsSync(answer)) unlinkSync(answer);
+  };
+  t.after(() => removeDir(dir));
+  return { say, starts: () => existsSync(join(dir, "starts")) ? readFileSync(join(dir, "starts"), "utf8").length / 2 : 0, env: { PATH: `${dir}${delimiter}${process.env.PATH}` } };
+}
+
+test("Gemini through ACP: a process listing that fails isn't an answer: nothing is sent, and the list keeps the last good one", { skip: WINDOWS && "the fake is a shell script" }, async (t) => {
+  const shell = fakePowershell(t), other = { pid: 4, line: "System", startMs: 0 }, open = { pid: 999_999, line: "gemini", startMs: Date.now() - 3_600_000 };
+  const h = harness(t, { env: shell.env, processes: recentProcesses((m) => processes(m, "win32"), 0) }), s = h.session("Tidy the docs", "Tidied.");
+  // Nothing has been listed yet: a terminal could hold it.
+  await h.adapter.start();
+  const unknown = "10 & 2 can't verify whether a terminal holds that session right now.";
+  assert.equal(await h.adapter.check(follow(s.id, "x")), unknown);
+  assert.deepEqual(await h.adapter.execute(follow(s.id, "x"), "f1"), { ok: false, error: unknown });
+  assert.deepEqual(h.adapter.refusals(), { [s.id]: { follow_up: unknown } });
+  assert.equal((await h.adapter.list())[0]?.status, "completed", "still listed");
+  shell.say([other]);
+  assert.equal(await h.adapter.check(follow(s.id, "x")), null, "listed, and no Gemini runs");
+  shell.say([other, open]);
+  assert.match(await h.adapter.check(follow(s.id, "x")) ?? "", /open in Gemini CLI/);
+  shell.say(null);
+  assert.match(await h.adapter.check(follow(s.id, "x")) ?? "", /open in Gemini CLI/, "as the last good listing had it, not closed");
+  assert.ok(!h.requests().some((r) => r.method === "session/prompt"));
+  // PowerShell can fail and still exit 0, with nothing or an empty list written.
+  shell.say([]);
+  assert.match(await h.adapter.check(follow(s.id, "x")) ?? "", /open in Gemini CLI/);
 });
 
 test("Gemini through ACP: a mode the agent refuses stops the turn before anything is sent, and says why", async (t) => {

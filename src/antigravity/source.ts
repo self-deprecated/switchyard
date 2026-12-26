@@ -15,7 +15,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { RuntimeMode } from "../policy.ts";
 import type { Found, Source } from "../acp/adapter.ts";
 import type { Settings } from "../acp/turn.ts";
-import { recentProcesses, type Proc } from "../acp/processes.ts";
+import { recentProcesses, type Listed } from "../acp/processes.ts";
 import { AntigravitySession } from "./session.ts";
 
 export const antigravityDir = (home = homedir()) => join(home, ".gemini", "antigravity-cli");
@@ -42,9 +42,11 @@ export class AntigravitySource implements Source {
   readonly worktrees = join(".antigravity", "worktrees");
   readonly dir: string;
   private readonly readers = new Map<string, AntigravitySession>();
-  private readonly procs: (match: (args: string[]) => boolean) => Proc[];
+  private readonly procs: (match: (args: string[]) => boolean) => Listed;
+  /** Left out of the last `open` only because processes couldn't be listed (`Source.unsure`). */
+  unsure = new Set<string>();
 
-  constructor(opts: { dir?: string; command?: string[]; processes?: (match: (args: string[]) => boolean) => Proc[] } = {}) {
+  constructor(opts: { dir?: string; command?: string[]; processes?: (match: (args: string[]) => boolean) => Listed } = {}) {
     this.dir = resolve(opts.dir ?? antigravityDir());
     this.command = opts.command ?? ["agy", "acp"];
     this.procs = opts.processes ?? recentProcesses();
@@ -109,7 +111,9 @@ export class AntigravitySource implements Source {
   open(found: Found[]): Set<string> {
     const held = found.filter((f) => this.wal(f.id));
     // A crash can leave the file behind: it only counts while some `agy` runs.
-    return new Set(held.length && this.procs(isAntigravity).length ? held.map((f) => f.id) : []);
+    const { procs, failed } = held.length ? this.procs(isAntigravity) : { procs: [], failed: false }, ids = held.map((f) => f.id);
+    this.unsure = new Set(failed && !procs.length ? ids : []);
+    return new Set(procs.length ? ids : []);
   }
 
   /**

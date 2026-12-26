@@ -8,28 +8,34 @@ import { linuxStartMs, parsePsStart, procStart } from "../claude/registry.ts";
 /** A running process: its arguments, its working folder (null when it can't be read), and when it started (ms). */
 export type Proc = { pid: number; args: string[]; cwd: string | null; startMs: number };
 
-/** Every process of this user whose arguments `match` says is the agent. */
-export function processes(match: (args: string[]) => boolean, platform = process.platform): Proc[] {
+/**
+ * Every process of this user whose arguments `match` says is the agent; null when they couldn't be listed (a slow
+ * PowerShell reached its time limit), which says nothing about what's running.
+ */
+export function processes(match: (args: string[]) => boolean, platform = process.platform): Proc[] | null {
   try {
     if (platform === "linux") return linux(match);
     if (platform === "darwin") return darwin(match);
     return windows(match);
-  } catch { return []; }
+  } catch { return null; }
 }
+
+/** What's known of an agent's processes: the last listing that worked, and whether the newest one failed. */
+export type Listed = { procs: Proc[]; failed: boolean };
 
 /**
  * `processes`, kept for `ttlMs` per `match`: macOS's `ps` and `lsof` and Windows' PowerShell take seconds and hold the
  * connector up while they run, and a scan runs on every burst of file events. A terminal opened meanwhile is seen at
- * the next listing.
+ * the next listing. One that fails keeps the last answer, so the list doesn't flip an open session to closed, and says so.
  */
-export function recentProcesses(list: (match: (args: string[]) => boolean) => Proc[] = processes, ttlMs = 10_000, now = Date.now): (match: (args: string[]) => boolean) => Proc[] {
-  const kept = new Map<(args: string[]) => boolean, { at: number; procs: Proc[] }>();
+export function recentProcesses(list: (match: (args: string[]) => boolean) => Proc[] | null = processes, ttlMs = 10_000, now = Date.now): (match: (args: string[]) => boolean) => Listed {
+  const kept = new Map<(args: string[]) => boolean, Listed & { at: number }>();
   return (match) => {
     const last = kept.get(match);
-    if (last && now() - last.at < ttlMs) return last.procs;
-    const procs = list(match);
-    kept.set(match, { at: now(), procs });
-    return procs;
+    if (last && now() - last.at < ttlMs) return last;
+    const procs = list(match), next = { at: now(), procs: procs ?? last?.procs ?? [], failed: procs === null };
+    kept.set(match, next);
+    return next;
   };
 }
 
@@ -71,9 +77,15 @@ export function parseLsofCwd(text: string): Map<number, string> {
   return out;
 }
 
+/** A listing always has a process in it, this one at least: with none, it failed without saying so. */
+function listed<T>(rows: T[]): T[] {
+  if (!rows.length) throw new Error("No processes listed");
+  return rows;
+}
+
 function darwin(match: (args: string[]) => boolean): Proc[] {
   const env = { ...process.env, LC_ALL: "C" };
-  const found = parsePs(execFileSync("ps", ["-axww", "-o", "pid=,lstart=,args="], { encoding: "utf8", timeout: 3000, env, maxBuffer: 16 * 1024 * 1024 }))
+  const found = listed(parsePs(execFileSync("ps", ["-axww", "-o", "pid=,lstart=,args="], { encoding: "utf8", timeout: 3000, env, maxBuffer: 16 * 1024 * 1024 })))
     .filter((p) => p.pid !== process.pid && match(p.args));
   if (!found.length) return [];
   let cwds = new Map<number, string>();
@@ -87,7 +99,7 @@ function windows(match: (args: string[]) => boolean): Proc[] {
   const json = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
     "Get-CimInstance Win32_Process | Select-Object ProcessId,CommandLine,@{n='Start';e={$_.CreationDate.ToUniversalTime().ToString('o')}} | ConvertTo-Json -Compress"],
   { encoding: "utf8", timeout: 10_000, windowsHide: true, maxBuffer: 32 * 1024 * 1024 });
-  const rows: any[] = [JSON.parse(json || "[]")].flat();
+  const rows: any[] = listed([JSON.parse(json || "[]")].flat());
   return rows.filter((r) => typeof r?.CommandLine === "string" && r.ProcessId !== process.pid)
     .map((r) => ({ pid: Number(r.ProcessId), args: windowsArgs(String(r.CommandLine)), cwd: null, startMs: Date.parse(r.Start) }))
     .filter((p) => Number.isFinite(p.startMs) && match(p.args));

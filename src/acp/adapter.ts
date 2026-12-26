@@ -54,6 +54,8 @@ export interface Source {
   find(id: string, purpose?: "setup"): Found | null;
   /** Which of these are open in the agent itself now (a terminal, an editor), apart from Driver's own runs (`own` pids). */
   open(found: Found[], own: Set<number>): Set<string>;
+  /** Those the last `open` left out only because processes couldn't be listed: any of them could be open. */
+  readonly unsure?: Set<string>;
   /** `open` is a guess from when sessions were last written (Gemini's), so what Driver's own last run wrote can look open. */
   readonly openGuessed?: boolean;
   /** What a launch with this mode sets: the agent's mode and options (approvals). Plan: its plan mode. */
@@ -106,7 +108,7 @@ const questionText = (q: Question) => `${q.title}${q.options.length ? ` Options:
 /** The narrower of two runtime modes. */
 const lower = (a: RuntimeMode, b: RuntimeMode): RuntimeMode => RUNTIME_MODES.indexOf(a) <= RUNTIME_MODES.indexOf(b) ? a : b;
 
-type Row = { found: Found; open: boolean; live: Reach | null; item: WorkItem };
+type Row = { found: Found; open: boolean; unsure: boolean; live: Reach | null; item: WorkItem };
 
 export class AcpAdapter implements Adapter {
   readonly name: string;
@@ -230,7 +232,8 @@ export class AcpAdapter implements Adapter {
       // when a session was written and would take that for a terminal's. A lock (Copilot's) is exact.
       const ranAt = this.source.openGuessed ? this.remembered(f.id).ranAt : null;
       const live = running.has(f.id) ? null : lives.get(f.id) ?? null;
-      const p = f.projection, isOpen = !!live || (open.has(f.id) && !running.has(f.id) && !(ranAt !== null && f.mtimeMs <= ranAt + 3000));
+      const elsewhere = !running.has(f.id) && !(ranAt !== null && f.mtimeMs <= ranAt + 3000);
+      const p = f.projection, isOpen = !!live || (open.has(f.id) && elsewhere), unsure = !isOpen && elsewhere && !!this.source.unsure?.has(f.id);
       const question = live?.questions[0] ? questionText(live.questions[0]) : f.question;
       const pending = isOpen && !!question;
       // The extension can ask the same words twice. Include its own ID when it has one.
@@ -249,7 +252,7 @@ export class AcpAdapter implements Adapter {
         parentId: null, pendingQuestion: pending, questionId: pending ? hash(questionKey).slice(0, 16) : null,
         lastRunAt, wroteAt: p.wroteAt, createdAt: f.createdAt,
       };
-      next.set(f.id, { found: f, open: isOpen, live, item });
+      next.set(f.id, { found: f, open: isOpen, unsure, live, item });
     }
     this.rows = next;
     this.roots.clear();
@@ -265,7 +268,7 @@ export class AcpAdapter implements Adapter {
     const changed: string[] = []; let urgent = false;
     for (const [id, row] of next) {
       const w = row.item, reply = row.found.projection.replies[0];
-      const key = JSON.stringify([w.status, w.title, w.settled, w.snoozedUntil, w.questionId, w.lastRunAt, row.open, reply?.messageId, reply?.text]);
+      const key = JSON.stringify([w.status, w.title, w.settled, w.snoozedUntil, w.questionId, w.lastRunAt, row.open, row.unsure, reply?.messageId, reply?.text]);
       if (this.keys.get(id) !== key) { changed.push(id); urgent ||= w.pendingQuestion && this.questions.get(id) !== w.questionId; }
       this.keys.set(id, key); this.questions.set(id, w.questionId ?? null);
     }
@@ -372,6 +375,7 @@ export class AcpAdapter implements Adapter {
       ? `It's waiting for your answer in ${name}. Answer it there${hint ? `. ${hint}` : ": 10 & 2 can't reach it."}`
       : `It's open in ${name}, where 10 & 2 can't reach it. Say it there, or close it${hint ? `. ${hint}` : "."}`;
     if (this.store.run(id)) return "10 & 2 is already running that session, or can't yet tell that its last run ended.";
+    if (row.unsure) return "10 & 2 can't verify whether a terminal holds that session right now.";
     if (!existsSync(row.found.cwd)) return "That session's folder isn't on this computer anymore.";
     return this.source.exceeds?.(this.runtimeOf(id)) ?? null;
   }
