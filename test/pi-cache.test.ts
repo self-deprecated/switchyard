@@ -13,7 +13,7 @@ import { PiAdapter } from "../src/pi/adapter.ts";
 import { PiSession } from "../src/pi/session.ts";
 import { harness } from "./fixtures/pi/helpers.ts";
 import { assertPrivate, NODE, WINDOWS } from "./fixtures/platform.ts";
-import { seeded } from "./fixtures/rescan.ts";
+import { seeded, settle } from "./fixtures/rescan.ts";
 
 type Harness = ReturnType<typeof harness>;
 type Options = Partial<Harness["options"]> & { only?: string; exact?: boolean };
@@ -146,6 +146,13 @@ test("processes that share the cache, one killed as it saves, all end right", as
   for (const f of files.slice(0, 5)) { f.user("More?"); f.assistant("More."); }
   assert.deepEqual(await Promise.all([start(), start(), start()]), Array(3).fill({ code: 0, out: "30" }));
   assert.equal((await once(t, h, list)).parsed, 0); await same(t, h);
+});
+
+test("what's been written since the last look, and is read as the older replies are asked for, still shows", async (t) => {
+  const h = harness(t), s = h.completed(); s.user("ASK two"); s.assistant("Two."); settle(join(h.agent, "sessions")); await once(t, h, list);
+  // A name alone: nothing of the turns says that more was read.
+  const a = h.reopen({ readCacheMs: 1e9 }); await a.start(); s.add({ type: "session_info", name: "Renamed" });
+  assert.equal((await a.replies(s.id)).length, 2); (a as any).look(); assert.equal((await a.list())[0]!.title, "Renamed");
 });
 
 test("after any changes, a restart says what a process with no cache does", async (t) => {

@@ -65,9 +65,9 @@ async function home(t: TestContext, each: number, at: (n: number) => string, pro
       projection: { first: { text: "Go", at: ago(n) }, replies: [{ runId: "r", messageId: "m", text: "Done.", at: ago(n) }], progress: null, status: "completed", updatedAt: ago(n), lastRunAt: ago(n), wroteAt: ago(n), unanswered: false } } as unknown as Found);
   }
   db.db.exec("COMMIT");
-  const policy = { brain: "wss://brain.invalid/connector", projects: projects ?? [work], actions: ["follow_up", "start_work"], maxRuntimeMode: "full-access", steer: true, answer: true, limits: {}, settledDays: "all",
+  const policy = { brain: "wss://brain.invalid/connector", projects: projects ?? [work], actions: ["follow_up", "start_work", "settle"], maxRuntimeMode: "full-access", steer: true, answer: true, limits: {}, settledDays: "all",
     ...Object.fromEntries(AGENTS.map((a) => [a, true])) } as unknown as Policy;
-  const source = { agent: "gemini", name: "Gemini CLI", worktrees: join(".gemini", "worktrees"), sessions: () => found, open: () => new Set(), dirs: () => [], find: (id: string) => found.find((f) => f.id === id) ?? null, models: async () => [] } as unknown as Source;
+  const source = { agent: "gemini", name: "Gemini CLI", worktrees: join(".gemini", "worktrees"), sessions: () => found, again: (f: Found) => f, open: () => new Set(), dirs: () => [], find: (id: string) => found.find((f) => f.id === id) ?? null, models: async () => [] } as unknown as Source;
   // Rows are kept for the whole test, unless a test drops them: what's looked at then is the list's own.
   const own = (name: string) => ({ policy, db: join(root, `${name}.db`), stateDir: join(root, name + "-state"), log: () => {}, readModels: false, readCacheMs: 600_000 });
   const adapters = { claude: new ClaudeAdapter({ ...own("claude"), configDir: join(root, "claude"), listenHooks: false, readVersion: false } as any), pi: new PiAdapter({ ...own("pi"), agentDir: join(root, "pi") } as any),
@@ -76,7 +76,7 @@ async function home(t: TestContext, each: number, at: (n: number) => string, pro
   t.after(async () => { for (const a of Object.values(adapters)) await a.close(); db.close(); removeDir(root); });
   await Promise.all(Object.values(adapters).map((a) => a.start()));
   const local = new Local(Object.entries(adapters).map(([prefix, adapter]): LocalAdapter => ({ prefix, adapter })), policy);
-  return { root, work, policy, local, adapters, scanAll: () => { for (const a of Object.values(adapters)) { a.scannedAt = a.lookedAt = a.liveAt = 0; a.held = null; } } };
+  return { root, work, policy, local, adapters, scanAll: () => { for (const a of Object.values(adapters)) { a.scannedAt = a.lookedAt = a.liveAt = 0; if (typeof a.held !== "function") a.held = null; } } };
 }
 
 test("100 sessions in one folder: a list or view looks there no more than for 5", async (t) => {
@@ -135,6 +135,23 @@ test("nothing is kept for the next list or view: a folder that goes, comes back,
     a.docContext = (i: string, c: ProjectCheck) => { const ctx = was.call(a, i, c); if (i === id) seen.push(ctx?.projectRoot ?? null); return ctx; }; return h.local.list().then(() => { delete a.docContext; return new Set(seen); }); };
   assert.deepEqual(await rootNow(), new Set([app]));
   rmSync(join(app, ".git"), { recursive: true }); mkdirSync(join(h.work, ".git")); assert.deepEqual(await rootNow(), new Set([h.work]));
+});
+
+test("settling a session, and reading a few of OpenCode's, look at a folder no more for 100 sessions than for 5, and look anew each time", async (t) => {
+  const count = async (each: number) => {
+    const h = await home(t, each, () => "app"), folder = join(h.work, "app"), out: Record<string, number> = {}; mkdirSync(join(folder, ".git")); h.scanAll(); await h.local.list();
+    for (const [name, a] of Object.entries(h.adapters)) {
+      const [id] = [...a.rows.keys()], settle = async () => { assert.deepEqual(await a.execute({ kind: "settle", itemId: id }, `s-${randomUUID()}`), { ok: true }, name); };
+      out[name] = (await looks(folder, settle)).length; assert.ok(out[name]! > 0); clearTimeout(a.debounce); a.debounce = null;
+    }
+    const open = h.adapters.opencode, ids = [...open.rows.keys()]; for (const id of ids) open.cache.delete(id);
+    out["a few"] = (await looks(folder, () => open.scanOnce(false, { ids, written: false }))).length; assert.ok(out["a few"]! > 0); assert.equal(open.rows.size, each);
+    // Out of the policy's folders since: the very next look at one session says so.
+    const away = join(h.root, "away"); renameSync(folder, away); symlinkSync(away, folder, "junction");
+    for (const [name, a] of Object.entries(h.adapters)) for (const id of [...a.rows.keys()].slice(0, 1)) assert.match(await a.check({ kind: "settle", itemId: id }) ?? "", /visible/, name);
+    return out;
+  };
+  assert.deepEqual(await count(20), await count(1));
 });
 
 test("a check before a send, start or stop is given no view's memory: it looks itself", async (t) => {

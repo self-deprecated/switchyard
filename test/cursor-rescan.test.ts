@@ -12,7 +12,7 @@ import { openChats } from "../src/cursor/open.ts";
 import { bucketOf, transcriptPaths } from "../src/cursor/paths.ts";
 import type { Policy } from "../src/policy.ts";
 import { nodeCommand, removeDir } from "./fixtures/platform.ts";
-import { acts, ago, away, counting, countsScans, DAY, follows, git, lost, meanwhile, observed, pause, QUIET, quiet, refused, seeded, settle, shown, silent, stillAt, ticking, traced } from "./fixtures/rescan.ts";
+import { acts, ago, away, counting, countsScans, DAY, follows, git, lost, meanwhile, observed, pause, QUIET, quiet, refused, seeded, settle, shown, silent, stillAt, ticking, traced, watches } from "./fixtures/rescan.ts";
 
 /** Every chat read, by its folder. */
 const log: string[] = [];
@@ -100,7 +100,7 @@ test("the end of a run of our own is told in 20 ms, once, and anything else as e
   clearInterval(x.a.rescan); x.a.scan(); const event = (c: Chat) => quiet.listeners.get(c.dir)!("change", "meta.json"), told = (...c: Chat[]) => [{ ids: c.map((c) => c.id).sort(), urgent: false }];
   ticking(t, x.a, (pass) => {
     const run = (c: Chat) => { assert.ok(x.a.store.begin(`k-${c.id}`, "h", c.id)); x.a.store.started(c.id, process.pid, null); x.say(c, "Yours."); event(c); pass(300); heard(); none(); assert.equal(item(c).status, "running"); };
-    run(one); x.say(one, "Yours.", "Mine."); x.a.over(one.id, process.pid); pass(19); assert.deepEqual(heard(), []); pass(1); assert.deepEqual(heard(), told(one)); assert.equal(item(one).status, "completed"); assert.deepEqual(n, { full: 0, whole: 0, one: 1 });
+    run(one); x.say(one, "Yours.", "Mine."); const held = watches(x.a); x.a.over(one.id, process.pid); pass(19); assert.deepEqual(heard(), []); pass(1); assert.equal(held(), 1, "its process is asked about no more"); assert.deepEqual(heard(), told(one)); assert.equal(item(one).status, "completed"); assert.deepEqual(n, { full: 0, whole: 0, one: 1 });
     pass(229); assert.equal(n.whole, 0); pass(1); assert.equal(n.whole, 1); assert.deepEqual(heard(), []); x.same(); pass(300);
     // If something else was written to the records meanwhile, it ended with no reply, or a Cursor has it open, the look at
     // everything tells it.
