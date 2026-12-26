@@ -14,7 +14,7 @@ import type { ThreadDocContext } from "../documents.ts";
 import { answersFor } from "../claude/adapter.ts";
 import { Store } from "../claude/store.ts";
 import { describe, promptRefusal } from "../util.ts";
-import { firstAsk, folderOf, gitRoot, group, lastActive } from "../work.ts";
+import { earlierThan, firstAsk, folderOf, gitRoot, group, lastActive } from "../work.ts";
 import { entryDirs, Host, readEntries, ROOT, type Entry, type Said } from "./host.ts";
 import { project, type ChatState, type Projection } from "./chat.ts";
 
@@ -301,7 +301,7 @@ export class VSCodeAdapter implements Adapter {
   async report(id: string): Promise<Report> {
     const { projection: p } = (await this.fresh(id)).chat, last = p.replies[0] ?? null;
     return { text: last?.text ?? "", progress: p.status === "running" ? p.progress : null, question: p.asked?.text ?? null, choices: p.asked?.choices ?? null,
-      reply: last ? { runId: last.runId, messageId: last.messageId, at: last.at } : null };
+      reply: last ? { runId: last.runId, messageId: last.messageId, at: last.at } : null, ...earlierThan(last?.at, p.replies, p.more) };
   }
   async replies(id: string): Promise<PastReply[]> { return (await this.fresh(id)).chat.projection.replies.map((r) => ({ ...r })); }
   async firstAsk(id: string): Promise<FirstAsk | null> { const f = (await this.fresh(id)).chat.projection.first; return f ? firstAsk(f.text, f.at, f.complete) : null; }

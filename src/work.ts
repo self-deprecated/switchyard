@@ -2,7 +2,7 @@
 // `folder`.
 import { appendFileSync, existsSync, readFileSync, statSync, type Stats } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import type { FirstAsk, WorkItem } from "./contract.ts";
+import type { FirstAsk, Report, WorkItem } from "./contract.ts";
 import { pidState } from "./claude/registry.ts";
 import { execFileCommand } from "./command.ts";
 import { viewCheck, type Policy, type ProjectCheck } from "./policy.ts";
@@ -69,6 +69,18 @@ export function limited(text: string): string {
 export function firstAsk(text: string, at: string, complete: boolean): FirstAsk | null {
   const words = text.trim();
   return words ? { text: limited(words), at, complete } : null;
+}
+
+/** How many earlier replies' times a report carries: enough to count what's unheard ("Seven replies you haven't heard"). */
+export const EARLIER_MAX = 9;
+/**
+ * A report's `earlier`, from the same replies `Adapter.replies` gives, newest first. One that finished no earlier than the
+ * latest (`at`), or doesn't say when, is left out. `more`: there may be older ones than these. The list is empty only when
+ * there are none, and absent when that isn't known.
+ */
+export function earlierThan(at: string | undefined, replies: { at: string }[], more = false): Pick<Report, "earlier"> {
+  const latest = Date.parse(at ?? ""), earlier = replies.filter((r) => Date.parse(r.at) < latest).slice(0, EARLIER_MAX).map((r) => r.at);
+  return earlier.length || (!more && replies.length < 2) ? { earlier } : {};
 }
 
 /** The end of a checkout's path ("mono/nix"), as a place's `folder`, without a Windows drive ("D:"); t3/adapter.ts has the same. */

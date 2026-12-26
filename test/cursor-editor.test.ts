@@ -11,6 +11,7 @@ import { CursorAdapter } from "../src/cursor/adapter.ts";
 import { cursorHookStatus, EditorChat, installCursorHook, MARKER, uninstallCursorHook } from "../src/cursor/editor.ts";
 import type { Policy } from "../src/policy.ts";
 import { nodeBin, removeDir, SLOW } from "./fixtures/platform.ts";
+import { countsEarlier } from "./fixtures/earlier.ts";
 
 const pause = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 async function until(what: string, test: () => boolean | Promise<boolean>, ms = 8000) {
@@ -90,6 +91,7 @@ test("a chat in the editor is listed as it goes, and takes words once it's done"
   // And again: Cursor's own limit on follow-ups in a row is lifted.
   await h.editor.finish("Docs too."); await waits(h);
   assert.deepEqual((await h.adapter.replies(itemId)).map((r) => [r.text, r.prompt]), [["Docs too.", "And the \"docs\"\ntoo?"], ["Fixed it.", "Fix the build"]]);
+  await countsEarlier(h.adapter, itemId, 1);
   assert.equal(JSON.parse(readFileSync(join(h.cursor, "hooks.json"), "utf8")).hooks.stop[0].loop_limit, null);
 });
 

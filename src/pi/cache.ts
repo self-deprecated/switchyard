@@ -2,7 +2,7 @@ import { SessionCache } from "../cache.ts";
 import { PiSession } from "./session.ts";
 
 /** Raise it when what a row holds, or how an entry is read, changes without a new package version. */
-const HOW = [1];
+const HOW = [2];
 
 /** What each of Pi's session files was parsed to (src/cache.ts). */
 export class PiCache extends SessionCache<PiSession> {

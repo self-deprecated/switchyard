@@ -14,6 +14,7 @@ import { PiSession } from "../src/pi/session.ts";
 import { harness } from "./fixtures/pi/helpers.ts";
 import { assertPrivate, NODE, WINDOWS } from "./fixtures/platform.ts";
 import { seeded, settle } from "./fixtures/rescan.ts";
+import { countsEarlier } from "./fixtures/earlier.ts";
 
 type Harness = ReturnType<typeof harness>;
 type Options = Partial<Harness["options"]> & { only?: string; exact?: boolean };
@@ -60,6 +61,16 @@ test("the next process parses only what was added, and says the same", async (t)
   const line = Buffer.from(JSON.stringify({ type: "message", id: "late", parentId: "00000009", message: { role: "user", content: "LATE 🦆" }, timestamp: new Date(h.clock.now).toISOString() }) + "\n"), cut = line.indexOf(Buffer.from("🦆")) + 2;
   appendFileSync(other.path, line.subarray(0, cut)); assert.equal((await once(t, h, list)).parsed, 0);
   appendFileSync(other.path, line.subarray(cut)); await same(t, h);
+});
+
+test("after a restart a report still says when the replies before its own finished, and reads none of them for it", async (t) => {
+  const h = harness(t), s = h.completed(), ask = (n: number) => { s.user(`Ask ${n}`); s.assistant(`Reply ${n}`); };
+  ask(2); ask(3); await once(t, h, list);
+  assert.equal((await once(t, h, (a) => a.report(s.id))).parsed, 0); await once(t, h, (a) => countsEarlier(a, s.id, 2));
+  // Another reply since, and another process after that.
+  ask(4); await once(t, h, (a) => countsEarlier(a, s.id, 3));
+  for (let n = 5; n < 14; n++) { ask(n); await once(t, h, list); }
+  assert.equal((await once(t, h, (a) => a.report(s.id))).parsed, 0); await once(t, h, (a) => countsEarlier(a, s.id, 9)); await same(t, h);
 });
 
 test("no words of a session are kept, and one Driver may not see is known by its header alone", async (t) => {

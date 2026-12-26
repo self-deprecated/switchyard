@@ -916,7 +916,7 @@ export class ClaudeAdapter implements Adapter {
     await this.fresh(id); const r = this.row(id), t = r.transcript, last = t.reply, held = this.asks.get(id);
     // A held command: what it would run and since when (Commands that wait). 10 & 2 never allows it itself.
     const gate = this.gates.get(id);
-    if (gate) return gateReport(gate, { text: last?.text ?? "", progress: null, reply: last ? { runId: last.runId, messageId: last.messageId, at: last.at } : null });
+    if (gate) return gateReport(gate, { text: last?.text ?? "", progress: null, reply: last ? { runId: last.runId, messageId: last.messageId, at: last.at } : null, ...t.earlier });
     return { text: last?.text ?? "", progress: r.item.status === "running" ? t.progress : null,
       question: held?.plan ? `Claude has a plan ready and asks whether to go ahead with it: ${held.plan.slice(0, 3000)}`
         : r.item.pendingQuestion || held ? (held?.questions ?? t.asking) ? (held?.questions ?? t.asking)!.map((q) => `${q.question}${q.options.length ? ` Options: ${q.options.join(" / ")}.` : ""}`).join(" ")
@@ -924,7 +924,7 @@ export class ClaudeAdapter implements Adapter {
       // Only a question the hook holds: its answer selects an option. One only the terminal has (no hook, or a connector
       // restarted since it asked) would take a tap as a message to its inbox, and leave the question open.
       choices: held?.questions ? choicesOf(held.questions) : null,
-      reply: last ? { runId: last.runId, messageId: last.messageId, at: last.at } : null,
+      reply: last ? { runId: last.runId, messageId: last.messageId, at: last.at } : null, ...t.earlier,
       // What the reply's run ran of its checks, from its commands' exit codes, and the run still going's so far (stage 3.10).
       ...(last && t.checksOf(last) ? { checks: t.checksOf(last) } : {}),
       ...(r.item.status === "running" && t.soFar ? { running: t.soFar, ...(t.runId ? { runningId: t.runId } : {}), ...(t.wroteAt ? { runningSince: t.wroteAt } : {}) } : {}) };

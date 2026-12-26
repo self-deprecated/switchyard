@@ -19,6 +19,7 @@ import { answered, LATE_MS, NEVER_MS, unknown } from "./fixtures/ending.ts";
 import { assertPrivate, ipcPath, NODE, WINDOWS } from "./fixtures/platform.ts";
 import { Local } from "../src/local.ts";
 import { ANSWERED } from "../src/util.ts";
+import { countsEarlier } from "./fixtures/earlier.ts";
 
 const build: LaunchProfile = { name: "Build", runtimeMode: "full-access", workspace: "worktree", interactionMode: "default" };
 const plan: LaunchProfile = { name: "Plan", runtimeMode: "full-access", workspace: "worktree", interactionMode: "plan" };
@@ -103,6 +104,13 @@ test("the reply is the active branch's: the parent chain up from the file's last
   const replies = await h.adapter.replies(s.id);
   assert.deepEqual(replies.map((r) => [r.text, r.prompt]), [["Done with SQLite.", "Use SQLite instead"], ["Postgres, then.", "Pick a database"]]);
   assert.equal(report.reply?.messageId, replies[0]!.messageId);
+});
+
+test("a report says when the replies before its own finished, nine at most, each as `replies` has it", async (t) => {
+  const h = harness(t), s = h.completed(), ask = (n: number) => { s.user(`Ask ${n}`); s.assistant(`Reply ${n}`); };
+  await h.adapter.start(); await countsEarlier(h.adapter, s.id, 0);
+  ask(2); ask(3); await countsEarlier(h.adapter, s.id, 2);
+  for (let n = 4; n < 14; n++) ask(n); await countsEarlier(h.adapter, s.id, 9);
 });
 
 test("a session's start is its header's time, and its first ask the file's first words from the user", async (t) => {

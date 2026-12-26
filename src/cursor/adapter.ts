@@ -16,7 +16,7 @@ import { isOverlay, Store } from "../claude/store.ts";
 import { pidState, procStart, sessionId } from "../claude/registry.ts";
 import { spawnCommand } from "../command.ts";
 import type { ThreadDocContext } from "../documents.ts";
-import { addWorktree, finished, firstAsk, folderOf, gitRoot, isThere, lastActive, seenFolders, Soon, whenEnded, type Held, type Stamp } from "../work.ts";
+import { addWorktree, earlierThan, finished, firstAsk, folderOf, gitRoot, isThere, lastActive, seenFolders, Soon, whenEnded, type Held, type Stamp } from "../work.ts";
 import { CursorChat, PROMPT_CHARS } from "./chat.ts";
 import { bucketOf, cursorConfigDir, cursorDataDir } from "./paths.ts";
 import { chatOpen, openChats } from "./open.ts";
@@ -374,7 +374,7 @@ export class CursorAdapter implements Adapter {
     this.fresh();
     const r = this.row(id), p = projectionOf(r), last = p.replies[0] ?? null;
     return { text: last?.text ?? "", progress: r.item.status === "running" ? p.progress : null, question: null,
-      reply: last ? { runId: last.runId, messageId: last.messageId, at: last.at } : null };
+      reply: last ? { runId: last.runId, messageId: last.messageId, at: last.at } : null, ...earlierThan(last?.at, p.replies) };
   }
   async replies(id: string): Promise<PastReply[]> { this.fresh(); return projectionOf(this.row(id)).replies.map((r) => ({ ...r })); }
   async firstAsk(id: string): Promise<FirstAsk | null> {

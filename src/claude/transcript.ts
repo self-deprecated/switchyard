@@ -1,10 +1,10 @@
 import { openSync, closeSync, readSync, fstatSync, type BigIntStats } from "node:fs";
 import { homedir } from "node:os";
 import { posix, win32 } from "node:path";
-import type { Checks, ItemStatus, PastReply, ReplyRef } from "../contract.ts";
+import type { Checks, ItemStatus, PastReply, ReplyRef, Report } from "../contract.ts";
 import { checksIn, fold, receipts, stepsOf, type OwnChecks, type Places, type Ran, type Step } from "../checks.ts";
 import { iso, knownVersion } from "./registry.ts";
-import { limited } from "../work.ts";
+import { earlierThan, limited } from "../work.ts";
 import { digest, joins, recordAt, seenOf, type Reader, type Ref, type Seen, type State } from "../cache.ts";
 import { Tail } from "../util.ts";
 import { digestOf, newest, type Write } from "../typed.ts";
@@ -506,6 +506,8 @@ export class Transcript implements Reader {
     this.recall();
     return this.newestFirst().flatMap(({ runId, messageId, at, text, prompt = null }) => text === undefined ? [] : [{ runId, messageId, at, text, prompt }]);
   }
+  /** When the replies before the latest finished, their words at hand or not (`recall`). */
+  get earlier(): Pick<Report, "earlier"> { const all = this.newestFirst(); return earlierThan(all[0]?.at, all); }
   get reply(): ReplyRef & { text: string } | null {
     const latest = this.newestFirst()[0];
     // One without its text is the latest again only when a run's reply was replaced by one with an earlier time.

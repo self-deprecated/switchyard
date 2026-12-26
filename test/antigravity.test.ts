@@ -13,6 +13,7 @@ import { AntigravitySource, folderOfUris, isAntigravity } from "../src/antigravi
 import type { Policy } from "../src/policy.ts";
 import type { Proc } from "../src/acp/processes.ts";
 import { removeDir } from "./fixtures/platform.ts";
+import { countsEarlier } from "./fixtures/earlier.ts";
 
 const at = (s: number) => new Date(Date.UTC(2026, 11, 25, 10, 0, s)).toISOString();
 const user = (i: number, text: string) => ({ step_index: i, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: at(i),
@@ -117,6 +118,16 @@ test("conversations are listed with their title and folder; subagents', empty on
   assert.equal((await h.adapter.report(id, "setup")).text, "Fixed.");
   assert.equal(folderOfUris("[\"https://example.com\"]"), null);
   assert.equal(folderOfUris("nonsense"), null);
+});
+
+test("a report says when the replies before its own finished, nine at most, each as `replies` has it", async (t) => {
+  const h = home(t), turns = (n: number) => Array.from({ length: n }, (_, i) => [user(i * 2, `Ask ${i}`), says(i * 2 + 1, `Reply ${i}`)]).flat();
+  const one = h.conversation(turns(1)), three = h.conversation(turns(3)), many = h.conversation(turns(13));
+  // Its times are whole seconds: a reply in the same one as the latest can't be told from it, and isn't said to be none.
+  const close = h.conversation([...turns(1), { ...user(2, "And?"), created_at: at(1) }, { ...says(3, "That too."), created_at: at(1) }]);
+  await h.adapter.start();
+  await countsEarlier(h.adapter, one, 0); await countsEarlier(h.adapter, three, 2); await countsEarlier(h.adapter, many, 9);
+  assert.equal("earlier" in await h.adapter.report(close), false);
 });
 
 test("an open conversation is never sent to, reading a closed one doesn't make it look open, and a crash's leftover doesn't count", async (t) => {

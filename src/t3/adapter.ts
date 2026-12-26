@@ -17,7 +17,7 @@ import { databasePath } from "../paths.ts";
 import { ANSWERED, choicesOf, describe, modelKey, promptRefusal } from "../util.ts";
 import type { ThreadDocContext } from "../documents.ts";
 import type { IndexedList } from "../local.ts";
-import { firstAsk, worktreeStart } from "../work.ts";
+import { earlierThan, firstAsk, worktreeStart } from "../work.ts";
 import { digestOf, newest, type Write } from "../typed.ts";
 import { textPick, type IconPick } from "../icon.ts";
 import { allows, answers, ceilingRefusal, steers, withinCeiling, type Policy, type ProjectCheck } from "../policy.ts";
@@ -681,9 +681,6 @@ function firstMessage(p: any): any {
   const own = (p.messages ?? []).filter((m: any) => m.role === "user" && (m.createdBy ?? "user") === "user" && !m.workflowScript && m.text?.trim() && m.createdAt);
   return own.reduce((first: any, m: any) => (!first || Date.parse(m.createdAt) < Date.parse(first.createdAt) ? m : first), null);
 }
-
-/** How many earlier replies' times a report carries: enough to count what's unheard ("Seven replies you haven't heard"). */
-const EARLIER_MAX = 9;
 
 /** How many threads' whole histories are kept (`T3Adapter.history`): a long thread's is megabytes to read. */
 const HISTORIES = 16;
@@ -1582,10 +1579,9 @@ export class T3Adapter implements Adapter {
     // No test receipts or command output are needed just to establish that one reply exists.
     if (purpose === "setup") return { text, question: null };
     // When the replies before it finished: so the brain counts those the user hasn't heard.
-    const at = reply ? Date.parse(reply.at) : 0;
-    const earlier = reply ? before.filter((r) => Date.parse(r.at) < at).slice(0, EARLIER_MAX).map((r) => r.at) : [];
+    const earlier = earlierThan(reply?.at, before);
     const gate = this.gates.get(id);
-    if (gate) return gateReport(gate, { text, progress, reply, earlier });
+    if (gate) return gateReport(gate, { text, progress, reply, ...earlier });
     // A one-shot read gives only these three: a long run's checks can take dozens of requests, all for nothing there.
     if (purpose === "read") return { text, progress, question };
     // Stage 3.10: the checks of the run the reply ended, and of the run still going, so far, each from its start (`run`):
@@ -1601,7 +1597,7 @@ export class T3Adapter implements Adapter {
       running = whole ? soFar : partOnly(soFar);
     }
     const since = going ? (p.runs ?? []).find((r: any) => r.id === going)?.startedAt ?? null : null;
-    return { text, progress, question, choices, reply, earlier, ...(checks ? { checks } : unread ? { checksUnread: true as const } : {}), ...(running ? { running, runningId: going, ...(since ? { runningSince: since } : {}) } : {}) };
+    return { text, progress, question, choices, reply, ...earlier, ...(checks ? { checks } : unread ? { checksUnread: true as const } : {}), ...(running ? { running, runningId: going, ...(since ? { runningSince: since } : {}) } : {}) };
   }
 
   /**

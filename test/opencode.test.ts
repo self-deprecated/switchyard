@@ -29,6 +29,7 @@ import { fakeBun } from "./fixtures/opencode/bun.ts";
 import { assertPrivate, NODE, nodeCommand, removeDir, SLOW, WINDOWS } from "./fixtures/platform.ts";
 import { Local } from "../src/local.ts";
 import { ANSWERED } from "../src/util.ts";
+import { countsEarlier } from "./fixtures/earlier.ts";
 
 const pause = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 async function until(check: () => boolean | Promise<boolean>, ms = 3000 * SLOW) {
@@ -205,6 +206,16 @@ test("reads the last reply and every finished turn's reply with its prompt, skip
   assert.equal(replies[1]!.messageId, a1.id);
   const item = (await h.adapter.list())[0]!;
   assert.equal(item.lastRunAt, report.reply!.at); assert.ok(item.wroteAt);
+});
+
+test("a report says when the replies before its own finished, nine at most, each as `replies` has it", async (t) => {
+  const h = harness(t), one = h.db.finished(h.cwd), more = h.db.finished(h.cwd);
+  const ask = (n: number) => { const at = Date.now() - 50_000 + n * 1234; h.db.assistant(more, h.db.user(more, `Ask ${n}`, { at }), { text: `Reply ${n}`, at: at + 100 }); };
+  ask(1); ask(2);
+  await h.adapter.start();
+  await countsEarlier(h.adapter, one, 0); await countsEarlier(h.adapter, more, 2);
+  for (let n = 3; n < 13; n++) ask(n);
+  await countsEarlier(h.adapter, more, 9);
 });
 
 test("a session's start is its time_created, and its first ask the user's first words, not what OpenCode added", async (t) => {
@@ -1310,6 +1321,14 @@ test("OpenCode 2 starts and interrupts Driver's own turn, leaving other sessions
   assert.equal(h.serve.log().filter((l) => l.path.endsWith("/interrupt")).length, 1);
   h.policy.maxRuntimeMode = "auto";
   assert.match(await h.adapter.check(follow("ses_test", "again")) ?? "", /more than/);
+  // Three more turns, as OpenCode 2 keeps them.
+  const said = h.db.db.prepare("INSERT INTO session_message VALUES (?,'ses_test',?,?,?,?,?)"), part = h.db.db.prepare("INSERT INTO session_part VALUES ('ses_test',?,0,'text',?,?)"), now = Date.now();
+  for (const n of [1, 2, 3]) {
+    const at = now + n * 1234;
+    said.run(`msg_u${n}`, "user", 1000 + n * 2, at, at, JSON.stringify({ text: `Ask ${n}` }));
+    said.run(`msg_a${n}`, "assistant", 1001 + n * 2, at, at + 100, JSON.stringify({ finish: "stop", time: { completed: at + 100 } })); part.run(`msg_a${n}`, at + 100, JSON.stringify({ text: `Reply ${n}` }));
+  }
+  await countsEarlier(h.adapter, "ses_test", 2);
 });
 
 test("receipts: only the turn's own parts are looked at, and only a check's output is taken", (t) => {

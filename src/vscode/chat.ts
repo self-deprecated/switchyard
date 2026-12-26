@@ -18,6 +18,8 @@ export type Projection = {
   status: ItemStatus; turnId: string | null; startedAt: string | null; progress: string | null; asked: Asked | null;
   lastRunAt: string | null; wroteAt: string | null; first: { text: string; at: string; complete: boolean } | null;
   replies: PastReply[];
+  /** The window has only the newest turns of it here. */
+  more: boolean;
   /** The model the newest turn was sent to, which the next one keeps. */
   model: unknown;
 };
@@ -72,6 +74,6 @@ export function project(chat: ChatState): Projection {
     turnId: active?.id ?? null, startedAt: active?.startedAt ?? null, progress: active ? saidLast(active.responseParts).slice(0, NOTE_CHARS) || null : null, asked,
     lastRunAt: last ? ended(last) : null, wroteAt: mine.at(-1)?.startedAt ?? null,
     first: mine[0]?.startedAt ? { text: limited(byUser(mine[0])!), at: mine[0].startedAt, complete: !chat.turnsNextCursor } : null,
-    replies, model: newest?.message?.model,
+    replies, more: !!chat.turnsNextCursor, model: newest?.message?.model,
   };
 }
