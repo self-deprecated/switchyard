@@ -15,6 +15,7 @@ import { NOT_STARTED, promptText, runPiTurn, startable } from "../src/pi/turn.ts
 import type { Action, LaunchProfile } from "../src/contract.ts";
 import { harness, until } from "./fixtures/pi/helpers.ts";
 import { loadExtension, openPi } from "./fixtures/pi/extension.ts";
+import { answered, LATE_MS, NEVER_MS, unknown } from "./fixtures/ending.ts";
 import { assertPrivate, ipcPath, NODE, WINDOWS } from "./fixtures/platform.ts";
 import { Local } from "../src/local.ts";
 import { ANSWERED } from "../src/util.ts";
@@ -309,6 +310,23 @@ test("a headless turn with no evidence in the file is unknown and never repeated
   await h.finished(s.id);
   const again = h.reopen(); await again.start();
   assert.deepEqual(await again.execute(follow(s.id, "Lost?"), "unknown"), first);
+});
+
+test("a Pi that refuses the words and ends is answered then, not at the deadline, and never sent again", async (t) => {
+  const h = harness(t, { acceptanceTimeoutMs: NEVER_MS }), s = h.completed(), ran = join(h.root, "ran"), script = join(h.root, "refuse.cjs");
+  writeFileSync(script, `require("node:fs").appendFileSync(${JSON.stringify(ran)}, "x"); process.stdin.once("data", () => console.log(JSON.stringify({ id: "turn", type: "response", command: "prompt", success: false, error: "No API key" }))).on("end", () => process.exit(0));`);
+  const a = h.reopen({ piCommand: [NODE, script] }); await a.start();
+  const first = await answered(a.execute(follow(s.id, "Anyone there?"), "ended")); unknown(first);
+  assert.deepEqual(await a.execute(follow(s.id, "Anyone there?"), "ended"), first);
+  assert.equal(readFileSync(ran, "utf8"), "x");
+});
+
+test("words a Pi writes after its runner was killed still count", { skip: WINDOWS && "Windows can't say what a process left behind" }, async (t) => {
+  const h = harness(t, { acceptanceTimeoutMs: NEVER_MS }), s = h.completed(), script = join(h.root, "orphan.cjs");
+  const record = JSON.stringify({ type: "message", id: "late", parentId: null, message: { role: "user", content: [{ type: "text", text: "Late but taken" }] } }) + "\n";
+  writeFileSync(script, `process.stdin.once("data", () => { process.kill(process.ppid, "SIGKILL"); setTimeout(() => { require("node:fs").appendFileSync(${JSON.stringify(s.path)}, ${JSON.stringify(record)}); process.exit(0); }, ${LATE_MS}); });`);
+  const a = h.reopen({ piCommand: [NODE, script] }); await a.start();
+  assert.deepEqual(await answered(a.execute(follow(s.id, "Late but taken"), "orphan")), { ok: true });
 });
 
 test("a missing pi is said plainly, and nothing counts as sent", async (t) => {

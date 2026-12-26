@@ -18,6 +18,7 @@ import type { ThreadDocContext } from "../documents.ts";
 import { addWorktree, firstAsk, folderOf, gitRoot, group, lastActive, seenFolders } from "../work.ts";
 import { Store } from "../claude/store.ts";
 import { pidState, procStart } from "../claude/registry.ts";
+import { ended } from "../command.ts";
 import { describe, promptRefusal } from "../util.ts";
 import type { Projection } from "./session.ts";
 import { AcpClient } from "./rpc.ts";
@@ -65,6 +66,11 @@ export interface Source {
   readonly unsure?: Set<string>;
   /** `open` is a guess from when sessions were last written (Gemini's), so what Driver's own last run wrote can look open. */
   readonly openGuessed?: boolean;
+  /**
+   * It writes the user's words itself, in the processes a run starts, so once those have ended nothing more is written.
+   * Not said for an agent that may leave that to a server of its own (Antigravity's), or where it isn't known (Copilot).
+   */
+  readonly writesItself?: boolean;
   /** What a launch with this mode sets: the agent's mode and options (approvals). Plan: its plan mode. */
   launch(runtime: RuntimeMode, plan: boolean): Settings;
   /** What a loaded session may keep at this ceiling; anything else is lowered to `launch(ceiling, false)`. */
@@ -550,6 +556,7 @@ export class AcpAdapter implements Adapter {
     const pid = child.pid;
     if (pid) this.store.started(runId, pid, procStart(pid)); else this.store.ended(runId);
     let failed = false, code: number | null | undefined, sending = false, heard = false, said: string | null = null;
+    const over = ended(child, true);
     child.on("error", () => { failed = true; if (!this.closed) this.store.ended(runId); });
     child.on("exit", (c) => { code = c; if (!this.closed && pid) { if (sessionId) this.ran(sessionId, this.now()); this.store.ended(sessionId ?? runId, pid); this.schedule(); } });
     child.stdin!.on("error", () => {});
@@ -578,12 +585,14 @@ export class AcpAdapter implements Adapter {
     child.unref(); (child.stdout as any)?.unref?.();
     const deadline = Date.now() + (this.opts.acceptanceTimeoutMs ?? 30_000);
     for (let looked = 0; looked < deadline;) { looked = Date.now(); // One look after the deadline: this process may have been frozen past it.
+      const last = !!this.source.writesItself && over();
       const f = sessionId ? this.source.find(sessionId) : null;
       if (f?.says(promptText(action.message), starting ? 0 : before)) return finish(starting ? { ok: true, itemId: sessionId! } : { ok: true });
       if (failed || code === NOT_STARTED) return finish({ ok: false, error: `${name} couldn't be started. Check that it's installed on this machine.` });
       // It stopped before the words went (a session it couldn't load, a mode it refused), and all it said has been read:
       // nothing was sent.
       if (code !== undefined && heard && !sending) return finish({ ok: false, error: said ? `${name} said: ${said}` : `${name} didn't take that.` });
+      if (last) break;
       await new Promise((r) => setTimeout(r, code === undefined ? 50 : 100));
     }
     return finish(this.unknown());

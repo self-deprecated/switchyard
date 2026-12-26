@@ -14,6 +14,7 @@ import { addWorktree, changedAt, firstAsk, folderOf, gitRoot, group, lastActive,
 import { Store } from "../claude/store.ts";
 import { pidState, procStart } from "../claude/registry.ts";
 import { answersFor } from "../claude/adapter.ts";
+import { ended } from "../command.ts";
 import { ANSWERED, choicesOf, promptRefusal } from "../util.ts";
 import { PiSession, textOf } from "./session.ts";
 import { piSessionId, readRegistry, talk } from "./bridge.ts";
@@ -676,6 +677,7 @@ export class PiAdapter implements Adapter {
     const pid = child.pid;
     if (pid) this.store.started(id, pid, procStart(pid)); else this.store.ended(id);
     let failed = false, code: number | null | undefined;
+    const over = ended(child, true);
     child.on("error", () => { failed = true; if (!this.closed) this.store.ended(id); });
     child.on("exit", (c) => { code = c; if (!this.closed && pid) { this.store.ended(id, pid); this.schedule(); } });
     child.stdin!.on("error", () => {});
@@ -684,6 +686,7 @@ export class PiAdapter implements Adapter {
     const deadline = Date.now() + (this.opts.acceptanceTimeoutMs ?? 15_000);
     let lines: Lines | null = sessionPath ? new Lines(sessionPath, baseline) : null;
     for (let looked = 0; looked < deadline;) { looked = Date.now(); // One look after the deadline: this process may have been frozen past it.
+      const last = over();
       if (!lines) { const path = this.findSession(id, cwd); if (path) lines = new Lines(path); }
       for (const r of lines?.read() ?? []) {
         if (r?.type === "message" && r.message?.role === "user" && textOf(r.message.content).trim() === action.message.trim()) {
@@ -691,7 +694,8 @@ export class PiAdapter implements Adapter {
         }
       }
       if (failed || code === NOT_STARTED) return finish({ ok: false, error: "Pi couldn't be started. Check that it's installed on this machine." });
-      // Even after the runner exits, keep reading until the deadline: the file is the only evidence.
+      // The file is the only evidence, and Pi writes it itself: once Pi and its runner have ended, nothing more comes.
+      if (last) break;
       await new Promise((r) => setTimeout(r, code === undefined ? 25 : 40));
     }
     return finish(UNKNOWN);
