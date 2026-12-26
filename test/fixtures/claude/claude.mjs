@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
 import { spawn } from "node:child_process";
+import { endWith } from "../over.mjs";
 
 const args = process.argv.slice(2);
 // Claude Code's own name for a working folder's transcripts (kept apart from the connector's, which the tests check).
@@ -15,6 +16,7 @@ if (args.includes("--help")) { console.log(`-w, --worktree [name]${bg ? "\n  --b
 if (args.includes("--version")) { console.log(bg ? "2.1.321 (Claude Code)" : process.env.FAKE_CLAUDE_WORKTREE === "1" ? "2.1.312 (Claude Code)" : "2.1.309 (Claude Code)"); process.exit(0); }
 const config = process.env.CLAUDE_CONFIG_DIR;
 if (!config) process.exit(2);
+endWith(config);
 if (args.includes("--bg")) {
   // A background start: Claude Code's supervisor takes the session, and this command only reports its short id.
   appendFileSync(join(config, "calls.jsonl"), JSON.stringify({ args, cwd: process.cwd(), pid: process.pid, bg: true }) + "\n");

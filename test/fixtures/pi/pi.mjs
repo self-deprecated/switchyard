@@ -6,11 +6,13 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
+import { endWith } from "../over.mjs";
 
 const args = process.argv.slice(2);
 const value = (flag) => (args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined);
 const agent = process.env.PI_CODING_AGENT_DIR;
 if (!agent || value("--mode") !== "rpc") process.exit(2);
+endWith(agent);
 appendFileSync(join(agent, "calls.jsonl"), JSON.stringify({ args, cwd: process.cwd(), pid: process.pid, headless: process.env.TENANDTWO_PI_HEADLESS ?? null }) + "\n");
 
 const hex = () => randomBytes(4).toString("hex");

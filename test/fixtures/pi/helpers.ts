@@ -8,6 +8,7 @@ import { PiAdapter, sessionFolder } from "../../../src/pi/adapter.ts";
 import type { Options } from "../../../src/pi/adapter.ts";
 import { MARKER } from "../../../src/pi/extension.ts";
 import type { Policy } from "../../../src/policy.ts";
+import { over } from "../over.mjs";
 import { nodeBin, nodeCommand, removeDir, SLOW, WINDOWS } from "../platform.ts";
 
 export const fakePi = resolve(import.meta.dirname, "pi.mjs");
@@ -100,9 +101,9 @@ export function harness(t: TestContext, opts: Opts = {}) {
   t.after(async () => {
     for (const a of all) await a.close();
     for (const s of servers) s.close();
-    for (const c of calls()) { try { process.kill(c.pid, "SIGTERM"); } catch { /* gone */ } }
+    over(agent);
     if (old === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = old;
-    await pause(40); removeDir(root);
+    await pause(60); removeDir(root);
   });
   return { root, agent, cwd, adapter, policy, options, clock, logs, session, completed, live, socketFor, calls, finished,
     reopen: (more: Partial<Options> = {}) => { const a = new PiAdapter({ ...options, ...more }); all.push(a); return a; } };

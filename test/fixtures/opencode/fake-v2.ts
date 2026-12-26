@@ -1,10 +1,13 @@
 // The subset of OpenCode 2.6.4's server and history used to start and interrupt a turn.
 import { createServer } from "node:http";
 import { appendFileSync, readFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { endWith } from "../over.mjs";
 
 const port = Number(process.argv[process.argv.indexOf("--port") + 1]);
 const { db, log } = JSON.parse(readFileSync(process.env.FAKE_OPENCODE!, "utf8"));
+endWith(dirname(process.env.FAKE_OPENCODE!));
 const history = new DatabaseSync(db);
 const auth = "Basic " + Buffer.from("opencode:" + process.env.OPENCODE_SERVER_PASSWORD).toString("base64");
 let running = false;

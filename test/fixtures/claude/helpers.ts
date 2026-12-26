@@ -7,6 +7,7 @@ import { ClaudeAdapter, type Options } from "../../../src/claude/adapter.ts";
 import { procStart, readRegistry } from "../../../src/claude/registry.ts";
 import { projectFolder } from "../../../src/claude/transcript.ts";
 import type { Policy } from "../../../src/policy.ts";
+import { over } from "../over.mjs";
 import { ipcPath, nodeCommand, removeDir, SLOW, WINDOWS } from "../platform.ts";
 
 export const fake = resolve(import.meta.dirname, "claude.mjs");
@@ -74,11 +75,7 @@ export function harness(t: TestContext, opts: { policy?: Partial<Policy>; accept
   }
   t.after(async () => {
     for (const a of all) await a.close();
-    // Only fake children whose pids we recorded may be stopped; registry fixtures include this test process.
-    let calls: any[] = [];
-    try { calls = readFileSync(join(config, "calls.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l)); } catch {}
-    for (const c of calls) { try { process.kill(c.pid, "SIGTERM"); } catch {} }
-    await pause(40); removeDir(root);
+    over(config); await pause(60); removeDir(root);
   });
   return { root, config, cwd, adapter, policy, options, clock, logs, transcript, completed, registry,
     readRegistry: () => readRegistry(config, undefined, adapter["images"]),

@@ -26,6 +26,7 @@ import type { Action, LaunchProfile, WorkItem } from "../src/contract.ts";
 import { FakeDb } from "./fixtures/opencode/db.ts";
 import { fakeOpenCode, AGENTS } from "./fixtures/opencode/server.ts";
 import { fakeBun } from "./fixtures/opencode/bun.ts";
+import { over } from "./fixtures/over.mjs";
 import { assertPrivate, NODE, nodeCommand, removeDir, SLOW, WINDOWS } from "./fixtures/platform.ts";
 import { Local } from "../src/local.ts";
 import { ANSWERED } from "../src/util.ts";
@@ -39,8 +40,6 @@ async function until(check: () => boolean | Promise<boolean>, ms = 3000 * SLOW) 
 }
 const ALL: Policy["actions"] = ["follow_up", "settle", "snooze", "archive", "start_work"];
 const FAKE_OPENCODE = resolve(import.meta.dirname, "fixtures/opencode/fake-opencode.ts");
-/** Ends a fake server a test started: its process group, or on Windows (no groups) the one Node process it is. */
-const end = (pid: number) => { try { process.kill(WINDOWS ? pid : -pid, "SIGTERM"); } catch { try { process.kill(pid, "SIGTERM"); } catch { /* stopped */ } } };
 const freePort = () => new Promise<number>((done) => {
   const s = createServer(); s.listen(0, "127.0.0.1", () => { const { port } = s.address() as { port: number }; s.close(() => done(port)); });
 });
@@ -88,8 +87,7 @@ function harness(t: TestContext, o: { v2?: boolean; policy?: Partial<Policy>; ac
   t.after(async () => {
     await adapter.close();
     for (const f of fakes) await f.close();
-    try { end(JSON.parse(readFileSync(join(state, "serve.json"), "utf8")).pid); } catch { /* none left */ }
-    for (const s of serve.log().filter((l) => l.start)) end(s.pid);
+    over(root);
     if (old === undefined) delete process.env.FAKE_OPENCODE; else process.env.FAKE_OPENCODE = old;
     db.close(); removeDir(root);
   });

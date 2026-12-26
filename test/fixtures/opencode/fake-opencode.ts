@@ -7,6 +7,8 @@
 // With `quits`, each start prints the next of them and exits with 1, as OpenCode does when it can't start, until none is left.
 // With `silent`, it starts and never listens.
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+import { endWith } from "../over.mjs";
 import { fakeOpenCode } from "./server.ts";
 
 const args = process.argv.slice(2);
@@ -14,6 +16,7 @@ if (args[0] === "--version") { console.log("1.19.5"); process.exit(0); }
 if (args[0] !== "serve") { console.error("fake opencode: only serve"); process.exit(2); }
 const port = Number(args[args.indexOf("--port") + 1]);
 const configPath = process.env.FAKE_OPENCODE!;
+endWith(dirname(configPath));
 const config = () => JSON.parse(readFileSync(configPath, "utf8"));
 const c = config();
 const password = process.env.OPENCODE_SERVER_PASSWORD;

@@ -527,8 +527,8 @@ test("a turn's run ends only once its agent has, even one that doesn't end when 
   await h.adapter.start();
   const sent = h.adapter.execute(follow(s.id, "Anyone there?"), "stays");
   await until(() => existsSync(file)); await until(() => !h.running(), 10_000);
-  const pid = Number(readFileSync(file, "utf8")); t.after(() => { try { process.kill(pid, "SIGKILL"); } catch { /* gone, as it should be */ } });
-  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" }, "the agent has exited");
+  let pid = Number(readFileSync(file, "utf8")); t.after(() => { if (pid) try { process.kill(pid, "SIGKILL"); } catch { /* gone */ } });
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" }, "the agent has exited"); pid = 0; // Windows can give it to another process now.
   await sent;
 });
 
