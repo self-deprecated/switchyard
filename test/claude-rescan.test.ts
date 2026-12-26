@@ -165,15 +165,15 @@ test("a change whose event was lost shows at the next event of any session", asy
   // An append, a new session, a deletion, and one replaced by a file of the same size and time.
   reply(one, "Lost."); assert.deepEqual(await x.look(), { reads: [one.path], heard: [{ ids: [one.id], urgent: false }] }); x.same();
   const made = x.h.completed(); assert.deepEqual((await x.look()).heard, [{ ids: [made.id], urgent: false }]); x.same();
-  await pause(120); x.a.scan(); rmSync(two.path); assert.deepEqual((await x.look()).heard, [{ ids: [two.id], urgent: false }]); x.same();
-  await pause(120); x.a.scan();
+  settle(x.h.config); x.a.scan(); rmSync(two.path); assert.deepEqual((await x.look()).heard, [{ ids: [two.id], urgent: false }]); x.same();
+  settle(x.h.config); x.a.scan();
   const st = statSync(three.path); writeFileSync(three.path + ".new", readFileSync(three.path, "utf8").replace("Synthetic answer.", "Different answer."));
   utimesSync(three.path + ".new", st.atime, st.mtime); renameSync(three.path + ".new", three.path);
   assert.equal(statSync(three.path).size, st.size); await x.look();
   assert.equal(x.a.rows.get(three.id).transcript.reply.text, "Different answer."); x.same();
   // One too old to list is written to again, and a new project's folder is made.
   const past = new Date(Date.now() - 40 * DAY); utimesSync(four.path, past, past); await x.look(); assert.equal(x.a.rows.has(four.id), false); x.same();
-  await pause(120); x.a.scan(); reply(four, "Back."); assert.deepEqual((await x.look()).heard, [{ ids: [four.id], urgent: false }]); x.same();
+  settle(x.h.config); x.a.scan(); reply(four, "Back."); assert.deepEqual((await x.look()).heard, [{ ids: [four.id], urgent: false }]); x.same();
   const folder = join(x.h.cwd, "inner"); mkdirSync(folder); const inner = x.h.completed(randomUUID(), folder);
   assert.deepEqual((await x.look()).heard, [{ ids: [inner.id], urgent: false }]); x.same();
   // A session made in the same second as the scan before it, where the system keeps whole seconds.
@@ -197,7 +197,7 @@ test("what no file event tells is seen at the next event of any session", async 
   const beside = x.h.reopen() as any; beside.store.apply(other.id, "settle", new Date(x.h.clock.now + 60_000).toISOString());
   assert.deepEqual(await heard(), [{ ids: [other.id], urgent: false }]); x.same();
   // A session's folder leads outside what 10 & 2 may see, and then is back.
-  const folder = join(x.h.cwd, "inner"); mkdirSync(folder); const inner = x.h.completed(randomUUID(), folder); await x.look(); await pause(120); x.a.scan();
+  const folder = join(x.h.cwd, "inner"); mkdirSync(folder); const inner = x.h.completed(randomUUID(), folder); await x.look(); settle(x.h.config); x.a.scan();
   const outside = join(x.h.root, "outside"); mkdirSync(outside);
   renameSync(folder, folder + "-away"); symlinkSync(outside, folder, "junction"); assert.deepEqual(await heard(), [{ ids: [inner.id], urgent: false }]); x.same();
   rmSync(folder); renameSync(folder + "-away", folder); assert.deepEqual(await heard(), [{ ids: [inner.id], urgent: false }]); x.same();
@@ -211,7 +211,7 @@ test("what no file event tells is seen at the next event of any session", async 
   await x.look(); assert.equal(x.a.rows.get(other.id).item.group, basename(x.h.root)); x.same();
   // The fourteen days pass for one last active then, though its file was touched since.
   const quiet = x.h.transcript(); quiet.append({ type: "user", message: { content: "Long ago." }, timestamp: new Date(x.h.clock.now - 14 * DAY + 60_000).toISOString() });
-  assert.deepEqual(await heard(), [{ ids: [quiet.id], urgent: false }]); await pause(120); x.a.scan();
+  assert.deepEqual(await heard(), [{ ids: [quiet.id], urgent: false }]); settle(x.h.config); x.a.scan();
   x.h.clock.now += 120_000; assert.deepEqual(await heard(), [{ ids: [quiet.id], urgent: false }]); x.same();
   // The fourteen days pass for every session but the one that writes.
   x.h.clock.now += 14 * DAY + 60_000; reply(writer, "Still here."); utimesSync(writer.path, new Date(x.h.clock.now), new Date(x.h.clock.now));
@@ -269,13 +269,13 @@ test("a policy that changes shows at the next event, whichever session's it is",
 test("a transcript left out on its first records is never read when it's written to", async (t) => {
   const x = await six(t), sdk = x.h.transcript();
   sdk.append({ type: "user", uuid: "s1", entrypoint: "sdk-ts", message: { content: "An app's prompt." } });
-  await pause(120); x.a.scan(); reply(sdk, "An app's.");
+  settle(x.h.config); x.a.scan(); reply(sdk, "An app's.");
   assert.deepEqual(await x.look(), { reads: [], heard: [] });
 });
 
 test("a session with a transcript in two folders shows the newest, whichever is written to", async (t) => {
   const x = await six(t), f = x.s[0]!, sub = join(x.h.cwd, "sub"), second = join(x.h.config, "projects", projectFolder(sub)!, `${f.id}.jsonl`);
-  mkdirSync(sub); mkdirSync(dirname(second)); copyFileSync(f.path, second); await pause(120); x.a.scan();
+  mkdirSync(sub); mkdirSync(dirname(second)); copyFileSync(f.path, second); settle(x.h.config); x.a.scan();
   for (const [n, path] of [f.path, second, f.path].entries()) {
     const at = new Date(x.h.clock.now + n * 5000 + 5000);
     appendFileSync(path, JSON.stringify({ type: "assistant", version: "2.1.310", cwd: x.h.cwd, uuid: `c${n}`, timestamp: at.toISOString(), message: { content: [{ type: "text", text: `Copy ${n}.` }], stop_reason: "end_turn" } }) + "\n");
@@ -383,7 +383,7 @@ test("a read of one session is right when only something beside its transcript s
 
 test("a session that streams isn't written to the cache at each look, and all that was read is there at close", async (t) => {
   const x = await six(t), f = x.s[0]!, side = x.h.transcript(); side.append({ type: "user", isSidechain: true, message: { content: "Its agent's." } });
-  await pause(120); x.a.scan();
+  settle(x.h.config); x.a.scan();
   const written = () => (x.a.cache.db.prepare("SELECT total_changes() AS n").get() as any).n, before = written();
   for (let n = 0; n < 5; n++) { reply(f, `Streamed ${n}.`); side.append({ type: "assistant", isSidechain: true, message: { content: [] } }); assert.deepEqual((await x.look()).reads, [f.path, side.path].sort()); }
   assert.equal(written(), before);

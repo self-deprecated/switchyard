@@ -21,7 +21,8 @@ export function keyFile(pid: number, socket: string) {
 }
 /** A start for a registry entry, as Claude Code on Windows writes it (a FILETIME). */
 export const filetime = (ms = Date.now()) => String(BigInt(Math.round(ms)) * 10_000n + 116_444_736_000_000_000n);
-export async function until(test: () => boolean | Promise<boolean>, ms = 2000 * SLOW) {
+/** Waits for it; long, as a busy computer can take seconds to start a process. */
+export async function until(test: () => boolean | Promise<boolean>, ms = 10_000 * SLOW) {
   const end = Date.now() + ms;
   while (Date.now() < end) { if (await test()) return; await pause(15); }
   throw new Error("Expected condition did not arrive");
