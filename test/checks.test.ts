@@ -1,8 +1,9 @@
 // What a check's output says (src/checks.ts), and how little is done to find out: each pattern is matched only when the
 // output holds the text every match of it has.
 import { test } from "node:test";
+import { runInNewContext } from "node:vm";
 import assert from "node:assert/strict";
-import { noneRan, verdictOf, type CheckKind } from "../src/checks.ts";
+import { checksIn, noneRan, verdictOf, type CheckKind } from "../src/checks.ts";
 
 /** An output for each way a runner has of saying it passed or failed. */
 const SAID: [CheckKind, string, boolean][] = [
@@ -49,4 +50,36 @@ test("an output that names no runner is matched against no pattern", (t) => {
   const patterns = new Set(exec.mock.calls.map((c) => String(c.this)));
   t.mock.restoreAll();
   assert.deepEqual([...patterns], [String(/\x1b\[[0-9;?]*[A-Za-z]/g)], "only its colours are looked for");
+});
+
+/** `f(s)`, stopped after ten seconds: a pattern that doubles its work for each word would never end, nor would the test. */
+const ends = <T>(f: (s: string) => T, s: string): T => runInNewContext("f(s)", { f, s }, { timeout: 10_000 }) as T;
+
+test("a command with any number of options ends, whatever it is", () => {
+  // A value may be an option or a script's name, as it was: the first word that can be the script after them is it.
+  const label = (c: string) => checksIn(c)?.found[0]?.label ?? null;
+  for (const [command, want] of [["npm -w test test", "npm test"], ["npm -w test", "npm test"], ["npm -w -w build test", "npm build"], ["npm -w -w -w build test", "npm test"],
+    ["npm -w -w x test", "npm test"], ["npm -w x x test", null], ["npm --silent x test", null], ["make -C --a test", "make test"], ["npm - test", null]] as const) assert.equal(label(command), want, command);
+  const many = (word: (i: number) => string) => Array.from({ length: 400 }, (_, i) => word(i)).join(" ");
+  // Each word fits one way: `--a` was two (`-` and `-a`, or `--` and `a`), and so was `-w --a` (a value, or an option).
+  for (const [runner, words] of [["pnpm", (i: number) => `--filter=pkg${i}`], ["npm", () => "-w --silent"], ["yarn", () => "-C"], ["make", () => "-j --silent"],
+    ["just", () => "-f -f --a=b"], ["./gradlew", () => "--console=plain"], ["mvn", () => "-P -Dx.y=z"], ["gradle", () => "-x -x -x --info"]] as const) {
+    assert.equal(ends(checksIn, `${runner} ${many(words)} dev`), null, runner);
+    const ran = ends(checksIn, `${runner} ${many(words)} build`);
+    assert.deepEqual(ran?.found.map((f) => [f.kind, f.label]), [["build", `${runner.replace("./", "")} build`]], runner);
+  }
+});
+
+test("env vars before a check are read once, whatever is in their values", () => {
+  // Exported by a command of nothing but env vars: a build with one that narrows it is never told as a pass.
+  const told = (line: string) => checksIn(line)?.found[0]?.told;
+  for (const vars of ["GOFLAGS=-run=x", "A=1 GOFLAGS=x", 'GOFLAGS=x A=yB="1"', "A=b=c GOFLAGS='-x y'"]) assert.equal(told(`${vars} && go build ./...`), false, vars);
+  assert.equal(told("A=b=c && go build ./..."), true);
+  for (const vars of [`A=${"b=".repeat(400)}c`, 'A=""'.repeat(400), 'A=b"c"'.repeat(400), 'A=bC="d"'.repeat(400)]) assert.equal(ends(checksIn, `${vars} d && npm test`)?.found[0]?.label, "npm test", vars.slice(0, 20));
+});
+
+test("each check in a long line is in the folder its line is in there", () => {
+  const line = "npm test -- a && (cd api && npm test -- b) && npm test -- c && cd web && npm test -- d";
+  assert.deepEqual(checksIn(line)?.found.map((f) => f.scope), ["npm test\t\t-- a", "npm test\tapi\t-- b", "npm test\t\t-- c", "npm test\tweb\t-- d"]);
+  assert.equal(ends(checksIn, Array.from({ length: 2_000 }, (_, i) => `npm test -- t${i}`).join(" && "))?.found.length, 2_000);
 });
