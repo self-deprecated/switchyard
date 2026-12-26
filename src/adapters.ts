@@ -36,7 +36,7 @@ export type AdapterOptions = {
   onHolds?: (agent: "t3" | "claude", held: HeldSummary[]) => void;
   onUnheld?: () => void;
   onT3Error?: (error: string) => void;
-  /** For one request, then closed: `start` gives up on a T3 Code it can't reach, rather than wait for it to come back. */
+  /** For one request, then closed: `start` gives up on a T3 Code that's closed, rather than wait for it to be opened. */
   once?: boolean;
 };
 
