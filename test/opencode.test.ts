@@ -442,6 +442,20 @@ test("a message OpenCode took without recording it is unknown, and never sent ag
   assert.equal(h.serve.log().filter((l) => l.path?.endsWith("/prompt_async")).length, 1);
 });
 
+test("a message OpenCode recorded while this process was frozen past the deadline is sent, not unknown", async (t) => {
+  const h = harness(t, { acceptanceTimeoutMs: 300 });
+  const id = h.db.finished(h.cwd), fake = await h.tui();
+  fake.state.accept = false; // Taken, and recorded only below.
+  await h.adapter.start();
+  const sent = h.adapter.execute(follow(id, "While frozen"), "frozen");
+  await until(() => fake.writes().length === 1);
+  await pause(50);
+  h.db.user(id, "While frozen");
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400);
+  assert.deepEqual(await sent, { ok: true });
+  assert.equal(fake.writes().length, 1);
+});
+
 test("settle, snooze and archive are kept by 10 & 2; archive hides it here and changes nothing in OpenCode", async (t) => {
   const h = harness(t);
   const id = h.db.finished(h.cwd);

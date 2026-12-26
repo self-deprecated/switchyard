@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createServer, type Server } from "node:net";
+import { createConnection, createServer, type Server } from "node:net";
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -101,6 +101,25 @@ test("relay sends only session/event/notification metadata, socket has mode 0600
   await relayHook(JSON.stringify({ session_id: f.id, hook_event_name: "Stop", notification_type: "agent_completed", last_assistant_message: "PRIVATE" }), path);
   await until(() => received.length === 1);
   assert.deepEqual(received[0], { session_id: f.id, hook_event_name: "Stop", notification_type: "agent_completed" });
+});
+
+test("a hook's words that came while this process was frozen past the socket's time are read; one cut short is still closed", async (t) => {
+  const h = harness(t), f = h.completed(); await h.adapter.start();
+  const server = (h.adapter as any).socket as Server, nap = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  const accepted = () => new Promise<void>((r) => server.once("connection", () => r()));
+  // Accepted, then frozen in the loop's turn before what it says is read, as when a scan runs in between.
+  let taken = accepted();
+  const hook = createConnection(h.adapter.socketPath); hook.on("error", () => {});
+  let reply = ""; hook.on("data", (d) => { reply += d; });
+  await Promise.all([taken, new Promise((r) => hook.once("connect", r))]);
+  hook.write(JSON.stringify({ session_id: f.id, hook_event_name: "PreToolUse", command: "echo hi", matched: "echo" }) + "\n");
+  setImmediate(() => nap(700));
+  await until(() => reply.includes("\n") || (h.adapter as any).gates.get(f.id)); // Held for the phone, or answered with why not.
+  hook.destroy();
+  taken = accepted();
+  const quiet = createConnection(h.adapter.socketPath), closed = new Promise((r) => quiet.once("close", r)); quiet.resume(); quiet.on("error", () => {});
+  await taken; quiet.write("{"); setImmediate(() => nap(700)); // Cut short, and frozen too: read, then given its time again.
+  await closed;
 });
 
 test("relay failures, malformed input and disallowed hook events return silently", async (t) => {

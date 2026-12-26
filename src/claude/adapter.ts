@@ -1287,7 +1287,10 @@ export class ClaudeAdapter implements Adapter {
       try { unlinkSync(this.socketPath); } catch { /* bind below reports it */ }
     }
     const server = createServer((socket) => {
-      socket.setTimeout(500, () => socket.destroy()); let text = "", proved = false;
+      let text = "", proved = false;
+      // Unless something is waiting to be read: timers run first, had this process been frozen (a big scan, a slow disk).
+      socket.setTimeout(500);
+      socket.on("timeout", () => { const read = socket.bytesRead; setImmediate(() => { if (socket.bytesRead === read) socket.destroy(); }); });
       socket.on("error", () => {});
       socket.on("data", (chunk) => {
         if (text.includes("\n")) return;

@@ -2,19 +2,20 @@
 // `pi` run through the headless runner. No real Pi, no model, no network.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, readFile, readFileSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { Readable } from "node:stream";
 import { sessionForKey, shortTitle } from "../src/pi/adapter.ts";
-import { PI_PIPE, readRegistry } from "../src/pi/bridge.ts";
+import { PI_PIPE, readRegistry, talk } from "../src/pi/bridge.ts";
 import { installPiExtension, MARKER, piExtensionStatus, piPath, uninstallPiExtension, extensionSource } from "../src/pi/extension.ts";
 import { NOT_STARTED, promptText, runPiTurn, startable } from "../src/pi/turn.ts";
 import type { Action, LaunchProfile } from "../src/contract.ts";
 import { harness, until } from "./fixtures/pi/helpers.ts";
 import { loadExtension, openPi } from "./fixtures/pi/extension.ts";
-import { assertPrivate, WINDOWS } from "./fixtures/platform.ts";
+import { assertPrivate, ipcPath, NODE, WINDOWS } from "./fixtures/platform.ts";
 import { Local } from "../src/local.ts";
 import { ANSWERED } from "../src/util.ts";
 
@@ -47,6 +48,29 @@ test("sessions at both folder levels are listed with their state, title and grou
   assert.ok(items.get(done.id)!.lastRunAt);
   assert.equal(h.adapter.places().length, 1);
   assert.deepEqual(h.adapter.places()[0]!.name, "project");
+});
+
+test("a Pi's ack that came while this process was frozen past the deadline is read; one that never comes is still silent, and a Pi not reached yet is sent nothing", async (t) => {
+  // Its own process, so it answers meanwhile; it says what it was sent.
+  const h = harness(t), socket = ipcPath(h.root, "pi.sock");
+  const pi = spawn(NODE, ["-e", `require("node:net").createServer((c) => { c.on("error", () => {}); c.on("data", (d) => { const r = JSON.parse(d); console.log(r.id);
+    if (r.id !== "never") setTimeout(() => c.write(JSON.stringify({ id: r.id, type: "ack" }) + "\\n"), 100); }); }).listen(process.argv[1], () => console.log("up"))`, socket], { stdio: ["ignore", "pipe", "inherit"] });
+  t.after(() => { pi.kill(); });
+  let said = ""; pi.stdout.on("data", (d) => { said += d; });
+  await until(() => said.includes("up"));
+  const nap = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  // Frozen in a file's callback, as by a slow disk: timers then run before sockets are read.
+  const frozen = (id: string) => { const reply = talk(socket, { id, type: "user" }, 300); setTimeout(() => readFile(import.meta.filename, () => nap(600)), 30); return reply; };
+  assert.deepEqual(await frozen("in time"), { id: "in time", type: "ack" });
+  assert.equal(await frozen("never"), "silent");
+  // Frozen before the connection was seen to open: time's up, so the words mustn't go now. Windows says that a pipe opened
+  // before it runs timers, so there they do go, late. Whichever it is, words that went are never called refused.
+  const late = new Promise((r) => readFile(import.meta.filename, () => { r(talk(socket, { id: "too late", type: "user" }, 300)); nap(600); }));
+  const receipt = await late;
+  await new Promise((r) => setTimeout(r, 300));
+  const went = said.includes("too late");
+  assert.equal(receipt, went ? "silent" : "unreachable"); if (!WINDOWS) assert.equal(went, false);
+  assert.deepEqual(said.trim().split(/\r?\n/), ["up", "in time", "never", ...(went ? ["too late"] : [])]);
 });
 
 test("a setup read checks that the current Pi session is still there", async (t) => {
