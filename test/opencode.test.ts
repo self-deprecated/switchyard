@@ -1182,6 +1182,42 @@ test("a report reads its own session's rows and no other's, and sees any edit or
   assert.equal(reads.at(-1), "all", "a list reads them all");
 });
 
+test("a row rewritten with its time left as it was is told once its session is asked for five minutes after it was last read whole", async (t) => {
+  const h = harness(t, { defaultCache: true }), ids = [1, 2, 3].map((n) => h.db.finished(h.cwd, `Ask ${n}`, `Reply ${n}`)), [quiet, busy] = ids as [string, string];
+  let skew = 0;
+  const adapter = new OpenCodeAdapter({ ...h.options, now: () => Date.now() + skew });
+  t.after(() => adapter.close());
+  await adapter.start();
+  // The first turn's reply.
+  const rewrite = (id: string, text: string) => h.db.db.prepare(`UPDATE part SET data = json_set(data, '$.text', ?)
+    WHERE id = (SELECT id FROM part WHERE session_id = ? AND json_extract(data, '$.text') IS NOT NULL ORDER BY id LIMIT 1 OFFSET 1)`).run(text, id);
+  // Which sessions' parts are read, and whether all of them.
+  const read: string[] = [], all = StatementSync.prototype.all;
+  t.mock.method(StatementSync.prototype, "all", function (this: any, ...args: any[]) {
+    if (/FROM part\s+WHERE session_id = \? AND time_updated >= \?/.test(this.sourceSQL)) read.push(`${ids.indexOf(args[0]) + 1}${args[1] ? "" : " whole"}`);
+    return (all as any).apply(this, args);
+  });
+
+  // Nothing more is ever written in it, so not even its newest time changes. A list just before doesn't stand in for the read.
+  rewrite(quiet, "Rewritten"); skew = 6 * 60_000;
+  await adapter.list();
+  assert.deepEqual(read, [], "a list reads no session again for its age");
+  assert.equal((await adapter.report(quiet)).text, "Rewritten");
+  await adapter.report(quiet); await adapter.replies(quiet);
+  assert.deepEqual(read, ["1 whole"], "once, and no other session");
+  // The clock set back an hour, past that read.
+  rewrite(quiet, "Again"); skew -= 3600_000;
+  assert.equal((await adapter.replies(quiet))[0]!.text, "Again");
+
+  // One that's written all along has its rows kept, and each write read by its time.
+  const write = async () => { h.db.user(busy, "And then?"); await (adapter as any).scan(); };
+  skew = 0; await adapter.report(busy); await write(); rewrite(busy, "Rewritten"); read.length = 0;
+  for (let i = 0; i < 3; i++) { skew += 2 * 60_000; await write(); }
+  assert.deepEqual(read, ["2", "2", "2"], "only what was written since");
+  assert.equal((await adapter.report(busy)).text, "Rewritten");
+  assert.deepEqual(read.slice(3), ["2 whole"]);
+});
+
 test("while OpenCode writes, all sessions are read every 3 s and only those with new rows in between; whatever that leaves out is told within 3 s, and there it ends", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
   const h = harness(t), adapter = h.adapter as any, old = Date.now() - 3 * 3600_000;

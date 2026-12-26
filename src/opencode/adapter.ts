@@ -97,6 +97,11 @@ export function answersFor(questions: Asked[], words: string): string[][] {
 }
 /** How long after a session's last change its rows stay in memory, so the next change needn't read them all. */
 const KEEP_ROWS_MS = 10 * 60_000;
+/**
+ * How long what a session said is gone by because its rows' times say nothing changed. An OpenCode that rewrote a row and
+ * left its time as it was would go unnoticed; so a session asked for after this long has all its rows read again (`fresh`).
+ */
+const TRUST_MS = 5 * 60_000;
 /** How long reads share one listing of processes, as the other agents' do (acp/processes.ts). A send takes its own. */
 const LISTING_MS = 10_000;
 /** While OpenCode writes, every session is read this often, and only the ones with new rows in between (`look`). */
@@ -144,8 +149,8 @@ export class OpenCodeAdapter implements Adapter {
   private dbError: string | null = null;
   private keys = new Map<string, string>();
   private questions = new Map<string, string | null>();
-  /** Each session's view as last read (`at`), with its rows (`kept`) while it's being written. */
-  private cache = new Map<string, { signature: string; v: View; at: number; kept?: Kept }>();
+  /** Each session's view as last read (`at`), with its rows (`kept`) while it's being written; `wholeAt`: when all of them were last read. */
+  private cache = new Map<string, { signature: string; v: View; at: number; wholeAt: number; kept?: Kept }>();
   private projectDirs: string[] = [];
   private listeners = new Set<(ids: string[], urgent: boolean) => void>();
   private watchers = new Map<string, FSWatcher>();
@@ -238,7 +243,10 @@ export class OpenCodeAdapter implements Adapter {
   /** Before a read: of every session, or only of `id`, whose rows are then all looked at. */
   private async fresh(id?: string) {
     const old = this.opts.readCacheMs ?? 1000, at = Math.max(this.scannedAt, (id !== undefined && this.readAt.get(id)) || 0);
-    if (Date.now() - at < old) return;
+    const cached = id === undefined ? undefined : this.cache.get(id);
+    // Either way round: a clock set back doesn't put it off.
+    if (cached && Math.abs(this.now() - cached.wholeAt) >= TRUST_MS) this.cache.delete(id!);
+    else if (Date.now() - at < old) return;
     if (id !== undefined) this.asked.add(id);
     await this.scan(false, id === undefined);
   }
@@ -407,7 +415,7 @@ export class OpenCodeAdapter implements Adapter {
             const { messages: msgs, parts } = messages(db, s.id, kept);
             v = view(msgs, parts, s.agent);
           }
-          this.cache.set(s.id, { signature: s.signature, v, at: this.now(), kept }); views.set(s.id, v);
+          this.cache.set(s.id, { signature: s.signature, v, at: this.now(), wholeAt: cached?.kept ? cached.wholeAt : this.now(), kept }); views.set(s.id, v);
         }
         projects = projectRoots(db);
         if (v2 !== this.v2) { this.v2 = v2; this.again = this.forceLive = true; }
