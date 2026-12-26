@@ -9,6 +9,10 @@ import { which } from "../../src/command.ts";
 export const WINDOWS = process.platform === "win32";
 const BUN = process.versions.bun !== undefined;
 
+// Run in a terminal, Node's test runner asks its test files for colours with this, and what they start would inherit it:
+// the tests read that output as plain text.
+delete process.env.FORCE_COLOR;
+
 /**
  * The Node that runs what a test starts (the connector, its runners, a fake command): this one, or under `bun test`
  * the `node` on PATH. The connector ships for Node, so what it starts runs on Node whichever runner runs the tests.
