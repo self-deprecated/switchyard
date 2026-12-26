@@ -123,7 +123,8 @@ describe("killed in the middle of a turn, with no file changed, a session is tol
     await until("the news", () => heard.length > 0);
     assert.deepEqual(heard, [[id]]); assert.notEqual(status(), "running");
     await pause(1300);
-    assert.equal(looks, 1, "an end is looked at once"); assert.equal(heard.length, 1);
+    // Where a command lists what runs, a list made just before the end can still have it at the first look.
+    assert.ok(looks === 1 || (!LINUX && looks === 2), `an end is looked at once, not ${looks} times`); assert.equal(heard.length, 1);
   });
   test("a pid given to another process", { skip: !LINUX && "elsewhere telling would start a program" }, async () => {
     let looks = 0; const look = () => { looks++; };

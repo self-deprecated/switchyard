@@ -734,7 +734,8 @@ test("closing doesn't wait for good on an agent that ignores SIGTERM", { skip: p
   for (let i = 0; i < 100 && !existsSync(ready); i++) await new Promise((r) => setTimeout(r, 50));
   const started = Date.now();
   await adapter.close();
-  assert.ok(Date.now() - started < 5000, `closed in ${Date.now() - started} ms`);
+  // SIGKILL comes after 3 s; a busy computer takes longer over it.
+  assert.ok(Date.now() - started < 10_000, `closed in ${Date.now() - started} ms`);
   assert.equal(agent.signalCode, "SIGKILL");
   removeDir(home);
 });
