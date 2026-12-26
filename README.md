@@ -1,90 +1,196 @@
 # Switchyard
 
-A local Node.js SDK and CLI for Antigravity CLI, Claude Code, Codex, Copilot CLI, Cursor, Gemini CLI,
-OpenCode, Pi, T3 Code and GitHub Copilot in VS Code. It uses the coding tools installed under the current user.
-No hosted service or 10 & 2 account is required.
+Read and message the coding agent sessions on your computer, from one CLI and Node.js SDK.
 
-## Try it locally
+Each coding agent keeps its sessions in its own format and takes messages in its own way. Switchyard
+gives them one interface: list the sessions, read the latest reply, and send a follow-up. Use it to build a dashboard,
+a review tool or a script that works with whichever agent you run.
 
-Use Node 24 for development. The built package runs on Node 22.13 or newer.
+- **Works with** Claude Code, Codex, Copilot CLI, GitHub Copilot in VS Code, Cursor, Gemini CLI, Antigravity CLI,
+  OpenCode, Pi and T3 Code.
+- **Local.** It uses the agents already installed under your user. There's no hosted service or account.
+- **Closed by default.** A policy file says which agents and projects a caller can see, and whether it can send.
+- **Careful with sends.** A repeated request with the same key isn't delivered twice, and a session that's waiting on a
+  question or approval takes no message.
+
+Runs on Linux, macOS and Windows with Node 22.13 or newer.
+
+## Quick start
 
 ```sh
-npm ci
-npm run check
-npm pack
-npm install -g ./self-deprecated-switchyard-0.2.2.tgz
+npm install -g @self-deprecated/switchyard
 ```
 
-Create a private policy at `~/.config/switchyard/agents.json`. Use absolute project
-paths. Only enable agents and projects that the calling application should see.
+Create a policy at `~/.config/switchyard/agents.json`, with the agents you use and the absolute path of a project:
 
 ```json
-{"agents":{"codex":true,"t3":true},"projects":["/home/me/projects/studio"],"actions":["follow_up"],"maxRuntimeMode":"approval-required"}
+{
+  "agents": { "codex": true, "claude": true },
+  "projects": ["/home/me/projects/studio"],
+  "actions": ["follow_up"]
+}
 ```
 
-The executable accepts one JSON request on stdin and returns one receipt on stdout.
-Pass absolute paths to the policy and a private state directory. Use a separate state
-directory per app. One process at a time can make requests to an agent in a
-directory. Another waits up to a second for its turn, then fails.
+The command takes the policy and a private state directory, both as absolute paths. It reads one JSON request on stdin
+and writes one JSON result on stdout.
 
 ```sh
 policy="$HOME/.config/switchyard/agents.json"
 state="$HOME/.local/state/switchyard"
 echo '{"version":1,"agent":"codex","action":"list"}' | switchyard "$policy" "$state"
-echo '{"version":1,"agent":"codex","action":"read","id":"codex:abc"}' | switchyard "$policy" "$state"
-echo '{"version":1,"agent":"codex","action":"send","id":"codex:abc","message":"Please review this draft.","key":"draft-13"}' | switchyard "$policy" "$state"
 ```
 
-Use the exact ID returned by list. The sender may supply a `source` of `Slipway`,
-`Approve AL` or `Switchyard` for Claude inbox attribution. Treat session titles, replies,
-state files and policy paths as private. Never expose this interface directly to a network.
+```json
+{"ok":true,"sessions":[{"id":"codex:abc","title":"Fix the login test","group":"studio","status":"completed","updatedAt":"2026-12-26T09:30:00.000Z"}]}
+```
+
+Use an `id` exactly as `list` gave it to read the latest reply, or to send a follow-up:
+
+```sh
+echo '{"version":1,"agent":"codex","action":"read","id":"codex:abc"}' | switchyard "$policy" "$state"
+echo '{"version":1,"agent":"codex","action":"send","id":"codex:abc","message":"Now run the whole suite.","key":"suite-1"}' | switchyard "$policy" "$state"
+```
+
+If the list is empty, check that the session's folder is inside one of the policy's `projects`.
+
+## Requests
+
+`agent` is one of `claude`, `codex`, `copilot`, `vscode`, `cursor`, `gemini`, `antigravity`, `opencode`, `pi` or `t3`.
+
+| Action | Also takes | Result when `ok` is true |
+| --- | --- | --- |
+| `list` | | `sessions`: each one's `id`, `title`, `group` (its project), `status` and `updatedAt` |
+| `read` | `id` | `report`: `text` (the last finished reply), `progress` (the latest note while it's running) and `question` (what it's asking) |
+| `send` | `id`, `message`, `key` | nothing more: the session took the message |
+
+`status` is `running`, `waiting`, `completed`, `failed`, `cancelled` or `idle`.
+
+When `ok` is false, `code` says why:
+
+| Code | Meaning |
+| --- | --- |
+| `disabled` | The policy doesn't turn this agent on |
+| `unavailable` | The agent can't be reached, or the session isn't there or isn't in an allowed project |
+| `waiting` | The session is waiting on a question or approval. Answer it in the agent first |
+| `refused` | The policy or the agent doesn't allow this message now. See [what each agent needs](#what-each-agent-needs) |
+| `managed` | An organization manages this computer through [10 & 2](https://10and2.app), so standalone requests are off |
+
+A request or policy that can't be used gives no result: the CLI says what's wrong on stderr and exits with 1 (2 for wrong
+arguments).
+
+### Sending safely
+
+Give each new message its own `key`: 1 to 128 letters, digits, underscores or dashes, unique per agent. To retry, repeat
+the same key, `id` and message.
+
+Only `ok: true` confirms the session took the message. `unknown: true` means it may have. Check the session before
+sending again with a new key.
+
+## Policy
+
+| Setting | Values | Default |
+| --- | --- | --- |
+| `agents` | For each agent, `true`, `false`, or an object that narrows the settings below for it | all off |
+| `projects` | A list of absolute folders, or `"*"` for all | none |
+| `actions` | `["follow_up"]` to allow `send` | read only |
+| `steer` | Whether a message may go to a session that's open or running | `true` |
+| `maxRuntimeMode` | The most access a turn may run with: `approval-required`, `auto-accept-edits`, `auto` or `full-access` | `approval-required` |
+
+This lets Codex take messages and leaves Claude Code read-only:
+
+```json
+{
+  "agents": { "codex": true, "claude": { "actions": [] } },
+  "projects": ["/home/me/projects/studio"],
+  "actions": ["follow_up"]
+}
+```
+
+## What each agent needs
+
+- **Pi** runs its tools without asking, so continuing a closed session needs `"maxRuntimeMode": "full-access"`. It also
+  needs the extension below.
+- **Cursor** runs edits without asking when a message continues a closed CLI chat, so that needs `auto-accept-edits` or higher.
+- **Gemini CLI, Antigravity and Cursor's CLI** can't take a message while the session is open in a terminal. Close it first.
+- **T3 Code** has to be running. If it's closed the answer is `unavailable`, after about a second. One that's starting gets 40 seconds.
+  Set `T3_CLI` to the executable that matches the running server if it isn't `t3`, and `T3_URL` to its local origin
+  if needed.
+
+Some agents need an extension before an open session can be reached. Switchyard never installs one by itself. From a
+project that has the package installed, run the ones you want:
+
+```js
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { installCursorHook } from "@self-deprecated/switchyard";
+import { installCopilotExtension } from "@self-deprecated/switchyard/copilot/extension";
+import { copilotDir } from "@self-deprecated/switchyard/copilot/source";
+import { installOpenCodePlugin } from "@self-deprecated/switchyard/opencode/plugin";
+import { installPiExtension, piAgentDir } from "@self-deprecated/switchyard/pi/extension";
+
+installPiExtension(piAgentDir());
+installCopilotExtension(copilotDir()); // also turns on Copilot CLI's experimental features
+await installOpenCodePlugin();
+installCursorHook(join(homedir(), ".cursor")); // chats in the Cursor editor
+```
+
+Then restart the agent. Each has a matching `uninstall` function. The Cursor hook keeps a private log of editor chats
+under `~/.cursor/10and2`, and only sees chats from their first message after it's installed.
+
+Files and some messages say "10and2" or "10 & 2" because Switchyard is the engine of
+[10 & 2](https://10and2.app), an app for talking to your coding agents while you drive. The two share these extensions, so
+you never have two copies listening. You don't need the app.
+
+`MINIMUM` lists the oldest version of each agent that each feature was measured with, and `shortfall("codex", "0.150.0")`
+says what a version is too old for.
 
 ## SDK
 
-Install the same tarball in the consuming project with `npm install ./self-deprecated-switchyard-0.2.2.tgz`.
-
-```ts
-import { request, shortfall } from "@self-deprecated/switchyard";
-
-const result = await request({ version: 1, agent: "t3", action: "list" }, policy, state);
-if ("sessions" in result) console.log(result.sessions);
-console.log(shortfall("t3", "0.0.45"));
+```sh
+npm install @self-deprecated/switchyard
 ```
 
-Calls may overlap. In one process, those for the same agent and state directory run one
-at a time in the order they were made, and different agents run side by side. The same
-list or read asked for again while one is waiting shares its answer. If a call runs for
-over a minute, those waiting behind it fail having done nothing, as do new ones until it
-ends. Worker threads and other processes aren't in this queue. They wait up to a second,
-as above.
+```ts
+import { request } from "@self-deprecated/switchyard";
 
-`request` and the CLI use the same policy and ledger. Omitted agents are disabled,
-projects default to none and actions default to read-only. Pending questions and
-approvals block sends. Managed 10 & 2 installations require the full connector.
-While T3 Code is closed the answer is `unavailable`, after about a second. One that is starting gets 40 seconds.
-Calls to T3 Code from one process share a session. It is kept in memory only, and revoked a minute after the last
-call or when the process ends.
-Keep the same key, ID and message on retries. Only `ok: true` confirms acceptance.
-An uncertain dispatch stays uncertain. Check the session before trying a new key.
-Keys must be unique per agent and contain 1–128 letters, digits, underscores or dashes.
+const policy = "/home/me/.config/switchyard/agents.json";
+const state = "/home/me/.local/state/my-app";
 
-For persistent, trusted hosts, `createAdapters` exposes the full adapter interface.
-It includes operations beyond the three standalone actions. The host owns the policy,
-ledger, hook setup and lifecycle. Call `start()`, close `adapter` and finally close
-the ledger. `start()` does not wait for a closed T3 Code: its threads show up when it opens,
-told to `adapter.watch`, and until then `adapter.allLoaded` is false. The full interface preserves historical unprefixed T3 IDs.
-Subpath exports are for connector integration and can change between minor versions.
+const result = await request({ version: 1, agent: "codex", action: "list" }, policy, state);
+if (!result.ok) console.error(result.code);
+else if ("sessions" in result) console.log(result.sessions);
+```
 
-## Compatibility
+`request` follows the same policy and gives the same results as the CLI. It throws a `RequestError` when the request or
+policy file can't be used.
 
-`MINIMUM` and `shortfall` describe measured per-feature version floors. An unknown
-version cannot establish compatibility. T3 requires orchestration protocol 2 and
-a compatible local CLI. Standalone requests prefer `t3-running` when available. Set `T3_CLI` to the executable matching the running server
-and, if needed, `T3_URL` to its local origin. Some live sessions require the matching
-Pi or Copilot extension or OpenCode plugin. Chats in the Cursor editor
-need the hook in `extensions/cursor` (`installCursorHook`), which keeps a private
-log of them under `~/.cursor/10and2`. The compatible extensions ship under
-their existing 10and2 filenames to avoid installing two competing listeners.
-Switchyard does not install hooks or extensions automatically.
+**Overlapping calls.** Use a separate state directory per app. In one process, calls for the same agent and state
+directory run one at a time in the order they were made, and different agents run side by side. If a call runs for over a
+minute, those waiting behind it fail having done nothing. Worker threads and other processes wait up to a second for
+their turn, then fail.
+
+**Long-running hosts.** `createAdapters` exposes the full adapter interface, with more than the three actions above. The
+host owns the policy, ledger, hooks and lifecycle: call `start()`, and when done close `adapter`, then the ledger.
+`start()` doesn't wait for a closed T3 Code: its threads show up when it opens, told to `adapter.watch`, and until then
+`adapter.allLoaded` is false. T3 Code's IDs have no prefix here.
+
+Subpath imports, such as `@self-deprecated/switchyard/pi/extension`, can change between minor versions.
+
+## Security
+
+Session titles, replies and the state directory are private: they can hold your code and prompts. A message sent to an
+agent can make it run commands on your computer. Never expose Switchyard to a network, and give each caller the narrowest
+policy that works.
+
+## Development
+
+Use Node 24.
+
+```sh
+npm ci
+npm run check   # build, types, tests, and an install of the packed package
+```
+
+## License
 
 MIT © 2026 Self-Deprecated ApS.

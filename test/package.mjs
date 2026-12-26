@@ -1,7 +1,7 @@
 // Verify the exact consumer layout outside this checkout, including the bin link and the SDK types.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -27,6 +27,8 @@ if (result.ok || result.code !== "disabled") throw new Error("unexpected access"
   });
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(JSON.parse(result.stdout), { ok: false, code: "disabled" });
+  const version = spawnSync(process.execPath, [join(cwd, "node_modules/@self-deprecated/switchyard/dist/cli.js"), "--version"], { encoding: "utf8" });
+  assert.equal(version.stdout.trim(), JSON.parse(readFileSync("package.json", "utf8")).version);
   // A long first start of Claude's parses on threads (src/claude/ahead.ts), whose file has to be in the package too.
   const folder = join(cwd, "config", "projects", "-work");
   mkdirSync(folder, { recursive: true });

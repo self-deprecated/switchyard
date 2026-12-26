@@ -1,7 +1,11 @@
 {
   "name": "@self-deprecated/switchyard",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "description": "Discover local coding agent sessions, read their reports and deliver policy-checked follow-ups.",
+  "keywords": ["coding-agents", "ai-agents", "claude-code", "codex", "copilot", "cursor", "gemini-cli", "opencode", "sdk", "cli"],
+  "homepage": "https://github.com/self-deprecated/switchyard#readme",
+  "bugs": "https://github.com/self-deprecated/switchyard/issues",
+  "repository": { "type": "git", "url": "git+https://github.com/self-deprecated/switchyard.git" },
   "license": "MIT",
   "author": "Self-Deprecated ApS",
   "type": "module",
