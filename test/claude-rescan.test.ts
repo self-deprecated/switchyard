@@ -13,7 +13,7 @@ import { procStart } from "../src/claude/registry.ts";
 import { Transcript, projectFolder } from "../src/claude/transcript.ts";
 import type { Policy } from "../src/policy.ts";
 import { harness, pause, until } from "./fixtures/claude/helpers.ts";
-import { acts, countsScans, meanwhile, QUIET, quiet, settledAtOnce } from "./fixtures/rescan.ts";
+import { acts, counting, countsScans, early, meanwhile, QUIET, quiet, settledAtOnce, silent, ticking } from "./fixtures/rescan.ts";
 import { SLOW, WINDOWS } from "./fixtures/platform.ts";
 
 type Session = { id: string; path: string; append: (record: any) => void };
@@ -429,6 +429,51 @@ test("a host of one session (`only`) looks at no other, and leaves the others' c
   await x.a.close(); assert.deepEqual(cached(h), { ...before, [one.path]: { offset: statSync(one.path).size, stub: false } });
 });
 
+test("a turn that ends, and a question a hook holds, are told 20 ms after Claude Code says so, once, and anything that may not last as ever", async (t) => {
+  const quiet = silent(t), h = harness(t, { adapter: { listenHooks: false, background: false } }), s = Array.from({ length: 4 }, () => h.completed()) as [Session, Session, Session, Session], [one, two, three] = s; settle(h.config);
+  h.registry(one.id, "idle"); await h.adapter.start(); const a = h.adapter as any; clearInterval(a.rescan); a.scan();
+  const x = observed(h), n = counting(a), heard = () => x.heard.splice(0).map(({ ids }) => ids), item = (f: Session) => a.rows.get(f.id).item, sessions = join(h.config, "sessions"), none = () => { n.full = n.whole = n.one = 0; };
+  let at = h.clock.now;
+  ticking(t, a, (pass) => {
+  const says = (status: string) => { h.registry(one.id, status, { statusUpdatedAt: at += 10 }); quiet.listeners.get(sessions)!("rename", `${process.pid}.json`); };
+  const writes = (f: Session, ...records: any[]) => { for (const r of records) f.append(r); quiet.listeners.get(f.path)!("change", basename(f.path)); };
+  const prompt = (words: string) => ({ type: "user", promptId: words, uuid: words, promptSource: "typed", timestamp: new Date(at += 10).toISOString(), message: { content: words } }), end = (words: string) => ({ type: "assistant", uuid: words, timestamp: new Date(at += 10).toISOString(), message: { content: [{ type: "text", text: words }], stop_reason: "end_turn" } });
+  // Its start isn't told early: its words may still be on their way.
+  none(); says("busy"); pass(249); assert.deepEqual(heard(), []); writes(one, prompt("Go.")); pass(1); assert.deepEqual(heard(), [[one.id]]); assert.equal(item(one).status, "running"); assert.deepEqual([n.full, n.whole], [0, 1], "a state that changes has nothing read in full"); pass(300); x.heard.length = 0; none();
+  // Its end is, once both say so, by a look at that session; the look at everything, still due, has nothing more to tell.
+  writes(one, end("Done.")); says("idle"); pass(19); assert.deepEqual(heard(), []); pass(1); assert.deepEqual(heard(), [[one.id]]); assert.deepEqual([item(one).status, a.rows.get(one.id).transcript.reply.text], ["completed", "Done."]); assert.deepEqual(n, { full: 0, whole: 0, one: 1 });
+  pass(229); assert.equal(n.whole, 0); pass(1); assert.equal(n.whole, 1, "the look that was due comes when it was"); assert.deepEqual(heard(), []); x.same(); pass(300); none();
+  // Whichever is written first, half of it is never told: the look at everything tells it all.
+  says("busy"); writes(one, prompt("Again.")); pass(300); x.heard.length = 0; says("idle"); pass(100); assert.deepEqual(heard(), []); assert.equal(item(one).status, "running", "nor shown"); writes(one, end("Late.")); pass(149); assert.deepEqual(heard(), []); pass(1); assert.deepEqual(heard(), [[one.id]]); assert.equal(item(one).status, "completed"); x.same(); pass(300);
+  // Words typed meanwhile wait: its end isn't the end.
+  says("busy"); writes(one, prompt("More.")); pass(300); x.heard.length = 0; writes(one, { type: "queue-operation", operation: "enqueue", content: "And then?", timestamp: new Date(at += 10).toISOString() }, end("So far.")); says("idle"); none(); pass(249); assert.deepEqual(heard(), []); pass(300); assert.deepEqual([n.full, n.whole], [0, 1], "what was read and not told costs no full scan");
+  writes(one, { type: "queue-operation", operation: "remove", content: "And then?", timestamp: new Date(at += 10).toISOString() }); pass(300); x.heard.length = 0;
+  // A question only a hook tells of, whichever comes first; a tool's permission, whose call may still be being written, waits.
+  says("waiting"); pass(100); assert.deepEqual(heard(), []); pass(200); says("busy"); pass(300); x.heard.length = 0;
+  says("busy"); pass(300); const hook = hookEnd(); a.hold(one.id, hook, QUESTION); pass(50); x.heard.length = 0; says("waiting"); pass(20); assert.deepEqual(x.heard.splice(0), [{ ids: [one.id], urgent: true }]); assert.equal(item(one).questionKind, "input"); pass(300); assert.deepEqual(heard(), []); x.same(); hook.emit("close"); says("busy"); pass(300); x.heard.length = 0;
+  // (Holding it has everything read at once, as ever; then that it can be answered is told.)
+  says("waiting"); a.hold(one.id, hookEnd(), QUESTION); assert.deepEqual(x.heard.splice(0), [{ ids: [one.id], urgent: true }]); pass(20); assert.deepEqual(x.heard.splice(0), [{ ids: [one.id], urgent: false }]); pass(300); assert.deepEqual(heard(), []); x.same();
+  // Driver's own run of another: at its end.
+  const run = (f: Session) => { assert.ok(a.store.begin(`k-${f.id}-${at}`, "h", f.id)); a.store.started(f.id, process.pid, procStart(process.pid, process.platform, a.images)); };
+  run(two); writes(two, prompt("Yours.")); pass(300); x.heard.length = 0; assert.equal(item(two).status, "running"); none(); two.append(end("Mine.")); a.over(two.id, process.pid); pass(20); assert.deepEqual(heard(), [[two.id]]); assert.equal(item(two).status, "completed"); assert.deepEqual(n, { full: 0, whole: 0, one: 1 }); pass(300); assert.deepEqual(heard(), []); x.same();
+  // Something else written to the records as it ended: left to the look at everything, which reads it all.
+  run(three); writes(three, prompt("Yours.")); pass(300); x.heard.length = 0; const beside = h.reopen() as any; beside.store.apply(s[3].id, "settle", new Date(at + 60_000).toISOString()); three.append(end("Mine.")); a.over(three.id, process.pid); pass(249); assert.deepEqual(heard(), []); pass(1); assert.deepEqual(heard().flat().sort(), [three.id, s[3].id].sort()); x.same();
+  });
+});
+
+test("a session that streams is looked at no more often than before, and the look after a new watch keeps its time", async (t) => {
+  const quiet = silent(t), h = harness(t, { adapter: { listenHooks: false, background: false } }), one = h.completed(); settle(h.config); h.registry(one.id, "busy"); await h.adapter.start();
+  const a = h.adapter as any; clearInterval(a.rescan); a.scan(); const x = observed(h), n = counting(a);
+  ticking(t, a, (pass) => {
+  for (let ms = 0; ms < 10_000; ms += 100) { reply(one, `Word ${ms}.`, { message: { content: [{ type: "text", text: `Word ${ms}.` }], stop_reason: null } }); quiet.listeners.get(one.path)!("change", basename(one.path)); pass(100); }
+  // Every 250 ms from the first event since the last look: each 300 ms here.
+  assert.deepEqual([n.full, n.one], [0, 0]); assert.ok(n.whole >= 33 && n.whole <= 34, `${n.whole} looks`); pass(300); assert.equal(a.debounce, null); x.same();
+  // A new watch is live only a moment after it's made: the look that waits for that isn't brought forward.
+  const made = h.completed(); settle(h.config); n.whole = 0; a.update(); assert.ok(a.watchers.has(made.path)); h.registry(one.id, "idle"); quiet.listeners.get(join(h.config, "sessions"))!("rename", `${process.pid}.json`);
+  const { whole } = n; pass(249); assert.equal(n.whole, whole); pass(1); assert.equal(n.whole, whole + 1);
+  });
+});
+
 test("an action that sends nothing looks at its own session, and one that sends has everything read", async (t) => {
   const x = await six(t, { policy: { actions: ["follow_up", "settle", "snooze", "archive"] }, adapter: { background: false } }), [one, two] = x.s as [Session, Session];
   // One that's gone, or was archived by another process, is refused as ever; one another process settled meanwhile keeps that.
@@ -463,6 +508,13 @@ test("after any changes, all of their events lost, a scan of everything changes 
     // What this process holds or records itself: no file of a session changes.
     question: () => a.hold(waiting(), hook(), QUESTION), plan: () => a.hold(waiting(), hook(), { tool: "ExitPlanMode", plan: "Do it." }), "held command": () => a.holdGate(waiting(), hook(), "npm publish", "npm publish"),
     "hook goes": () => { hooks.pop()?.emit("close"); }, "command answered": async () => { for (const id of a.gates.ids()) await a.answerHold(id, a.gates.get(id).id, rnd() < 0.5); },
+    // Its turn ends, and it's looked at early; or its state is another's doing, or half written.
+    ...Object.fromEntries([1, 2, 3, 4, 5, 6].map((i) => [`ends, early ${i}`, () => {
+      const f = files.filter((f) => existsSync(f.path) && a.rows.get(f.id)?.live.length)[0]; if (!f) return;
+      if (rnd() < 0.8) reply(f, `ended ${k}`, { timestamp: new Date(h.clock.now + k * 10).toISOString() }); if (rnd() < 0.8) h.registry(f.id, pick(["idle", "idle", "idle", "busy", "waiting"]), { statusUpdatedAt: h.clock.now + k });
+      if (early(a, f.id, x.heard, `step ${k} (RESCAN_SEED=${seed})`)) sooner++;
+    }])),
+    ...Object.fromEntries([1, 2, 3, 4].map((i) => [`early ${i}`, () => { if (a.rows.size) { const open = [...a.rows.values()].filter((r: any) => r.live.length).map((r: any) => r.item.id); if (early(a, open.length && rnd() < 0.7 ? pick(open) : pick([...a.rows.keys()]) as string, x.heard, `step ${k} (RESCAN_SEED=${seed})`)) sooner++; } }])),
     ...Object.fromEntries(QUIET.map((kind) => [kind, () => acts(a, quiet(kind, a.rows.size && rnd() < 0.8 ? pick([...a.rows.keys()]) as string : there().id, h.clock.now) as any, `act-${k}-${kind}`, x.heard, rnd, `step ${k} (RESCAN_SEED=${seed})`)])), own: () => own(there().id), "own of a listed": () => { if (a.rows.size) own(pick([...a.rows.keys()])); },
     // Until its run has ended: it writes to its transcript meanwhile.
     send: async () => { const id = await act("follow_up"); await until(() => !a.store.run(id) || a.store.run(id).pid === process.pid, 5000 * SLOW); }, earlier: () => { h.clock.now -= 2000; },
@@ -482,8 +534,8 @@ test("after any changes, all of their events lost, a scan of everything changes 
     policy: () => { h.policy.projects = pick([[], [h.root], [cwds[1]!]]); }, off: () => { h.policy.claude = false; },
     trust: () => { const c = join(h.cwd, `trusted-${k}`); mkdirSync(join(c, ".git"), { recursive: true }); writeFileSync(join(h.config, ".claude.json"), JSON.stringify({ projects: { [c]: { hasTrustDialogAccepted: true } } })); },
   };
-  let short = 0, told = 0, stubs = 0, reads = 0, ones = 0, alone = 0;
-  const counted = () => { const { a, heard } = x, refresh = a.refresh.bind(a); a.refresh = (only?: string) => { heard.length = 0; const did = refresh(only); if (did && only) alone++; if (did && !only) { short++; if (heard.length) told++; } return did; }; };
+  let sooner = 0, short = 0, told = 0, stubs = 0, reads = 0, ones = 0, alone = 0;
+  const counted = () => { const { a, heard } = x, refresh = a.refresh.bind(a); a.refresh = (only?: string, ...early: unknown[]) => { heard.length = 0; const did = refresh(only, ...early); if (did && only) alone++; if (did && !only) { short++; if (heard.length) told++; } return did; }; };
   counted();
   const tick = settledAtOnce(t);
   for (; k < steps; k++) {
@@ -518,5 +570,5 @@ test("after any changes, all of their events lost, a scan of everything changes 
     }
     assert.ok(![...a.folders.values()].some(Number.isNaN), "nothing was read only for its folder having just changed");
   }
-  t.diagnostic(`${short} of ${steps} steps read only what changed, and ${told} of those told of it; ${stubs} stubs restored; ${ones} of ${reads} reads looked at one session`);
+  t.diagnostic(`${short} of ${steps} steps read only what changed, and ${told} of those told of it; ${stubs} stubs restored; ${ones} of ${reads} reads looked at one session; ${sooner} told early`);
 });

@@ -2,7 +2,7 @@
 // `folder`.
 import { appendFileSync, existsSync, readFileSync, statSync, type Stats } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import type { FirstAsk } from "./contract.ts";
+import type { FirstAsk, WorkItem } from "./contract.ts";
 import { pidState } from "./claude/registry.ts";
 import { execFileCommand } from "./command.ts";
 import { viewCheck, type Policy, type ProjectCheck } from "./policy.ts";
@@ -113,6 +113,33 @@ function checkHeld() {
     // Each end is told once: what's open then is for the look to say.
     if (left.length < procs.length) { whenEnded(look, left); look(); }
   }
+}
+
+/** Whether a session's last turn is over, and nothing is running it or waiting in it. */
+export const finished = (w: WorkItem) => w.status === "completed" || w.status === "failed" || w.status === "cancelled";
+
+/**
+ * How long after a session's agent has said how it stands it's looked at by itself: enough for the few events of one write
+ * to arrive as one (they come within a millisecond or so of each other), and for what's written along with it.
+ */
+const SOON_MS = 20;
+/** Sessions to be looked at by themselves in a moment, each once however often it's named meanwhile, with what's known of it. */
+export class Soon {
+  private named = new Map<string, string | undefined>();
+  private timer: NodeJS.Timeout | null = null;
+  private readonly look: (id: string, known?: string) => void;
+  constructor(look: (id: string, known?: string) => void) { this.look = look; }
+  add(id: string, known?: string) {
+    this.named.set(id, known);
+    if (this.timer) return;
+    this.timer = setTimeout(() => {
+      const named = [...this.named]; this.stop();
+      // One that fails is left to the look that's due.
+      for (const [id, known] of named) try { this.look(id, known); } catch { /* as it says */ }
+    }, SOON_MS);
+    this.timer.unref();
+  }
+  stop() { if (this.timer) clearTimeout(this.timer); this.timer = null; this.named.clear(); }
 }
 
 /** When a folder last had something in it made, moved or deleted; undefined when it isn't there. */
