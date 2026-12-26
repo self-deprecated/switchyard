@@ -78,10 +78,10 @@ function home(t: TestContext, over: Partial<Policy> = {}) {
   mkdirSync(join(cwd, ".git"), { recursive: true }); mkdirSync(join(dir, "conversations"), { recursive: true });
   const db = new DatabaseSync(join(dir, "conversation_summaries.db"));
   db.exec("CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, title text, workspace_uris text, last_modified_time datetime, status text, step_count integer, parent_conversation_id text)");
-  const procs: Proc[] = [];
+  const procs: Proc[] = [], broken = { now: false };
   /** Databases a test has open: closed before the folder goes, which Windows won't remove otherwise. */
   const opened: DatabaseSync[] = [];
-  const source = new AntigravitySource({ dir, processes: () => procs, command: [process.execPath, "-e", ""] });
+  const source = new AntigravitySource({ dir, processes: () => ({ procs, failed: broken.now }), command: [process.execPath, "-e", ""] });
   const policy: Policy = { brain: "wss://brain.invalid/connector", projects: [cwd], actions: ["follow_up", "start_work"], maxRuntimeMode: "full-access",
     claude: false, t3: false, codex: false, opencode: false, pi: false, antigravity: true, steer: true, answer: true, limits: {}, worktreeBase: "HEAD", ...over };
   const adapter = new AcpAdapter({ policy, source, db: join(root, "agy.db"), stateDir: join(root, "state"), readCacheMs: 0, log: () => {} });
@@ -101,7 +101,7 @@ function home(t: TestContext, over: Partial<Policy> = {}) {
     held.prepare("INSERT INTO steps VALUES(1, ?)").run(status);
     return { wal: `${file}-wal`, release: () => held.close() };
   }
-  return { dir, cwd, root, source, adapter, conversation, hold, procs, opened };
+  return { dir, cwd, root, source, adapter, conversation, hold, procs, broken, opened };
 }
 const agy: Proc = { pid: 999_999, args: ["agy"], cwd: null, startMs: 0 };
 
@@ -134,6 +134,16 @@ test("an open conversation is never sent to, reading a closed one doesn't make i
   await h.adapter.list();
   assert.ok(!existsSync(held.wal), "reading it leaves nothing behind");
   assert.equal(await h.adapter.check(follow), null);
+});
+
+test("an open conversation isn't sent to while processes can't be listed; a closed one, which nothing holds, still is", async (t) => {
+  const h = home(t), id = h.conversation([user(0, "Fix it"), says(1, "Fixed.")]), closed = h.conversation([user(0, "Tidy"), says(1, "Tidied.")]);
+  await h.adapter.start();
+  h.hold(id); h.broken.now = true;
+  assert.match(await h.adapter.check({ kind: "follow_up", itemId: id, message: "x" }) ?? "", /can't verify whether a terminal holds/);
+  assert.equal(await h.adapter.check({ kind: "follow_up", itemId: closed, message: "x" }), null, "no listing needed to tell");
+  h.procs.push(agy);
+  assert.match(await h.adapter.check({ kind: "follow_up", itemId: id, message: "x" }) ?? "", /open in Antigravity/, "the last good listing had an agy");
 });
 
 test("while agy holds its list locked, conversations are as last read, and a setup check says it couldn't read", async (t) => {
