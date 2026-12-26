@@ -210,3 +210,21 @@ export async function countsScans(a: any, ids: string[], now: () => number, refu
     assert.equal((await a.execute(action, `count-${++k}`)).ok, false); assert.ok(n.full >= 1 && !n.one, action.kind); reset();
   }
 }
+
+/**
+ * A session looked at early (work.ts `Soon`) amid random steps whose events are lost. What it tells is what reading
+ * everything would, and that has nothing more to tell of it; what it doesn't tell, it leaves as it was.
+ */
+export function early(a: any, id: string, heard: { ids: string[] }[], why: string) {
+  const all = () => JSON.stringify([a.rows.get(id)?.item ?? null, a.keys.get(id) ?? null]), key = a.keys.get(id); heard.length = 0;
+  try { a.soon.look(id); } catch { /* left to the look that's due */ }
+  if (!heard.some((h) => h.ids.includes(id))) { assert.equal(a.keys.get(id), key, `${why}: told nobody of a change`); return false; }
+  const now = all(), w = a.rows.get(id).item; assert.ok(w.pendingQuestion || ["completed", "failed", "cancelled"].includes(w.status), `${why}: told of ${w.status}, which may not last`);
+  heard.length = 0; a.scan(); assert.equal(now, all(), why); assert.ok(!heard.some((h) => h.ids.includes(id)), `${why}: told twice`); return true;
+}
+/** While `during` runs, time passes only as it says (`pass`), starting with nothing due. */
+export function ticking(t: TestContext, a: any, during: (pass: (ms: number) => void) => void) {
+  clearTimeout(a.debounce); a.debounce = null; a.soon.stop(); t.mock.timers.enable({ apis: ["setTimeout"] });
+  // The adapter is closed by real ones.
+  try { during((ms) => { for (let n = 0; n < ms; n++) t.mock.timers.tick(1); }); } finally { clearTimeout(a.debounce); a.debounce = null; a.soon.stop(); t.mock.timers.reset(); }
+}

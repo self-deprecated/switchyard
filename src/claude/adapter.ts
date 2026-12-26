@@ -16,7 +16,7 @@ import { Transcript, projectFolder, t3Cwd, typedUser } from "./transcript.ts";
 import { isOverlay, Store } from "./store.ts";
 import { Cache } from "./cache.ts";
 import type { ThreadDocContext } from "../documents.ts";
-import { firstAsk, folderOf, gitRoot, group, lastActive, worktreeStart } from "../work.ts";
+import { finished, firstAsk, folderOf, gitRoot, group, lastActive, Soon, worktreeStart } from "../work.ts";
 import { ANSWERED, choicesOf, goAhead, promptRefusal } from "../util.ts";
 /** Kept here too, where the tests and Codex found it before it moved (util.ts). */
 export { goAhead };
@@ -378,6 +378,24 @@ export class ClaudeAdapter implements Adapter {
   private update() {
     if (!this.look()) this.safeScan();
   }
+  /**
+   * News that lasts is told well before the next look at everything: of a session Claude Code itself has just said how it
+   * stands, or whose run of Driver's own has just ended (`over`). Never anything else, which that look, still due, tells: what's
+   * told sooner could be half of what's being written.
+   */
+  private soon = new Soon((name, records) => {
+    if (this.closed || this.closing) return;
+    // Claude Code's own word is in a file named by its process.
+    const id = sessionId(name) ? name : readRegistry(this.configDir, this.opts.log, this.images).find((l) => String(l.pid) === name)?.sessionId;
+    if (id && this.rows.has(id)) this.refresh(id, records ?? this.records);
+  });
+  /** The turn is over and nothing it was asked meanwhile waits, or a question waits that a hook holds till it's answered. */
+  private lasts(id: string, row: Row) { return row.item.pendingQuestion ? this.asks.has(id) : finished(row.item) && !row.transcript.queued; }
+  /** Driver's run of a session has ended. */
+  private over(id: string, pid: number) {
+    this.soon.add(id, this.store.after(this.records, () => this.store.ended(id, pid)));
+    this.schedule();
+  }
   /** `refresh`, where one that fails leaves it to a full scan, which reads it all again and says what still fails. */
   private look(only?: string): boolean { try { return this.refresh(only); } catch { return false; } }
   /** When the last full scan began. */
@@ -425,6 +443,8 @@ export class ClaudeAdapter implements Adapter {
   private held: string | null = null;
   /** Driver's records (runs, starts, settled, snoozed and archived) as the rows were last made from them (`Store.version`). */
   private records = "";
+  /** What hooks held as the rows were last made (`hooks`). */
+  private hooked = new Map<string, string>();
   /** `now` at the last full scan: a clock set back since can have a snooze begin again. */
   private heldAt = 0;
   /** When each folder of transcripts, and the folder of those, last had a file made, moved or deleted, as the last full scan saw it. */
@@ -434,7 +454,8 @@ export class ClaudeAdapter implements Adapter {
   /** What the last full scan wanted watched. */
   private wanted = new Set<string>();
   /**
-   * Who has which session open, dropping Driver's runs that have ended. `held`: that and everything else rows are made from
+   * Who has which session open, dropping Driver's runs that have ended. `held`: that (what they're doing is looked at each
+   * time: `refresh` makes an open session's row again) and everything else rows are made from
    * but transcripts and their folders, as text, to tell when any of it changes, with `records`: what a row (`rowOf`) or its notice
    * (`announce`) is newly made from must be in here, or looked at in `refresh`.
    */
@@ -448,9 +469,11 @@ export class ClaudeAdapter implements Adapter {
         this.opts.log(`claude: session ${run.sessionId} has another live holder; concurrent transcript writes are possible`);
       }
     }
-    // The questions and commands hooks hold: a hook that's taken, or lets go, changes no file.
-    const hooks = [[...this.asks].map(([id, ask]) => [id, ask.heldAt]), this.gates.ids().map((id) => this.gates.get(id)!.id)];
-    return { live, records: this.store.version(), held: JSON.stringify([this.opts.policy.claude, live, hooks]) };
+    return { live, records: this.store.version(), held: JSON.stringify([this.opts.policy.claude, live.map((l) => [l.sessionId, l.pid])]) };
+  }
+  /** The questions and commands hooks hold, by session, which only its own row is made from: a hook that's taken, or lets go, changes no file. */
+  private hooks(): Map<string, string> {
+    return new Map([...new Set([...this.asks.keys(), ...this.gates.ids()])].map((id) => [id, `${this.asks.get(id)?.heldAt} ${this.gates.get(id)?.id}`]));
   }
   private cutoff() { return this.now() - (this.opts.days ?? 14) * 86_400_000; }
   /** Whether a transcript last written then is left out: nobody has its session open, and Driver isn't running it. */
@@ -477,7 +500,7 @@ export class ClaudeAdapter implements Adapter {
     this.held = null;
     this.rejudge();
     this.scannedAt = this.lookedAt = Date.now();
-    const { live, held, records } = this.holders();
+    const { live, held, records } = this.holders(), hooks = this.hooks();
     const { paths, wanted, folders, old, cutoff, complete } = this.transcripts(live);
     for (const path of this.readers.keys()) if (!paths.has(path)) this.readers.delete(path);
     const copies = new Map<string, Transcript[]>();
@@ -494,7 +517,7 @@ export class ClaudeAdapter implements Adapter {
     const next = new Map<string, Row>();
     for (const [id, readers] of copies) { const row = this.rowOf(id, readers, live, cutoff); if (row) next.set(id, row); }
     // A folder that couldn't be listed leaves nothing to compare the next look with.
-    this.rows = next; this.copies = copies; this.folders = folders; this.old = old; this.wanted = wanted; this.held = complete ? held : null; this.records = records; this.heldAt = this.now();
+    this.rows = next; this.copies = copies; this.folders = folders; this.old = old; this.wanted = wanted; this.held = complete ? held : null; this.records = records; this.hooked = hooks; this.heldAt = this.now();
     this.refreshPlaces(); this.releaseAnswered();
     for (const [path, reader] of this.readers) {
       const id = basename(path, ".jsonl");
@@ -515,12 +538,19 @@ export class ClaudeAdapter implements Adapter {
    * read since: each transcript's size and time, the old ones' too, each folder of them, who has what open, and for every
    * row its folder, snooze and age. False when more than what's in some listed sessions has changed: a full scan does it
    * all then. `only`: of transcripts and rows, just that listed session's, which is right as far as it goes.
+   * `early`: and nothing is changed or told unless it's news that lasts (`lasts`); the records it may be made from, if all
+   * that was written to them since is that its run ended.
    */
-  private refresh(only?: string): boolean {
+  private refresh(only?: string, early?: string): boolean {
     const began = Date.now();
     if (this.closed || !this.held || this.scannedProjects !== this.opts.policy.projects) return false;
-    const { live, held, records } = this.holders();
-    if (held !== this.held || records !== this.records || this.now() < this.heldAt) return false;
+    const { live, held, records } = this.holders(), hooks = this.hooks();
+    // A hook of the session looked at early is what it's looked at for.
+    for (const id of new Set([...hooks.keys(), ...this.hooked.keys()])) if (hooks.get(id) !== this.hooked.get(id) && !(early !== undefined && id === only)) return false;
+    if (held !== this.held || (records !== this.records && records !== early) || this.now() < this.heldAt) return false;
+    const open = new Set(live.map((l) => l.sessionId));
+    // What an early look reads and doesn't tell, the next makes the row from: of a session that's open, or whose run has ended.
+    if (early !== undefined && !open.has(only!) && records === this.records) return false;
     // A file made, moved, deleted or replaced changes its folder.
     for (const [folder, at] of this.folders) if (changedAt(folder) !== at) return false;
     const cutoff = this.cutoff(), oldest = new Date(cutoff).toISOString(), written = new Set<string>();
@@ -549,15 +579,17 @@ export class ClaudeAdapter implements Adapter {
       if (groupOf(row.cwd) !== row.item.group || row.live.some((l) => groupOf(l.cwd) === null)) return false;
       if (row.item.snoozedUntil && Date.parse(row.item.snoozedUntil) <= this.now()) return false;
       if (!row.live.length && row.item.updatedAt < oldest) return false;
-      if (!written.has(id)) continue;
+      if (!written.has(id) && !open.has(id) && early === undefined) continue;
       const now = this.rowOf(id, readers, live, cutoff);
       // One the cache has only as ruled out (`stub`) must be read whole first.
       if (!now || now.transcript.stub) return false;
+      // The next look makes this row again, as ever.
+      if (early !== undefined && !this.lasts(id, now)) { this.held = held; return false; }
       next.set(id, now);
     }
     // The cache is left to the next full scan, or `close`: a session that streams would have it written at every look.
     for (const [id, row] of next) this.rows.set(id, row);
-    this.held = held;
+    this.held = held; this.records = records; this.hooked = hooks;
     if (only === undefined) {
       this.lookedAt = began; this.refreshPlaces();
       if (!this.closing) this.watchPaths();
@@ -719,6 +751,7 @@ export class ClaudeAdapter implements Adapter {
       try {
         const watcher = watch(path, { persistent: false }, (event, name) => {
           // Replaced, moved or deleted: this still watches the old one, so what's there now is watched instead.
+          if (path === join(this.configDir, "sessions") && name?.endsWith(".json")) this.soon.add(name.slice(0, -5));
           if (event !== "change" && name === basename(path) && this.watchers.get(path) === watcher) { watcher.close(); this.watchers.delete(path); }
           this.schedule();
         });
@@ -1237,7 +1270,7 @@ export class ClaudeAdapter implements Adapter {
     else this.store.ended(id);
     let failed = false, exited = false;
     child.on("error", () => { failed = true; exited = true; if (!this.closed) this.store.ended(id); });
-    child.on("exit", () => { exited = true; if (!this.closed && pid) { this.store.ended(id, pid); this.schedule(); } });
+    child.on("exit", () => { exited = true; if (!this.closed && pid) { this.over(id, pid); } });
     child.stdin?.on("error", () => {});
     child.stdin?.end(JSON.stringify({ type: "user", uuid: messageId, session_id: id, message: { role: "user", content: action.message } }) + "\n");
     child.unref();
@@ -1350,7 +1383,7 @@ export class ClaudeAdapter implements Adapter {
     const ask: Ask = questions ? { socket, questions, heldAt } : { socket, plan: plan!, heldAt };
     this.asks.set(id, ask);
     socket.once("close", () => { if (this.asks.get(id) === ask) { this.asks.delete(id); this.schedule(); } });
-    this.schedule();
+    this.soon.add(id); this.schedule();
     return true;
   }
   /**
@@ -1393,7 +1426,7 @@ export class ClaudeAdapter implements Adapter {
     if (this.rescan) clearInterval(this.rescan);
     if (this.modelsTimer) clearTimeout(this.modelsTimer);
     this.stopping.abort();
-    if (this.debounce) clearTimeout(this.debounce);
+    if (this.debounce) clearTimeout(this.debounce); this.soon.stop();
     for (const watcher of this.watchers.values()) watcher.close(); this.watchers.clear();
     // Finish acceptance bookkeeping; the child itself stays detached and keeps its log descriptors.
     await Promise.allSettled([...this.writes]);

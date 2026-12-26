@@ -63,10 +63,16 @@ export class Store {
    * written since that: the next look then makes every row again.
    */
   overlaid(version: string, key: string, hash: string, action: OverlayAction, now: number): { receipt: Receipt | null; version: string } {
+    let receipt: Receipt | null = null;
+    const after = this.after(version, () => { receipt = this.completeOverlay(key, hash, action.itemId, action.kind, new Date(now).toISOString(), action.kind === "snooze" ? action.until : undefined); });
+    return { receipt, version: after };
+  }
+  /** `version` once `write` is all that was written since `version`; the one given if anything else was. */
+  after(version: string, write: () => void): string {
     const others = (v: string) => v.split(":")[0], known = version === this.version();
-    const receipt = this.completeOverlay(key, hash, action.itemId, action.kind, new Date(now).toISOString(), action.kind === "snooze" ? action.until : undefined);
+    write();
     const after = this.version();
-    return { receipt, version: known && others(after) === others(version) ? after : version };
+    return known && others(after) === others(version) ? after : version;
   }
   finish(key: string, receipt: Receipt): Receipt {
     this.db.prepare("UPDATE claude_operations SET receipt=? WHERE key=?").run(JSON.stringify(receipt), key);
