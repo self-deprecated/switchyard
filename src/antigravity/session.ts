@@ -27,11 +27,15 @@ export class AntigravitySession {
   private cached: { msgs: Msg[]; projection: Projection } | null = null;
   private failed = false;
   mtimeMs = 0;
+  /** Whether the last read got all there was: not when the system refused a file for a moment, which the next one tries again. */
+  whole = false;
   constructor(path: string) { this.path = path; this.lines = new JsonLines(path); }
 
   /** `failed`: Antigravity recorded a step after the last one here, with nothing running: the turn ended in an error. */
   read(failed: (lastStep: number) => boolean = () => false): void {
-    try { this.mtimeMs = statSync(this.path).mtimeMs; } catch { return; }
+    this.whole = false;
+    let size: number;
+    try { const st = statSync(this.path); size = st.size; this.mtimeMs = st.mtimeMs; } catch { return; }
     const { records, reset } = this.lines.read();
     if (reset) this.steps.clear();
     for (const r of records) {
@@ -42,7 +46,7 @@ export class AntigravitySession {
     }
     const now = this.last !== null && failed(this.last.step_index);
     if (records.length || reset || now !== this.failed) this.cached = null;
-    this.failed = now;
+    this.failed = now; this.whole = this.lines.offset === size;
   }
   private get last(): Step | null { return [...this.steps.values()].at(-1) ?? null; }
 
