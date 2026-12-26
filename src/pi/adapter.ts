@@ -17,6 +17,7 @@ import { answersFor } from "../claude/adapter.ts";
 import { ended } from "../command.ts";
 import { ANSWERED, choicesOf, promptRefusal } from "../util.ts";
 import { PiSession, textOf } from "./session.ts";
+import { PiCache } from "./cache.ts";
 import { piSessionId, readRegistry, talk } from "./bridge.ts";
 import type { Live } from "./bridge.ts";
 import { MARKER, installedPath, piAgentDir, piPath } from "./extension.ts";
@@ -91,6 +92,8 @@ export class PiAdapter implements Adapter {
   readonly sessionsDir: string;
   private readonly opts: Options;
   private readonly store: Store;
+  /** What the session files were parsed to, for the next process (cache.ts). */
+  private readonly cache: PiCache;
   private readonly now: () => number;
   private loaded = false;
   private closed = false;
@@ -125,7 +128,7 @@ export class PiAdapter implements Adapter {
     this.agentDir = resolve(opts.agentDir ?? piAgentDir());
     const envSessions = process.env.PI_CODING_AGENT_SESSION_DIR;
     this.sessionsDir = resolve(opts.sessionsDir ?? (envSessions ? piPath(envSessions) : null) ?? this.settingsSessionDir() ?? join(this.agentDir, "sessions"));
-    this.store = new Store(opts.db);
+    this.store = new Store(opts.db); this.cache = new PiCache(join(opts.stateDir, "sessions.db"));
   }
   /** The `sessionDir` setting in Pi's settings.json, when it names one. */
   private settingsSessionDir(): string | null {
@@ -250,12 +253,32 @@ export class PiAdapter implements Adapter {
     } catch { complete = !existsSync(this.sessionsDir); /* No sessions yet: the periodic scan finds them. */ }
     return { files, folders, complete };
   }
-  /** A session file met for the first time, or null for one Driver may not see. */
+  /** Whether a file's header leaves it out: it isn't a session's, or Driver may not see its folder. */
+  private hidden(s: PiSession): boolean { return s.invalid || (s.cwd !== null && !visible(this.opts.policy, s.cwd)); }
+  /** With `only`: another session's by the id in its header, so it's read no further, nor kept. */
+  private other(id: string | null): boolean { return !!this.opts.only && !this.wide && id !== null && id !== this.opts.only; }
+  /** A session file met for the first time, from where the cache has it, or null for one Driver may not see. */
   private open(path: string): PiSession | null {
-    // Sessions can be hundreds of MB. The header says where it ran, so one Driver may not see is read no further.
-    const reader = new PiSession(path);
-    reader.read(HEAD_BYTES);
-    return reader.offset > 0 && (reader.invalid || (reader.cwd !== null && !visible(this.opts.policy, reader.cwd))) ? null : reader;
+    let reader = this.cache.load(path, (id) => this.other(id));
+    // It was left out, and isn't now.
+    if (reader?.stub && !this.other(reader.id) && !this.hidden(reader)) reader = null;
+    if (!reader) {
+      // Sessions can be hundreds of MB. The header says where it ran, so one Driver may not see is read no further.
+      reader = new PiSession(path);
+      reader.read(HEAD_BYTES);
+    }
+    if (!reader.offset || !this.hidden(reader)) return reader;
+    this.cache.save(reader, () => true, true);
+    return null;
+  }
+  /** Reads what's new in a session, whole when it was only known by its header, and keeps it for the next process. */
+  private readOn(s: PiSession) {
+    if (s.more || s.stub || this.readers.get(s.path) === s) s.read();
+    if (s.stub && !this.hidden(s)) s.whole();
+    // What's new can have one from the cache read again from its start, and be found another's, or elsewhere: known now, as
+    // whoever asked goes by its id and folder.
+    if (!s.stub) void s.projection;
+    this.cache.save(s, () => this.hidden(s));
   }
 
   private scan(): void {
@@ -282,8 +305,6 @@ export class PiAdapter implements Adapter {
     for (const l of live.values()) if ((!only || this.opts.exact || l.sessionId === only) && l.sessionFile && existsSync(l.sessionFile)) paths.add(l.sessionFile);
     for (const path of this.readers.keys()) if (!paths.has(path)) this.readers.delete(path);
     for (const path of this.skipped.keys()) if (!existsSync(path)) this.skipped.delete(path);
-    /** Another session's by the id in its header, so it's read no further. */
-    const other = (s: PiSession) => only !== undefined && s.id !== null && s.id !== only;
     const copies = new Map<string, PiSession[]>();
     for (const path of paths) {
       const known = this.readers.get(path), reader = known ?? this.open(path);
@@ -291,10 +312,10 @@ export class PiAdapter implements Adapter {
         try { this.skipped.set(path, statSync(path, { bigint: true }).ino); } catch { /* gone: the next scan drops it */ }
         continue;
       }
-      if (known && other(reader)) reader.read(HEAD_BYTES); // replaced since, perhaps
+      if (known && this.other(reader.id)) reader.read(HEAD_BYTES); // replaced since, perhaps
+      if (!this.other(reader.id)) this.readOn(reader);
       this.readers.set(path, reader);
-      if (other(reader)) continue;
-      reader.read();
+      if (this.other(reader.id)) continue;
       if (!reader.id || !piSessionId(reader.id)) continue;
       const others = copies.get(reader.id);
       if (others) others.push(reader); else copies.set(reader.id, [reader]);
@@ -309,6 +330,8 @@ export class PiAdapter implements Adapter {
     this.wanted = new Set([this.agentDir, join(this.agentDir, "10and2"), this.sessionsDir, ...folders.keys()]);
     // A folder or file that couldn't be looked at leaves nothing to compare the next look with.
     this.held = whole ? held : null; this.records = records;
+    // A one-shot call (`only`) read no other session, so it says nothing of theirs.
+    if (!this.opts.only) this.cache.sweep((path) => this.readers.has(path) || this.skipped.has(path), !this.loaded, complete);
     this.refreshPlaces(seen);
     this.announce(next, [...this.keys.keys()].filter((id) => !next.has(id)));
   }
@@ -343,7 +366,7 @@ export class PiAdapter implements Adapter {
         if (Number(st.size) === reader.offset && st.mtime.toISOString() === reader.mtime) continue;
       }
       // What's read here isn't new to the next look: unless this one makes the rows from it, that one is a full scan.
-      const { id } = reader; this.held = null; reader.read();
+      const { id } = reader; this.held = null; this.readOn(reader);
       if (reader.id !== id) return false;
       if (id) written.add(id);
     }
@@ -504,7 +527,18 @@ export class PiAdapter implements Adapter {
       choices: r.item.pendingQuestion && q ? choicesOf([q]) : null,
       reply: last ? { runId: last.runId, messageId: last.messageId, at: last.at } : null };
   }
-  async replies(id: string): Promise<PastReply[]> { this.fresh(); return (this.row(id).session?.projection.replies ?? []).map((r) => ({ ...r })); }
+  async replies(id: string): Promise<PastReply[]> {
+    this.fresh();
+    const { session } = this.row(id);
+    /** All that its row and notice say of it, and how far it's read. */
+    const read = () => { if (!session) return ""; const { id, cwd, name, first, offset, mtime, projection: { replies, ...p } } = session; return JSON.stringify([id, cwd, name, first, offset, mtime, p, replies[0]?.messageId, replies[0]?.text]); };
+    const was = read();
+    // After a restart only the newest reply is at hand: the first ask reads this one session whole. Should that say
+    // otherwise than its row, or read what's been written since, which the next look then wouldn't find new, all are made again.
+    session?.whole();
+    if (read() !== was) this.scan();
+    return (this.row(id).session?.projection.replies ?? []).map((r) => ({ ...r }));
+  }
   /** Read from the file's start, so it's complete. */
   async firstAsk(id: string): Promise<FirstAsk | null> { this.fresh(); const f = this.row(id).session?.first; return f?.at ? firstAsk(f.text, f.at, true) : null; }
   async markRead(): Promise<"unsupported"> { return "unsupported"; }
@@ -776,6 +810,8 @@ export class PiAdapter implements Adapter {
       for (const watcher of this.watchers.values()) watcher.close(); this.watchers.clear();
       // Finish acceptance bookkeeping; a headless turn itself stays detached and carries on.
       await Promise.allSettled([...this.writes]);
+      if (this.loaded) for (const s of this.readers.values()) if (!this.other(s.id)) this.cache.save(s, () => this.hidden(s), true);
+      this.cache.close();
       this.closed = true; this.loaded = false; this.listeners.clear();
       this.store.close();
     })();
