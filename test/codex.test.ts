@@ -724,12 +724,14 @@ test("rows read straight after a notification are never the ones before it, and 
  */
 async function beside(t: TestContext, threads: number) {
   const ids: string[] = [], at = Date.now();
-  const { fake, adapter, policy, root } = await setup(t, { now: () => at, before: (fake, cwd) => {
+  const { fake, adapter, policy } = await setup(t, { now: () => at, before: (fake, cwd) => {
     // A folder each, so a place comes and goes with its thread.
     for (let i = 0; i < threads; i++) ids.push(fake.thread(project(cwd, `p${i}`), { id: `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`, prompt: `Ask ${i}`, status: { type: "idle" } }).id);
   } });
-  const each = new CodexAdapter({ policy, codexHome: fake.home, db: join(root, "each.db"), log: () => {}, autoStart: false, refreshMs: 60_000, codexCommand: PROXY, now: () => at });
-  t.after(() => each.close());
+  // A folder of its own: `setup` removes its own first, and Windows removes no file that's still open.
+  const dir = mkdtempSync(join(tmpdir(), "driver-codex-each-"));
+  const each = new CodexAdapter({ policy, codexHome: fake.home, db: join(dir, "each.db"), log: () => {}, autoStart: false, refreshMs: 60_000, codexCommand: PROXY, now: () => at });
+  t.after(async () => { await each.close(); removeDir(dir); });
   (each as any).soon = () => (each as any).recompute();
   await each.start();
   const both = [adapter, each] as const;
