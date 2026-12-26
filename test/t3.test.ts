@@ -83,6 +83,9 @@ async function fakeT3(handlers: { onRequest: (frame: any, ws: WebSocket) => void
   const sockets: WebSocket[] = [];
   const threadReads: string[] = [];
   const http = createServer((req, res) => {
+    // Nothing kept for a later call: `fetch` would leave a timer on it, which a test that mocks the clock can't clear, and
+    // on Node 22 one going off after its connection is collected ends the process (nodejs/undici#4755).
+    res.shouldKeepAlive = false;
     const authorized = tokens.has(String(req.headers.authorization).replace("Bearer ", ""));
     const got = req.method === "GET" && handlers.onHttp ? handlers.onHttp(new URL(req.url!, "http://x"), req.headers) : null;
     if (got) {
