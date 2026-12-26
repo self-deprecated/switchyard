@@ -3,6 +3,7 @@
 import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 import type { ItemStatus, PastReply } from "../contract.ts";
 import { limited } from "../work.ts";
+import { Tail } from "../util.ts";
 
 /**
  * One message, as the projection needs it. `u`: the user's words. `a`: the agent's text; `final` when nothing else
@@ -63,7 +64,7 @@ export const iso = (v: unknown): string | null => {
 export class JsonLines {
   readonly path: string;
   offset = 0;
-  private tail = Buffer.alloc(0);
+  private tail = new Tail();
   constructor(path: string) { this.path = path; }
   /** New records since the last read; `reset`: the file was rewritten, so these are all of it. */
   read(): { records: any[]; reset: boolean } {
@@ -71,19 +72,19 @@ export class JsonLines {
     try { fd = openSync(this.path, "r"); } catch { return { records: [], reset: false }; }
     try {
       let reset = false;
-      if (fstatSync(fd).size < this.offset) { this.offset = 0; this.tail = Buffer.alloc(0); reset = true; }
+      if (fstatSync(fd).size < this.offset) { this.offset = 0; this.tail.clear(); reset = true; }
       const buffer = Buffer.alloc(256 * 1024), records: any[] = [];
       let n: number;
       while ((n = readSync(fd, buffer, 0, buffer.length, this.offset)) > 0) {
         this.offset += n;
-        const bytes = Buffer.concat([this.tail, buffer.subarray(0, n)]);
+        const bytes = buffer.subarray(0, n);
         let pos = 0, end: number;
         while ((end = bytes.indexOf(10, pos)) !== -1) {
-          try { records.push(JSON.parse(bytes.subarray(pos, end).toString("utf8"))); } catch { /* partial or not JSON */ }
+          try { records.push(JSON.parse(this.tail.end(bytes.subarray(pos, end)).toString("utf8"))); } catch { /* partial or not JSON */ }
           pos = end + 1;
         }
-        this.tail = Buffer.from(bytes.subarray(pos));
-        if (this.tail.length > 64 * 1024 * 1024) this.tail = Buffer.alloc(0);
+        this.tail.add(bytes.subarray(pos));
+        if (this.tail.length > 64 * 1024 * 1024) this.tail.clear();
       }
       return { records, reset };
     } finally { closeSync(fd); }

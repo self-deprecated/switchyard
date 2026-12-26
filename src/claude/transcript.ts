@@ -1,10 +1,12 @@
-import { openSync, closeSync, readSync, fstatSync } from "node:fs";
+import { openSync, closeSync, readSync, fstatSync, type BigIntStats } from "node:fs";
+import { hash } from "node:crypto";
 import { homedir } from "node:os";
 import { posix, win32 } from "node:path";
-import type { Checks, ItemStatus, PastReply } from "../contract.ts";
+import type { Checks, ItemStatus, PastReply, ReplyRef } from "../contract.ts";
 import { checksIn, fold, receipts, stepsOf, type OwnChecks, type Places, type Ran, type Step } from "../checks.ts";
 import { iso, knownVersion } from "./registry.ts";
 import { limited } from "../work.ts";
+import { Tail } from "../util.ts";
 import { digestOf, newest, type Write } from "../typed.ts";
 
 /** Claude Code's tools that change files: a check run before one of them is stale (stage 3.10). */
@@ -79,6 +81,8 @@ function userWords(r: any): string | null {
   // itself when it reads a prompt back.
   return words === null ? null : words.replace(IDE_CONTEXT, "").trim();
 }
+/** A first ask's words (`userWords` of its record), cut to their start and end. */
+const firstOf = (r: any) => limited(userWords(r)!.trim());
 const IDE_CONTEXT = /<(ide_opened_file|ide_selection)(?:\s[^>]*)?>[\s\S]*?<\/\1>\n?/g;
 /**
  * Whether a user record's words are the user's own ask: not a note Claude Code wrote itself (a background task's
@@ -100,12 +104,50 @@ export function asked(tool: any): Asked[] | null {
   return out.length ? out : null;
 }
 
+/** The title a record gives its session, whichever of Claude Code's three kinds it is. */
+const titleIn = (r: any) => r.type === "agent-name" ? r.agentName : r.type === "custom-title" ? r.customTitle : r.aiTitle;
+/** The last tool a record of Claude's calls. */
+const toolIn = (r: any) => (Array.isArray(r.message?.content) ? r.message.content : []).findLast((b: any) => b?.type === "tool_use" && typeof b.name === "string") ?? null;
+/** The prose documents a record of Claude's writes: whole (Write), or a plan it edits (Edit, in a `plans` folder). */
+const docsIn = (r: any): string[] => (Array.isArray(r.message?.content) ? r.message.content : []).filter((b: any) => b?.type === "tool_use" && typeof b.input?.file_path === "string"
+  && (b.name === "Write" || (b.name === "Edit" && /[\\/]plans[\\/][^\\/]+$/.test(b.input.file_path)))
+  && /\.(?:md|markdown|mdx|txt|rst|adoc|org)$/i.test(b.input.file_path)).map((b: any) => b.input.file_path);
+
+/** Where a record is in its transcript, and a digest of it: what's kept outside the transcript in place of its words. */
+type Ref = [at: number, length: number, digest: string];
+const digest = (bytes: Buffer | string) => hash("sha256", bytes, "hex").slice(0, 32);
+/** The record `ref` is of, read again; throws when what's there isn't the very same bytes. */
+function recordAt(fd: number, [at, length, was]: Ref): any {
+  const bytes = Buffer.alloc(length);
+  for (let n = 0, got; n < length; n += got) if (!(got = readSync(fd, bytes, n, length - n, at + n))) throw new Error("The transcript is shorter than it was.");
+  if (digest(bytes) !== was) throw new Error("The transcript isn't as it was.");
+  return JSON.parse(bytes.toString("utf8"));
+}
+/** A reply, with the records its words and its prompt's are in; undefined words are still only there (`recall`). */
+type Said = ReplyRef & { text?: string; prompt?: string | null; from: Ref; asked: Ref | null };
+/**
+ * A check with the words of its command that only tell two runs apart (its scope, checks.ts) as digests: what ran it, when
+ * that's more than its label, and what else it was given. They're only ever compared, and can be anything a command says.
+ */
+const wordless = (ran: Ran): Ran => ({ ...ran, found: ran.found.map((f) => {
+  if (!f.scope) return f;
+  const [suite, dir, args] = f.scope.split("\t");
+  // A "?" stays, as it tells a place that can't be read (`fold`).
+  return { ...f, scope: [suite === f.label ? suite : digest(suite!) + (suite!.includes("?") ? "?" : ""), dir, args && digest(args)].join("\t") };
+}) });
+
 /** Keeps only the projection Driver needs. Raw records and tool inputs never survive a parsing step. */
 export class Transcript {
   readonly path: string;
   offset = 0;
-  private tail = Buffer.alloc(0);
+  private tail = new Tail();
   private inode: number | bigint | null = null;
+  /** The file as it was when last read. */
+  file: BigIntStats | null = null;
+  /** The record being applied. */
+  private line: { at: number; bytes: Buffer; ref?: Ref } | null = null;
+  /** The records the words below are in: what's saved in their place (`save`). */
+  private from: { title: Ref | null; first: Ref | null; progress: Ref | null; asking: Ref | null; prompt: Ref | null; docs: Ref[] } = { title: null, first: null, progress: null, asking: null, prompt: null, docs: [] };
   private dropping = false;
   private topLevel = false;
   cwd: string | null = null;
@@ -130,7 +172,7 @@ export class Transcript {
    * the time), until each is written: a queued prompt is written once Claude Code takes it, with that later time, so it's
    * dated by its enqueue (the Skeptic on 3.9 and 3.10).
    */
-  private enqueued: { content: string; at: string }[] = [];
+  private enqueued: { content: string; at: string; from: Ref }[] = [];
   /** A typed user record was seen: the next isn't the session's first. */
   private prompted = false;
   lastRunAt: string | null = null;
@@ -145,7 +187,8 @@ export class Transcript {
   asking: Asked[] | null = null;
   /** When an AskUserQuestion was last answered (Claude Code writes the call and its result only once it is). */
   answeredAt: string | null = null;
-  prompt: string | null = null;
+  /** Undefined when it's still only in the transcript (`from`). */
+  prompt: string | null | undefined = null;
   runId: string | null = null;
   /** The permission mode the session last ran with (a mode switch, or the user's latest message), if it says. */
   permissionMode: string | null = null;
@@ -154,7 +197,14 @@ export class Transcript {
    * plan it edited (Edit, in a `plans` folder); an edit elsewhere (a README's typo) isn't a document it means for you.
    */
   writtenDocs: string[] = [];
-  private past = new Map<string, PastReply>();
+  private past = new Map<string, Said>();
+  /** Restored from a row that says only why it isn't listed (`save`): it can stay left out, never be listed as it is. */
+  stub = false;
+  /**
+   * What decides whether it's listed, as its first records had it (adapter.ts `HEAD_BYTES`), so a restored one is judged by
+   * the same as one read from its start; null for one still too short to be decided for good.
+   */
+  head: Pick<Transcript, "cwd" | "t3" | "entrypoint"> | null = null;
   /**
    * Tests passed or failed (docs/launch/engine.md §11 stage 3.10): the current run's checks and edits in order (from its
    * Bash commands' exit codes, `checks.ts`), the Bash and edit calls still waiting for their results (only what they
@@ -169,42 +219,110 @@ export class Transcript {
   private calls = new Map<string, Ran | "edit">();
   private ran = new Map<string, Checks>();
   private readonly log: ((s: string) => void) | undefined;
-  private readonly own: OwnChecks;
+  readonly own: OwnChecks;
   constructor(path: string, log?: (s: string) => void, own: OwnChecks = {}) { this.path = path; this.log = log; this.own = own; }
+
+  /** How far the file is parsed: up to its last complete line, or into one being dropped. */
+  get parsed(): number { return this.dropping ? this.offset : this.offset - this.tail.length; }
+  /** Whether the file was longer than what's been read of it when last looked at (true when it never was). */
+  get more(): boolean { return !this.file || this.offset < Number(this.file.size); }
+  /**
+   * Its state, for another process to read on from `parsed` (cache.ts): everything but an unfinished last line, which is
+   * read again, and never a word of the session: where each is in the transcript goes in its place. `stub`: only what
+   * says it isn't listed, for one that's another program's or hidden.
+   */
+  save(stub: boolean): object {
+    const { path: _path, log: _log, own: _own, tail: _tail, file: _file, line: _line, title, first, progress, asking, prompt: _prompt, writtenDocs, enqueued, past, ran, calls, from, ...rest } = this;
+    const { inode, dropping, topLevel, sidechain, cwd, t3, entrypoint, head, parsed: offset } = this;
+    if (stub) return { inode, dropping, topLevel, sidechain, cwd, t3, entrypoint, head, offset, stub };
+    return { ...rest, offset, stub, calls: [...calls], ran: [...ran], firstAt: first?.at,
+      from: { title: title === null ? null : from.title, first: first && from.first, progress: progress === null ? null : from.progress, asking: asking && from.asking, prompt: from.prompt, docs: writtenDocs.length ? from.docs : [] },
+      enqueued: enqueued.map(({ at, from }) => ({ at, from })),
+      past: [...past].map(([key, { runId, messageId, at, from, asked }]) => [key, { runId, messageId, at, from, asked }]) };
+  }
+  /**
+   * What `save` gave, with its words read from `fd`, the same transcript: all but the older replies' and the prompts, which
+   * wait until they're asked for (`recall`). Throws when a record isn't as it was.
+   */
+  static restore(path: string, state: any, fd: number, log?: (s: string) => void, own: OwnChecks = {}): Transcript {
+    const { past, ran, calls, enqueued, firstAt, ...rest } = state, t = new Transcript(path, log, own);
+    Object.assign(t, rest, { past: new Map(past), ran: new Map(ran), calls: new Map(calls) });
+    const words = <T>(ref: Ref | null, of: (r: any) => T): T | null => ref && of(recordAt(fd, ref));
+    t.title = words(t.from.title, titleIn);
+    t.first = words(t.from.first, (r) => ({ text: firstOf(r), at: firstAt }));
+    t.progress = words(t.from.progress, textOf);
+    t.asking = words(t.from.asking, (r) => asked(toolIn(r)));
+    t.prompt = t.from.prompt ? undefined : null;
+    t.enqueued = (enqueued ?? []).map(({ at, from }: { at: string; from: Ref }) => ({ content: recordAt(fd, from).content, at, from }));
+    for (const ref of t.from.docs) t.wrote(docsIn(recordAt(fd, ref)));
+    const latest = t.newestFirst()[0];
+    if (latest) latest.text = textOf(recordAt(fd, latest.from));
+    return t;
+  }
+  /**
+   * Reads the replies' and prompts' words that `restore` left in the transcript. False when a record there isn't as it was:
+   * then all of it has been read again from its start, and what's made from it (its row) is due again.
+   */
+  recall(): boolean {
+    const left = [...this.past.values()].filter((r) => r.text === undefined || r.prompt === undefined);
+    if (!left.length) return true;
+    try {
+      const fd = openSync(this.path, "r");
+      try {
+        for (const r of left) {
+          r.text ??= textOf(recordAt(fd, r.from));
+          if (r.prompt === undefined) r.prompt = r.asked && typedUser(recordAt(fd, r.asked));
+        }
+      } finally { closeSync(fd); }
+      return true;
+    } catch { this.whole(); return false; }
+  }
+  /** The same transcript read anew, its first `limit` bytes. */
+  start(limit?: number): Transcript { const t = new Transcript(this.path, this.log, this.own); t.read(limit); return t; }
+  /** Reads it again from its start. One that's gone stays as it was. */
+  whole(): void {
+    const whole = this.start();
+    if (whole.offset) Object.assign(this, whole);
+  }
 
   /** Reads what's new since the last read; with `limit`, stops once that many bytes of the file have been read. */
   read(limit = Infinity): void {
     let fd: number;
     try { fd = openSync(this.path, "r"); } catch { return; }
     try {
-      const st = fstatSync(fd);
+      // Taken first, so anything written since shows as a change (cache.ts).
+      const file = fstatSync(fd, { bigint: true }), st = fstatSync(fd);
       if ((this.inode !== null && this.inode !== st.ino) || st.size < this.offset) {
         // Rotation and truncation must discard old replies, titles and ownership evidence together.
         const fresh = new Transcript(this.path, this.log, this.own);
         Object.assign(this, fresh);
       }
-      this.inode = st.ino;
+      this.inode = st.ino; this.file = file;
       this.mtime = st.mtime.toISOString();
-      const buffer = Buffer.alloc(64 * 1024);
+      const buffer = Buffer.alloc(this.offset < st.size ? 64 * 1024 : 0);
       while (this.offset < Math.min(st.size, limit)) {
         const n = readSync(fd, buffer, 0, Math.min(buffer.length, st.size - this.offset), this.offset);
         if (!n) break;
         this.offset += n;
-        const chunk = Buffer.concat([this.tail, buffer.subarray(0, n)]);
+        const chunk = buffer.subarray(0, n);
         let pos = 0, end: number;
         while ((end = chunk.indexOf(10, pos)) !== -1) {
           if (!this.dropping) {
-            try { this.apply(JSON.parse(chunk.subarray(pos, end).toString("utf8"))); } catch { /* Unknown or malformed complete record. */ }
+            const bytes = this.tail.end(chunk.subarray(pos, end));
+            this.line = { at: this.offset - n + end - bytes.length, bytes };
+            try { this.apply(JSON.parse(bytes.toString("utf8"))); } catch { /* Unknown or malformed complete record. */ }
           }
           this.dropping = false;
           pos = end + 1;
         }
-        this.tail = Buffer.from(chunk.subarray(pos));
+        if (!this.dropping) this.tail.add(chunk.subarray(pos));
         // API request blobs can be enormous. Do not retain an unbounded unfinished line.
-        if (this.tail.length > 16 * 1024 * 1024) { this.tail = Buffer.alloc(0); this.dropping = true; }
+        if (this.tail.length > 16 * 1024 * 1024) { this.tail.clear(); this.dropping = true; }
       }
-    } finally { closeSync(fd); }
+    } finally { this.line = null; closeSync(fd); }
   }
+  /** Where the record being applied is: worked out once, and only for one whose words are kept. */
+  private get here(): Ref { const l = this.line!; return l.ref ??= [l.at, l.bytes.length, digest(l.bytes)]; }
 
   apply(r: any): void {
     if (!r || typeof r !== "object") return;
@@ -226,16 +344,16 @@ export class Transcript {
       this.unknown = false;
     }
     if (typeof r.permissionMode === "string" && (r.type === "permission-mode" || typedUser(r) !== null)) this.permissionMode = r.permissionMode;
-    if (r.type === "agent-name" && typeof r.agentName === "string") { this.title = r.agentName; this.named = true; }
-    if (r.type === "custom-title" && typeof r.customTitle === "string") { this.title = r.customTitle; this.named = true; }
-    if (r.type === "ai-title" && !this.named && typeof r.aiTitle === "string") this.title = r.aiTitle;
+    if (r.type === "agent-name" && typeof r.agentName === "string") { this.title = titleIn(r); this.from.title = this.here; this.named = true; }
+    if (r.type === "custom-title" && typeof r.customTitle === "string") { this.title = titleIn(r); this.from.title = this.here; this.named = true; }
+    if (r.type === "ai-title" && !this.named && typeof r.aiTitle === "string") { this.title = titleIn(r); this.from.title = this.here; }
     const at = iso(r.timestamp);
     if (!this.first) {
       const words = userWords(r), when = at ?? this.createdAt;
-      if (words?.trim() && when && ownAsk(r, words)) this.first = { text: limited(words.trim()), at: when };
+      if (words?.trim() && when && ownAsk(r, words)) { this.first = { text: firstOf(r), at: when }; this.from.first = this.here; }
     }
     if (r.type === "queue-operation" && typeof r.content === "string" && at) {
-      if (r.operation === "enqueue") this.enqueued = [...this.enqueued, { content: r.content, at }].slice(-20);
+      if (r.operation === "enqueue") this.enqueued = [...this.enqueued, { content: r.content, at, from: this.here }].slice(-20);
       else if (r.operation === "remove") this.enqueued = this.enqueued.filter((q) => q.content !== r.content);
     }
     const prompt = typedUser(r);
@@ -250,15 +368,13 @@ export class Transcript {
       const enqueued = this.dequeue((q) => q === prompt, at);
       if (at && personWrote(r)) this.writes = newest([...this.writes, { at: r.promptSource === "queued" ? enqueued ?? (before && before < at ? before : at) : at, digest: digestOf(prompt), desk: !relayed, ...(!this.prompted ? { first: true } : {}) }]);
       this.prompted = true;
-      this.prompt = prompt; this.runId = r.promptId ?? r.uuid ?? null;
+      this.prompt = prompt; this.from.prompt = this.here; this.runId = r.promptId ?? r.uuid ?? null;
       this.progress = null; this.tool = null; this.asking = null; this.outcome = "idle";
       this.nextRun();
-      this.writtenDocs = [];
     } else if (peerUser(r)) {
       // 10 & 2's follow-up through the inbox starts a run: its checks, its start (`runningSince`) and its reply are its own.
       this.wroteAt = at ?? this.wroteAt; this.runId = r.promptId ?? r.uuid ?? this.runId;
       this.nextRun();
-      this.writtenDocs = [];
       const content = r.message?.content;
       if (typeof content === "string") this.dequeue((q) => content.endsWith(q), at);
     }
@@ -266,23 +382,16 @@ export class Transcript {
     if (r.type === "assistant") {
       this.updatedAt = later(this.updatedAt, at);
       const text = textOf(r);
-      if (text) this.progress = text;
-      const content = Array.isArray(r.message?.content) ? r.message.content : [];
-      for (const b of content) {
-        if (b?.type === "tool_use" && typeof b.input?.file_path === "string"
-          && (b.name === "Write" || (b.name === "Edit" && /[\\/]plans[\\/][^\\/]+$/.test(b.input.file_path)))
-          && /\.(?:md|markdown|mdx|txt|rst|adoc|org)$/i.test(b.input.file_path) && !this.writtenDocs.includes(b.input.file_path) && this.writtenDocs.length < 10) {
-          this.writtenDocs.push(b.input.file_path);
-        }
-      }
-      const tool = content.findLast((b: any) => b?.type === "tool_use" && typeof b.name === "string") ?? null;
-      if (tool) { this.tool = { id: typeof tool.id === "string" ? tool.id : null, name: tool.name }; this.asking = asked(tool); }
+      if (text) { this.progress = text; this.from.progress = this.here; }
+      if (this.wrote(docsIn(r))) this.from.docs.push(this.here);
+      const tool = toolIn(r);
+      if (tool) { this.tool = { id: typeof tool.id === "string" ? tool.id : null, name: tool.name }; this.asking = asked(tool); if (this.asking) this.from.asking = this.here; }
       if (r.isApiErrorMessage || r.is_api_error_message || r.error) this.end("failed", at);
       else if (r.isAbortedMidStream) this.end("cancelled", at);
       else if (["end_turn", "stop_sequence", "refusal"].includes(r.message?.stop_reason)) {
         this.end("completed", at);
         if (text && at && typeof r.uuid === "string") {
-          this.past.set(this.runId ?? r.uuid, { runId: this.runId, messageId: r.uuid, at, text, prompt: this.prompt });
+          this.past.set(this.runId ?? r.uuid, { runId: this.runId, messageId: r.uuid, at, text, prompt: this.prompt, from: this.here, asked: this.from.prompt });
           const checks = receipts(this.steps, this.tested);
           if (checks) this.ran.set(this.runId ?? r.uuid, checks); else this.ran.delete(this.runId ?? r.uuid);
         }
@@ -332,7 +441,7 @@ export class Transcript {
         if (EDITS.has(b.name)) this.calls.set(b.id, "edit");
         else if (b.name === "Bash" && typeof b.input?.command === "string" && b.input.run_in_background !== true) {
           const ran = checksIn(b.input.command, this.own);
-          if (ran) this.calls.set(b.id, ran);
+          if (ran) this.calls.set(b.id, wordless(ran));
         }
       }
     }
@@ -353,11 +462,26 @@ export class Transcript {
   private nextRun() {
     this.tested = fold(this.steps, this.tested).after;
     this.steps = []; this.calls.clear();
+    this.writtenDocs = []; this.from.docs = [];
+  }
+  /** Adds the documents a record wrote to the run's, at most ten; whether any was new. */
+  private wrote(docs: string[]): boolean {
+    const before = this.writtenDocs.length;
+    this.writtenDocs = [...new Set([...this.writtenDocs, ...docs])].slice(0, 10);
+    return this.writtenDocs.length > before;
   }
   /** The current run's checks so far: while it's going, what "call me when API's tests pass" looks at. */
   get soFar(): Checks | undefined { return receipts(this.steps, this.tested); }
   /** The checks of the run `reply` ended, if it ran any. */
   checksOf(reply: Pick<PastReply, "runId" | "messageId">): Checks | undefined { return this.ran.get(reply.runId ?? reply.messageId); }
-  replies(): PastReply[] { return [...this.past.values()].sort((a, b) => b.at.localeCompare(a.at)); }
-  get reply(): PastReply | null { return this.replies()[0] ?? null; }
+  private newestFirst() { return [...this.past.values()].sort((a, b) => b.at.localeCompare(a.at)); }
+  replies(): PastReply[] {
+    this.recall();
+    return this.newestFirst().flatMap(({ runId, messageId, at, text, prompt = null }) => text === undefined ? [] : [{ runId, messageId, at, text, prompt }]);
+  }
+  get reply(): ReplyRef & { text: string } | null {
+    const latest = this.newestFirst()[0];
+    // One without its text is the latest again only when a run's reply was replaced by one with an earlier time.
+    return !latest ? null : latest.text !== undefined ? latest as ReplyRef & { text: string } : this.replies()[0] ?? null;
+  }
 }
