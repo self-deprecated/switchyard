@@ -14,7 +14,7 @@ import { MOVED, Waits, type Proof, type Rests } from "../listing.ts";
 import { modelKey } from "../util.ts";
 import type { Live } from "./registry.ts";
 import { Transcript, projectFolder, t3Cwd, typedUser } from "./transcript.ts";
-import { Store } from "./store.ts";
+import { isOverlay, Store } from "./store.ts";
 import { Cache } from "./cache.ts";
 import { parseAhead, WORTH } from "./ahead.ts";
 import type { ThreadDocContext } from "../documents.ts";
@@ -441,10 +441,36 @@ export class ClaudeAdapter implements Adapter {
     // One that found more to do may have read some of it already, which only a full scan makes every row of.
     if (!this.look(only)) this.scan(); else if (only !== undefined) this.schedule();
   }
+  /**
+   * Before an action that sends nothing (`isOverlay`): what a full scan would say of its session, from a look at that one,
+   * or at everything when it isn't listed or more than it has changed. The others are looked at once after, however many
+   * actions come in a row.
+   */
+  private lookAt(id: string) {
+    if (!(this.rows.has(id) && this.look(id)) && !this.look()) this.scan();
+    this.schedule();
+  }
+  /** Just after such an action was written: its session's row and notice, as a full scan would have them. */
+  private written(id: string) {
+    const check = viewCheck(this.opts.policy), readers = this.copies.get(id)!, row = this.rowOf(id, readers, this.rows.get(id)!.live, this.cutoff(), check);
+    if (row) this.rows.set(id, row);
+    else {
+      this.rows.delete(id); this.refreshPlaces(check);
+      // Archived: never listed again, so not read or kept again either (`scan`, `open`).
+      if (this.store.overlay(id).archived) {
+        for (const { path } of readers) this.readers.delete(path);
+        this.cache.sweep((path) => basename(path, ".jsonl") !== id, false, true);
+      }
+    }
+    this.releaseAnswered();
+    this.announce(row ? new Map([[id, row]]) : new Map(), row ? [] : [id]);
+  }
   private safeScan() { if (!this.closed) { try { this.scan(); } catch { this.opts.log("claude: local scan failed; will retry"); } } }
 
   /** What rows are made from besides transcripts and their folders, as the last full scan had it (`holders`); null for the next to be full. */
   private held: string | null = null;
+  /** Driver's records (runs, starts, settled, snoozed and archived) as the rows were last made from them (`Store.version`). */
+  private records = "";
   /** `now` at the last full scan: a clock set back since can have a snooze begin again. */
   private heldAt = 0;
   /** When each folder of transcripts, and the folder of those, last had a file made, moved or deleted, as the last full scan saw it. */
@@ -455,10 +481,10 @@ export class ClaudeAdapter implements Adapter {
   private wanted = new Set<string>();
   /**
    * Who has which session open, dropping Driver's runs that have ended. `held`: that and everything else rows are made from
-   * but transcripts and their folders, as text, to tell when any of it changes: what a row (`rowOf`) or its notice
+   * but transcripts and their folders, as text, to tell when any of it changes, with `records`: what a row (`rowOf`) or its notice
    * (`announce`) is newly made from must be in here, or looked at in `refresh`.
    */
-  private holders(): { live: Live[]; held: string } {
+  private holders(): { live: Live[]; held: string; records: string } {
     const live = readRegistry(this.configDir, this.opts.log, this.images);
     for (const run of this.store.runs()) {
       if (run.pid && pidState(run.pid, run.procStart, process.platform, undefined, this.images) === "dead") this.store.ended(run.sessionId, run.pid);
@@ -468,11 +494,9 @@ export class ClaudeAdapter implements Adapter {
         this.opts.log(`claude: session ${run.sessionId} has another live holder; concurrent transcript writes are possible`);
       }
     }
-    // Driver's records (runs, starts, settled, snoozed and archived): this process's own writes, and any other's.
-    const records = this.store.db.prepare("SELECT total_changes() AS own, data_version AS others FROM pragma_data_version").get();
     // The questions and commands hooks hold: a hook that's taken, or lets go, changes no file.
     const hooks = [[...this.asks].map(([id, ask]) => [id, ask.heldAt]), this.gates.ids().map((id) => this.gates.get(id)!.id)];
-    return { live, held: JSON.stringify([this.opts.policy.claude, live, records, hooks]) };
+    return { live, records: this.store.version(), held: JSON.stringify([this.opts.policy.claude, live, hooks]) };
   }
   private cutoff() { return this.now() - (this.opts.days ?? 14) * 86_400_000; }
   /** Whether a transcript last written then is left out: nobody has its session open, and Driver isn't running it. */
@@ -513,7 +537,7 @@ export class ClaudeAdapter implements Adapter {
     this.held = null;
     this.rejudge();
     this.scannedAt = this.lookedAt = Date.now();
-    const { live, held } = this.holders();
+    const { live, held, records } = this.holders();
     const { paths, wanted, folders, old, cutoff, complete } = this.transcripts(live);
     for (const path of this.readers.keys()) if (!paths.has(path)) this.readers.delete(path);
     const copies = new Map<string, Transcript[]>();
@@ -530,7 +554,7 @@ export class ClaudeAdapter implements Adapter {
     const next = new Map<string, Row>(), check = viewCheck(this.opts.policy);
     for (const [id, readers] of copies) { const row = this.rowOf(id, readers, live, cutoff, check); if (row) next.set(id, row); }
     // A folder that couldn't be listed leaves nothing to compare the next look with.
-    this.rows = next; this.copies = copies; this.folders = folders; this.old = old; this.wanted = wanted; this.held = complete ? held : null; this.heldAt = this.now();
+    this.rows = next; this.copies = copies; this.folders = folders; this.old = old; this.wanted = wanted; this.held = complete ? held : null; this.records = records; this.heldAt = this.now();
     this.refreshPlaces(check); this.releaseAnswered();
     for (const [path, reader] of this.readers) {
       const id = basename(path, ".jsonl");
@@ -543,7 +567,6 @@ export class ClaudeAdapter implements Adapter {
       !this.loaded, complete);
     const gone = [...this.keys.keys()].filter((id) => !next.has(id));
     if (!this.closing) this.watchPaths();
-    this.watchHeld();
     this.announce(next, gone);
   }
   /**
@@ -556,8 +579,8 @@ export class ClaudeAdapter implements Adapter {
   private refresh(only?: string): boolean {
     const began = Date.now();
     if (this.closed || !this.held || this.scannedProjects !== this.opts.policy.projects) return false;
-    const { live, held } = this.holders();
-    if (held !== this.held || this.now() < this.heldAt) return false;
+    const { live, held, records } = this.holders();
+    if (held !== this.held || records !== this.records || this.now() < this.heldAt) return false;
     // A file made, moved, deleted or replaced changes its folder.
     for (const [folder, at] of this.folders) if (changedAt(folder) !== at) return false;
     const cutoff = this.cutoff(), oldest = new Date(cutoff).toISOString(), written = new Set<string>();
@@ -567,7 +590,10 @@ export class ClaudeAdapter implements Adapter {
     for (const reader of only === undefined ? this.readers.values() : this.copies.get(only)!.filter((t) => t.path)) {
       const { path } = reader, st = statSync(path);
       if (tooOld(st.mtimeMs, path)) return false;
-      if (st.size !== reader.offset || st.mtime.toISOString() !== reader.mtime) { const id = basename(path, ".jsonl"); this.readOn(reader, id); written.add(id); }
+      if (st.size !== reader.offset || st.mtime.toISOString() !== reader.mtime) {
+        // What's read here isn't new to the next look: unless this one makes the rows from it, that one is a full scan.
+        const id = basename(path, ".jsonl"); this.held = null; this.readOn(reader, id); written.add(id);
+      }
     }
     // Each folder is looked at once: its group, or null when it can't be seen.
     const next = new Map<string, Row>(), check = viewCheck(this.opts.policy);
@@ -587,6 +613,7 @@ export class ClaudeAdapter implements Adapter {
     }
     // The cache is left to the next full scan, or `close`: a session that streams would have it written at every look.
     for (const [id, row] of next) this.rows.set(id, row);
+    this.held = held;
     if (only === undefined) {
       this.lookedAt = began; this.refreshPlaces(check);
       if (!this.closing) this.watchPaths();
@@ -643,6 +670,7 @@ export class ClaudeAdapter implements Adapter {
       this.keys.set(id, key); this.questions.set(id, w.questionId ?? null);
     }
     for (const id of gone) { changed.push(id); this.keys.delete(id); this.questions.delete(id); }
+    this.watchHeld();
     if (changed.length) for (const listener of this.listeners) listener(changed, urgent);
   }
   /** Another set of projects since the last scan: what was left out may not be now, and the other way round. */
@@ -894,7 +922,7 @@ export class ClaudeAdapter implements Adapter {
   }
   private preflight(action: Action, proof: Proof | null = null): string | null {
     if (this.closed || this.closing || !this.loaded) return "Claude sessions aren't loaded right now.";
-    this.scan();
+    if (isOverlay(action)) this.lookAt(action.itemId); else this.scan();
     if (!this.opts.policy.claude) return "Claude sessions are disabled on this machine.";
     if (!allows(this.opts.policy, action.kind, "claude")) return "This machine's local policy doesn't allow that action.";
     if (action.kind === "start_work") {
@@ -1003,11 +1031,10 @@ export class ClaudeAdapter implements Adapter {
     if (reserved) return reserved.hash !== digest ? { ok: false, error: "That operation key was already used for different words or settings." } : reserved.receipt ? JSON.parse(reserved.receipt) : UNKNOWN;
     const changedPolicy = this.preflight(action, proof);
     if (changedPolicy) return { ok: false, error: changedPolicy };
-    if (action.kind !== "follow_up" && action.kind !== "start_work" && action.kind !== "stop") {
-      const receipt = this.store.completeOverlay(key, digest, action.itemId, action.kind,
-        new Date(this.now()).toISOString(), action.kind === "snooze" ? action.until : undefined);
+    if (isOverlay(action)) {
+      const { receipt, version } = this.store.overlaid(this.records, key, digest, action, this.now());
       if (!receipt) return this.execute(action, key, how);
-      this.scan(); return receipt;
+      this.records = version; this.written(action.itemId); return receipt;
     }
     if (action.kind === "stop") return this.tracked(this.stopSession(action.itemId, key, digest));
     const id = action.kind === "start_work" ? sessionForKey(key) : action.itemId;

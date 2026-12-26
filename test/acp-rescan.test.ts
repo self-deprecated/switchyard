@@ -18,7 +18,7 @@ import { GeminiSession } from "../src/gemini/session.ts";
 import { GeminiSource } from "../src/gemini/source.ts";
 import type { Policy } from "../src/policy.ts";
 import { nodeCommand, removeDir } from "./fixtures/platform.ts";
-import { ago, away, DAY, follows, git, lost, observed, pause, refused, seeded, settle, shown, silent, stillAt, traced } from "./fixtures/rescan.ts";
+import { acts, ago, away, countsScans, DAY, follows, git, lost, meanwhile, observed, pause, QUIET, quiet, refused, seeded, settle, shown, silent, stillAt, traced } from "./fixtures/rescan.ts";
 
 /** Every session read, by its file or folder. */
 const log: string[] = [];
@@ -136,6 +136,26 @@ test("gemini: an older release's file written again within the same tick, and to
   writeFileSync(path, readFileSync(path, "utf8").replace("Title 2", "Title 3")); x.rest(); refused(id.slice(0, 8), () => x.look()); x.look(); assert.equal(x.a.rows.get(id).item.title, "Title 3"); x.same();
 });
 
+test("gemini: an action is judged by whichever file has its session now", async (t) => {
+  const x = await six(t, "gemini"), [one, two, three, four, five] = x.s; x.deaf(); const settle = (f: Session, key: string) => x.a.execute({ kind: "settle", itemId: f.id }, key);
+  const gone = async (f: Session, key: string) => { const r = await settle(f, key); assert.equal(r.ok, false); assert.match(r.error, /isn't visible/); x.same(); x.rest(); x.a.scan(); };
+  // A newer copy, in a file with a name of its own.
+  const copy = join(dirname(one.path), "session-2026-12-02T00-00-0badc0de.jsonl"); copyFileSync(one.path, copy); x.home.say({ ...one, file: copy }, "On?", "In the copy.");
+  assert.deepEqual(await settle(one, "k1"), { ok: true }); assert.equal(x.a.rows.get(one.id).found.projection.replies[0].text, "In the copy."); x.same(); x.rest(); x.a.scan();
+  // Which the newer one, last read as a subagent's, isn't, and then is again.
+  append(copy, { $set: { kind: "subagent" } }); x.look(); assert.equal(x.a.rows.get(one.id).found.projection.replies[0].text, "Synthetic answer."); x.same(); x.rest(); x.a.scan();
+  append(copy, { $set: { kind: "main" } }); assert.deepEqual(await settle(one, "k1b"), { ok: true }); assert.equal(x.a.rows.get(one.id).found.projection.replies[0].text, "In the copy."); x.same(); x.rest(); x.a.scan();
+  // Two of the same time: whichever a scan of everything takes, though the one it meets first was made last.
+  const third = join(dirname(one.path), "session-2026-11-01T00-00-0badc0de.jsonl"); copyFileSync(one.path, third); x.home.say({ ...one, file: third }, "On?", "In the third."); x.look(); x.same();
+  ago(one.path, 40 * DAY); x.look(); // forgotten, and then met again, last
+  const same = new Date(Date.now() + 60_000); for (const f of [copy, third, one.path]) utimesSync(f, same, same); x.rest(); x.look(); x.same(); assert.deepEqual(await settle(one, "k1c"), { ok: true }); x.same(); for (const f of [copy, third]) rmSync(f); x.look(); x.rest(); x.a.scan();
+  ago(two.file, 40 * DAY); await gone(two, "k2");
+  // Its file is another session's now, by a later line.
+  append(three.file, { $set: { sessionId: randomUUID() } }); await gone(three, "k3");
+  const project = join(dirname(dirname(four.path)), ".project_root"), hidden = join(x.root, "hidden"); mkdirSync(hidden); writeFileSync(project, hidden); await gone(four, "k4");
+  writeFileSync(project, x.cwd); assert.deepEqual(await settle(five, "k5"), { ok: true }); x.same();
+});
+
 test("copilot: a workspace refused for a moment is read next, and a lock on a session too old to list has it listed", async (t) => {
   const x = await six(t, "copilot"); x.deaf();
   const [one] = x.s, yaml = join(one.path, "workspace.yaml"); writeFileSync(yaml, `id: ${one.id}\ncwd: ${one.cwd}\nname: Named\n`); x.rest();
@@ -199,11 +219,26 @@ for (const agent of AGENTS) {
     const x = await six(t, agent), one = x.s[0], all = x.s.map((f) => f.path).sort(); x.deaf();
     const reads = async (go: () => Promise<unknown>) => { log.length = x.did.full = 0; await go(); return [x.did.full, [...new Set(log)].sort()]; };
     assert.deepEqual(await reads(() => x.adapter.check({ kind: "follow_up", itemId: one.id, message: "Go on." })), [1, all]);
-    assert.deepEqual(await reads(() => x.adapter.execute({ kind: "settle", itemId: one.id }, "k1")), [3, all]);
-    assert.equal(x.a.rows.get(one.id).item.settled, true);
+    assert.deepEqual(await reads(() => x.adapter.execute({ kind: "stop", itemId: one.id }, "k1")), [1, all]);
     x.a.opts.readCacheMs = 60_000; x.look(); x.home.say(one, "New?", "Newer.");
     assert.equal((await x.adapter.report(one.id)).text, "Synthetic answer.");
     x.a.scannedAt -= 60_000; assert.equal((await x.adapter.report(one.id)).text, "Newer.");
+  });
+
+  test(`${agent}: an action that sends nothing looks at its own session, and one that sends has everything read`, async (t) => {
+    const x = await six(t, agent), [one, two, three, four] = x.s, check = (f: Session) => x.a.check({ kind: "settle", itemId: f.id }); x.deaf();
+    // Only its own files are read, and it's judged by what they say now. One that's gone, was archived by another process, or
+    // can't be seen now is refused as ever.
+    x.home.say(one, "On?", "Newer."); x.home.say(two, "On?", "Another."); x.rest(); x.look(); x.rest(); x.a.scan(); x.home.say(one, "On?", "Newest."); x.home.say(two, "On?", "Later."); log.length = 0;
+    assert.equal(await check(one), null); assert.deepEqual([...new Set(log)], [one.path]); assert.equal(x.a.rows.get(one.id).found.projection.replies[0].text, "Newest.");
+    rmSync(agent === "copilot" ? two.path : two.file, { recursive: true }); if (agent === "antigravity") x.home.changes(() => two, (of) => of[0]!, [])["a conversation goes"]!();
+    assert.match((await check(two))!, /isn't visible/); x.same();
+    const at = new Date(x.clock.now + 60_000).toISOString(); x.beside.store.apply(three.id, "archive", at); assert.match((await check(three))!, /isn't visible/); x.same();
+    const projects = x.policy.projects; x.policy.projects = []; assert.match((await check(one))!, /isn't visible/); x.policy.projects = projects; assert.equal(await check(one), null); x.same();
+    // What another process wrote at the same moment is still seen at the next look, whatever this one wrote since.
+    meanwhile(x.a, () => x.beside.store.apply(four.id, "settle", at)); assert.deepEqual(await x.a.execute({ kind: "snooze", itemId: one.id, until: at }, "k1"), { ok: true }); x.look(); assert.equal(x.a.rows.get(four.id).item.settled, true); x.same();
+    x.rest(); x.a.scan(); x.clock.now += 1000; const ids = [one.id, ...[...x.a.rows.keys()].filter((id) => id !== one.id)];
+    await countsScans(x.a, ids, () => x.clock.now, [{ kind: "follow_up", itemId: one.id, message: "Go on." }, { kind: "stop", itemId: one.id }, { kind: "start_work", placeId: "none", message: "Go.", profile: { name: "n", runtimeMode: "full-access", workspace: "root", interactionMode: "default" } } as any]);
   });
 
   test(`${agent}: a file the system refused for a moment is read at the next look`, async (t) => {
@@ -245,6 +280,8 @@ for (const agent of AGENTS) {
     renameSync(join(x.cwd, ".git"), join(x.cwd, "was")); mkdirSync(join(x.root, ".git")); x.look(); assert.notEqual(x.a.rows.get(three.id).item.group, "project"); x.same();
     const listed = [...x.a.rows.keys()]; x.policy[agent] = false; told("off", listed); x.policy[agent] = true; told("on", listed);
     x.clock.now += 14 * DAY + 60_000; told("too old", listed);
+    // A lock older than that still lists its session, at every scan and not only the first.
+    if (agent === "copilot") { x.home.open(two); told("old, and open", [two.id]); assert.equal(x.a.rows.get(two.id).open, true); }
   });
 
   test(`${agent}: a change made before a new watch is live shows with no event, by one more look, and a one-shot call has none`, async (t) => {
@@ -273,10 +310,15 @@ for (const agent of AGENTS) {
     const cwds = [x.cwd, join(x.cwd, "one"), join(x.cwd, "two")], hidden = join(x.root, "hidden"); for (const c of [...cwds, hidden]) mkdirSync(c, { recursive: true });
     const make = (cwd = x.cwd) => { files.push(x.home.create(cwd)); return files.at(-1)!; }, there = () => { const f = files.filter((f) => existsSync(f.file)); return f.length ? r.pick(f) : make(); };
     const now = (f: Session) => utimesSync(f.file, x.clock.now / 1000, x.clock.now / 1000), at = () => new Date(x.clock.now).toISOString(); let k = 0;
-    lost(t, x, r, x.rest, {
+    // Whether a file was written over in place as another's (`again`). Gemini never does that, and its sessions are told by
+    // what's in them, so only a look at every file tells (gemini/source.ts `again`). Until that look, which sees each file's
+    // size and time and so misses none, none of its sessions is acted on.
+    let inPlace = false; const look = x.look; x.look = () => { look(); inPlace = false; };
+    await lost(t, x, r, {
+      ...Object.fromEntries(QUIET.map((kind) => [kind, async () => { if (inPlace) return; const id = x.a.rows.size && r.rnd() < 0.8 ? r.pick([...x.a.rows.keys()] as string[]) : there().id; await acts(x.a, quiet(kind, id, x.clock.now) as any, `act-${++k}`, x.heard, r.rnd, `${kind} (RESCAN_SEED=${r.seed})`); }])),
       ...Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`write ${i}`, () => { const f = there(); x.home.say(f, `p${++k}`, `r${k}`); now(f); }])),
       "mid-turn": () => x.home.say(there(), `p${++k}`), corrupt: () => appendFileSync(there().file, "{half a line"), "line end": () => appendFileSync(there().file, "\n"), empty: () => writeFileSync(there().file, ""),
-      again: () => { const f = there(), to = there(); if (f.file !== to.file) writeFileSync(f.file, readFileSync(to.file)); }, replace: () => { const f = there(); copyFileSync(there().file, f.file + ".new"); renameSync(f.file + ".new", f.file); },
+      again: () => { const f = there(), to = there(); if (f.file !== to.file) { writeFileSync(f.file, readFileSync(to.file)); if (agent === "gemini") inPlace = true; } }, replace: () => { const f = there(); copyFileSync(there().file, f.file + ".new"); renameSync(f.file + ".new", f.file); },
       remove: () => unlinkSync(there().file), create: () => { make(r.pick(cwds)); }, "create hidden": () => { make(hidden); },
       old: () => ago(there().file, 40 * DAY), touch: () => ago(there().file, DAY), later: () => { x.clock.now += 2000; }, "much later": () => { x.clock.now += DAY; },
       ...(x.home.listing ? Object.fromEntries([1, 2, 3].map((i) => [`listing ${i}`, () => { x.home.listing!.failed = r.pick([true, false]); }])) : {}), open: () => x.home.open(there()), close: () => { for (const f of files) x.home.close(f); }, ...x.home.changes(there, r.pick, cwds),

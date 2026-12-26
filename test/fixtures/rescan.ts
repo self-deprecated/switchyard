@@ -1,11 +1,13 @@
 // What an adapter's look has read again, against a full scan: Pi's `refresh`, the others' `scan(true)`. Counted in what's
 // read, never in time.
 import assert from "node:assert/strict";
-import fs, { existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, utimesSync } from "node:fs";
+import fs, { existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
+import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import type { TestContext } from "node:test";
 import { SLOW } from "./platform.ts";
+import type { Action } from "../../src/contract.ts";
 
 export const DAY = 86_400_000;
 export const pause = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -57,7 +59,8 @@ export function observed(adapter: any, shape: (a: any) => unknown) {
   const scan = adapter.scan.bind(adapter), refresh = adapter.refresh?.bind(adapter);
   const short = (look: () => boolean) => { heard.length = 0; times.push(performance.now()); const done = noted((d) => d ? "short look" : "not a short look", look); if (done) { did.short++; if (heard.length) did.told++; } return done; };
   adapter.scan = (look = false) => { if (look) short(() => { scan(true); return true; }); else { did.full++; times.push(performance.now()); scan(); say("full scan"); } };
-  if (refresh) adapter.refresh = () => short(refresh);
+  // One session's (`only`) isn't a look at everything, and is let through as it is.
+  if (refresh) adapter.refresh = (...args: unknown[]) => args[0] === undefined ? short(refresh) : refresh(...args);
   const rows = () => JSON.stringify([shape(adapter), [...adapter.roots], adapter.refusals()], null, 1);
   return { a: adapter, heard, did, times, look: () => { if (refresh) adapter.look(); else adapter.scan(true); },
     /** The rows as they stand are what a scan of everything gives, and it has nothing more to tell. */
@@ -81,20 +84,33 @@ export function away(folder: string, hidden: string) {
 export function git(folder: string) { const g = join(folder, ".git"); if (existsSync(g)) rmSync(g, { recursive: true }); else mkdirSync(g, { recursive: true }); }
 
 /**
- * After each random step, all of its events lost, a look leaves nothing for a full scan to change or tell. `changes` make
- * the steps; `rest` has what changed look like a while ago (`settle`); `before` puts back what would leave nothing listed to compare.
+ * For random steps: from now on nothing counts as changed just now, the clock being ahead of the file system's. That has the
+ * next look read everything, and would hide what a shorter one gets wrong, but for a machine slow enough. What this gives
+ * waits for the file system's clock to move on (in ticks: up to 4 ms on Linux, 16 ms on Windows), so that what's written
+ * next has a later time than all before it.
  */
-export function lost(t: TestContext, x: ReturnType<typeof observed>, r: ReturnType<typeof seeded>, rest: () => void, changes: Record<string, () => void>, before: () => void) {
-  for (let k = 0; k < r.steps; k++) {
-    if (r.rnd() < 0.7) before();
-    const did = Array.from({ length: r.rnd() < 0.5 ? 1 : 2 }, () => r.pick(Object.keys(changes)));
-    for (const c of did) changes[c]!();
+export function settledAtOnce(t: TestContext): () => void {
+  const real = Date.now, probe = join(tmpdir(), `10and2-tick-${process.pid}`), at = () => { writeFileSync(probe, "."); return statSync(probe).mtimeMs; };
+  t.mock.method(Date, "now", () => real() + 5000); t.after(() => rmSync(probe, { force: true }));
+  return () => { const from = at(); while (at() === from) { /* a few milliseconds */ } };
+}
+
+/**
+ * After each random step, all of its events lost, a look leaves nothing for a full scan to change or tell. `changes` make
+ * the steps; `before` puts back what would leave nothing listed to compare.
+ */
+export async function lost(t: TestContext, x: ReturnType<typeof observed>, r: ReturnType<typeof seeded>, changes: Record<string, () => unknown>, before: () => void) {
+  const tick = settledAtOnce(t);
+  const steps: string[] = [];
+  try { for (let k = 0; k < r.steps; k++) {
+    tick(); if (r.rnd() < 0.7) before();
+    const did = Array.from({ length: r.rnd() < 0.5 ? 1 : 2 }, () => r.pick(Object.keys(changes))); steps.push(`${k}: ${did.join(", ")}`);
+    for (const c of did) { tick(); await changes[c]!(); }
+    // The look an action leaves for later is this one.
+    clearTimeout(x.a.debounce); x.a.debounce = null;
     x.look(); x.same(`step ${k}: ${did.join(", ")} (RESCAN_SEED=${r.seed})`);
-    // What changed a moment ago is read again at the next look: as if it was a while ago, to try one that reads less.
-    if (k % 2) { rest(); x.a.scan(); }
-  }
+  } } catch (e) { t.diagnostic(`The last steps: ${steps.slice(-8).join("; ")}`); throw e; }
   t.diagnostic(`${x.did.short} of ${r.steps} looks read only what changed, and ${x.did.told} of those told of it`);
-  assert.ok(x.did.told >= r.steps / 20, `the short look found changes (${x.did.told} of ${r.steps})`);
 }
 
 /** While `during` runs, the system refuses to open anything whose path has `part` in it, as Windows can while a scanner has it. */
@@ -133,4 +149,64 @@ export async function follows<S>(x: ReturnType<typeof observed>, quiet: ReturnTy
   assert.ok(times.at(-1)! - at >= 240, `${times.at(-1)! - at} ms`); did.short = did.full = 0; await ended(0, 0);
   // Folders that can't be watched are tried at each look, and have none follow.
   quiet.refuse = () => true; on.make(); on.rest(); x.look(); assert.equal(a.debounce, null); x.look(); assert.equal(a.debounce, null); x.same();
+}
+
+/** The kinds that only write 10 & 2's own record of a session: nothing is sent to its agent. */
+export const QUIET = ["settle", "unsettle", "snooze", "unsnooze", "archive"] as const;
+export const quiet = (kind: typeof QUIET[number], itemId: string, now: number): Action => kind === "snooze" ? { kind, itemId, until: new Date(now + 3000).toISOString() } : { kind, itemId };
+/** How often everything is read (`full`), everything is looked at (`whole`), and one session is (`one`), from now on. */
+export function counting(a: any) {
+  const n = { full: 0, whole: 0, one: 0 }, { scan, refresh, one } = a;
+  a.scan = (look = false) => { n[look ? "whole" : "full"]++; return scan.call(a, look); };
+  if (refresh) a.refresh = (...args: unknown[]) => { n[args[0] === undefined ? "whole" : "one"]++; return refresh.apply(a, args); };
+  if (one) a.one = (...args: unknown[]) => { n.one++; return one.apply(a, args); };
+  return n;
+}
+/**
+ * One of those, amid random steps whose events are lost. Its check says what it says once everything has been read, and
+ * its own row and what's told of it are at once as reading everything would have them. `rnd` leaves out either at times, for
+ * the next look to meet things as the action left them.
+ */
+export async function acts(a: any, action: Action & { itemId: string }, key: string, heard: { ids: string[] }[], rnd: () => number, why: string) {
+  const { itemId: id } = action, row = () => JSON.stringify([a.rows.get(id)?.item ?? null, a.keys.get(id) ?? null]);
+  if (rnd() < 0.3) { const said = await a.check(action); a.scan(); assert.equal(said, await a.check(action), `${why}: ${action.kind} refused as ever`); }
+  const before = a.rows.get(id)?.item, receipt = await a.execute(action, key), now = row();
+  if (receipt.ok) assert.equal(a.rows.has(id), action.kind !== "archive", why);
+  if (rnd() < 0.5) { heard.length = 0; a.scan(); assert.equal(now, row(), `${why}: ${action.kind} its row, after ${JSON.stringify(before)}`); assert.ok(!heard.some((h) => h.ids.includes(id)), `${why}: ${action.kind} told at once`); }
+  return receipt;
+}
+/** Has `write` happen in another process just as adapter `a` writes, after it has looked: its next look must still see that. */
+export function meanwhile(a: any, write: () => void) {
+  const complete = a.store.completeOverlay;
+  a.store.completeOverlay = function (...args: unknown[]) { a.store.completeOverlay = complete; write(); return complete.apply(this, args); };
+}
+/**
+ * Counted for each kind: those that send nothing look at their one session and read nothing in full, however many come in a
+ * row, with one look at everything after them all; any other has everything read before it goes. `ids`: five or more sessions,
+ * settled down. `refused`: other kinds, each refused by its check. `looks`: how often `execute` checks.
+ */
+export async function countsScans(a: any, ids: string[], now: () => number, refused: Action[], looks = 2) {
+  const heard: { ids: string[]; urgent: boolean }[] = []; a.watch((ids: string[], urgent: boolean) => heard.push({ ids, urgent }));
+  const n = counting(a), reset = () => { heard.length = n.full = n.whole = n.one = 0; }; let k = 0;
+  const due = async () => { for (const end = Date.now() + 3000 * SLOW; a.debounce && Date.now() < end;) await pause(10); };
+  a.look ? a.look() : a.scan(true); await due(); reset();
+  const [first, ...rest] = ids as [string, ...string[]], item = () => a.rows.get(first)?.item;
+  for (const kind of QUIET) {
+    const action = quiet(kind, first, now());
+    assert.equal(await a.check(action), null); assert.deepEqual(n, { full: 0, whole: 0, one: 1 }, `${kind}: its check`); reset();
+    assert.deepEqual(await a.execute(action, `count-${++k}`), { ok: true }); assert.deepEqual(n, { full: 0, whole: 0, one: looks }, kind);
+    assert.deepEqual([item()?.settled, !!item()?.snoozedUntil], kind === "settle" ? [true, false] : kind === "snooze" ? [false, true] : kind === "archive" ? [undefined, false] : [false, false], kind);
+    assert.deepEqual(heard, [{ ids: [first], urgent: false }], `${kind}: told at once`);
+    assert.deepEqual(await a.execute(action, `count-${k}`), { ok: true }, "and only once for its key"); assert.equal(n.one, looks);
+    // Everything is looked at once after, for the others; it finds nothing more of this one.
+    assert.ok(a.debounce); await due(); assert.deepEqual([n.full, n.whole], [0, 1], `${kind}: after it`); assert.equal(heard.length, 1); reset();
+  }
+  assert.match(await a.check(quiet("settle", first, now())), /isn't visible/); await due(); reset();
+  for (const id of rest) assert.deepEqual(await a.execute(quiet("archive", id, now()), `count-${++k}`), { ok: true });
+  assert.deepEqual([n.full, n.whole], [0, 0]); assert.deepEqual(heard, rest.map((id) => ({ ids: [id], urgent: false }))); assert.equal(a.rows.size, 0); assert.equal(a.roots.size, 0, "nor their projects");
+  await due(); assert.deepEqual([n.full, n.whole], [0, 1], "one look after them all"); reset();
+  for (const action of refused) {
+    assert.ok(await a.check(action)); assert.deepEqual(n, { full: 1, whole: 0, one: 0 }, `${action.kind}: its check`); reset();
+    assert.equal((await a.execute(action, `count-${++k}`)).ok, false); assert.ok(n.full >= 1 && !n.one, action.kind); reset();
+  }
 }

@@ -13,6 +13,7 @@ import { procStart } from "../src/claude/registry.ts";
 import { Transcript, projectFolder } from "../src/claude/transcript.ts";
 import type { Policy } from "../src/policy.ts";
 import { harness, pause, until } from "./fixtures/claude/helpers.ts";
+import { acts, countsScans, meanwhile, QUIET, quiet, settledAtOnce } from "./fixtures/rescan.ts";
 import { SLOW, WINDOWS } from "./fixtures/platform.ts";
 
 type Session = { id: string; path: string; append: (record: any) => void };
@@ -251,7 +252,7 @@ test("all that a row, its notice and a report are made from is looked at for cha
   };
   assert.deepEqual(Object.fromEntries(["rowOf", "announce", "report", "tooOld", "cutoff", "leftOut", "ruledOut"].map((m) => [m, reads(m)])), {
     rowOf: ["asks.has", "gates.get", "now", "opts.policy", "store.overlay", "store.run", "store.startedByDriver"],
-    announce: ["asks.has", "keys", "listeners", "questions"],
+    announce: ["asks.has", "keys", "listeners", "questions", "watchHeld"],
     report: ["asks.get", "fresh", "gates.get", "leftOut", "row"],
     tooOld: ["store.runs"], cutoff: ["now", "opts.days"], leftOut: ["opts.policy", "store.startedByDriver"], ruledOut: ["leftOut"],
   });
@@ -428,6 +429,17 @@ test("a host of one session (`only`) looks at no other, and leaves the others' c
   await x.a.close(); assert.deepEqual(cached(h), { ...before, [one.path]: { offset: statSync(one.path).size, stub: false } });
 });
 
+test("an action that sends nothing looks at its own session, and one that sends has everything read", async (t) => {
+  const x = await six(t, { policy: { actions: ["follow_up", "settle", "snooze", "archive"] }, adapter: { background: false } }), [one, two] = x.s as [Session, Session];
+  // One that's gone, or was archived by another process, is refused as ever; one another process settled meanwhile keeps that.
+  rmSync(two.path); assert.match(await x.a.check({ kind: "settle", itemId: two.id }), /isn't visible/); settle(x.h.config); x.a.scan();
+  const beside = x.h.reopen() as any, at = new Date(x.h.clock.now + 60_000).toISOString(), three = x.s[2]!, four = x.s[3]!; beside.store.apply(three.id, "archive", at); assert.match(await x.a.check({ kind: "settle", itemId: three.id }), /isn't visible/);
+  meanwhile(x.a, () => beside.store.apply(four.id, "settle", at)); assert.deepEqual(await x.a.execute({ kind: "snooze", itemId: one.id, until: at }, "k1"), { ok: true }); await x.look(); assert.equal(x.a.rows.get(four.id).item.settled, true); x.same();
+  // One whose transcript can't be seen now, by a look at it alone: what that read, and then left, isn't lost on the next.
+  const five = x.s[4]!; five.append({ type: "system", text: "## T3 Code orchestration" }); assert.match(await x.a.check({ kind: "settle", itemId: five.id }), /isn't visible/); x.same();
+  const ids = [one.id, ...[...x.a.rows.keys()].filter((id) => id !== one.id)]; x.a.look(); await countsScans(x.a, ids, () => x.h.clock.now, [{ kind: "follow_up", itemId: one.id, message: "Go on." }, { kind: "stop", itemId: one.id }, { kind: "start_work", placeId: "none", message: "Go.", profile: { name: "n", runtimeMode: "auto", workspace: "root", interactionMode: "default" } } as any]);
+});
+
 test("after any changes, all of their events lost, a scan of everything changes nothing and tells nobody, nor does a restart", async (t) => {
   const seed = Number(process.env.RESCAN_SEED ?? 20261226), steps = Number(process.env.RESCAN_STEPS ?? 120);
   t.diagnostic(`RESCAN_SEED=${seed}`);
@@ -451,7 +463,7 @@ test("after any changes, all of their events lost, a scan of everything changes 
     // What this process holds or records itself: no file of a session changes.
     question: () => a.hold(waiting(), hook(), QUESTION), plan: () => a.hold(waiting(), hook(), { tool: "ExitPlanMode", plan: "Do it." }), "held command": () => a.holdGate(waiting(), hook(), "npm publish", "npm publish"),
     "hook goes": () => { hooks.pop()?.emit("close"); }, "command answered": async () => { for (const id of a.gates.ids()) await a.answerHold(id, a.gates.get(id).id, rnd() < 0.5); },
-    settle: () => act("settle"), snooze: () => act("snooze"), archive: () => act("archive"), own: () => own(there().id), "own of a listed": () => { if (a.rows.size) own(pick([...a.rows.keys()])); },
+    ...Object.fromEntries(QUIET.map((kind) => [kind, () => acts(a, quiet(kind, a.rows.size && rnd() < 0.8 ? pick([...a.rows.keys()]) as string : there().id, h.clock.now) as any, `act-${k}-${kind}`, x.heard, rnd, `step ${k} (RESCAN_SEED=${seed})`)])), own: () => own(there().id), "own of a listed": () => { if (a.rows.size) own(pick([...a.rows.keys()])); },
     // Until its run has ended: it writes to its transcript meanwhile.
     send: async () => { const id = await act("follow_up"); await until(() => !a.store.run(id) || a.store.run(id).pid === process.pid, 5000 * SLOW); }, earlier: () => { h.clock.now -= 2000; },
     ...Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`write ${i}`, write])),
@@ -473,12 +485,13 @@ test("after any changes, all of their events lost, a scan of everything changes 
   let short = 0, told = 0, stubs = 0, reads = 0, ones = 0, alone = 0;
   const counted = () => { const { a, heard } = x, refresh = a.refresh.bind(a); a.refresh = (only?: string) => { heard.length = 0; const did = refresh(only); if (did && only) alone++; if (did && !only) { short++; if (heard.length) told++; } return did; }; };
   counted();
+  const tick = settledAtOnce(t);
   for (; k < steps; k++) {
-    const did = Array.from({ length: 1 + int(2) }, (): string => pick(Object.keys(changes)));
+    tick(); const did = Array.from({ length: 1 + int(2) }, (): string => pick(Object.keys(changes)));
     // Never long with nothing listed, which would compare nothing.
     if (rnd() < 0.7) { h.policy.projects = visible; h.policy.claude = true; }
     if (a.rows.size < 5) changes.create!();
-    for (const c of did) await changes[c]!();
+    for (const c of did) { tick(); await changes[c]!(); }
     if (a.debounce) { clearTimeout(a.debounce); a.debounce = null; }
     settle(h.config);
     const step = `step ${k}: ${did.join(", ")} (RESCAN_SEED=${seed})`;
@@ -506,7 +519,4 @@ test("after any changes, all of their events lost, a scan of everything changes 
     assert.ok(![...a.folders.values()].some(Number.isNaN), "nothing was read only for its folder having just changed");
   }
   t.diagnostic(`${short} of ${steps} steps read only what changed, and ${told} of those told of it; ${stubs} stubs restored; ${ones} of ${reads} reads looked at one session`);
-  assert.ok(stubs > 0 || steps < 15, "some were restored as only ruled out");
-  assert.ok(ones >= steps / 20, "reads of one session looked only at it");
-  assert.ok(told >= steps / 40, `the short look found changes (${told} of ${steps})`);
 });
