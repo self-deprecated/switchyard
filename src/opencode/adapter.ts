@@ -19,7 +19,7 @@ import { ANSWERED, choicesOf, promptRefusal } from "../util.ts";
 import { childAncestors, dbPathFor, iso, isRunSession, messages, newUserMessages, nothingKept, projectRoots, questionsOf, runSteps, sessions, userMessageIds, view, withDb } from "./db.ts";
 import type { Asked, Kept, SessionRow, View } from "./db.ts";
 import { driverSessions, readTurnHistory, v2Only } from "./v2.ts";
-import { activeSessions, alive, call, CallError, defaultLiveDir, endpointKey, events, healthy, pluginEndpoints, processes } from "./live.ts";
+import { activeSessions, alive, call, CallError, defaultLiveDir, endpointKey, events, healthy, pluginEndpoints, processes, timedOut } from "./live.ts";
 import type { Endpoint, Proc } from "./live.ts";
 import { atMost, isRules, reach, serveCeiling, sessionRules } from "./rules.ts";
 import type { Rule } from "./rules.ts";
@@ -35,7 +35,7 @@ export type Options = {
   configDir?: string;
   /** How OpenCode is run: `opencode` on PATH, or a program and its first arguments (tests). */
   opencodeCommand?: string[];
-  /** A one-shot read's session: no other's messages are read (adapters.ts `AdapterOptions`). */
+  /** A one-shot call's session: no other's messages are read (adapters.ts `AdapterOptions`). */
   only?: string;
   now?: () => number;
   /** How long inactive sessions remain in the briefing. Ones a process is running are always included. */
@@ -146,6 +146,10 @@ export class OpenCodeAdapter implements Adapter {
   private watchers = new Map<string, FSWatcher>();
   private streams = new Map<string, { stop: () => void; endpoint: Endpoint }>();
   private streamTried = new Map<string, number>();
+  /** The user's processes that let a scan's time run out (suspended, hung), each with the question still open to it (`hear`). */
+  private silent = new Map<string, AbortController>();
+  /** Which processes the actions being checked can't go on without, silent or not, until the scan they asked for is done. */
+  private needed: ((ep: Endpoint) => boolean)[] = [];
   private healthyPorts = new Map<number, { ok: boolean; at: number }>();
   private rescan: NodeJS.Timeout | null = null;
   private debounce: NodeJS.Timeout | null = null;
@@ -210,9 +214,29 @@ export class OpenCodeAdapter implements Adapter {
           this.forceLive = false;
           await this.scanOnce(probeNow);
         } while (this.again && !this.closed);
-      } finally { this.scanning = null; }
+      } finally { this.scanning = null; this.needed = []; }
     })();
     return this.scanning;
+  }
+
+  /** Whether a scan goes on without this process: it didn't answer an earlier one, hasn't since, and no action needs it. */
+  private skips(ep: Endpoint): boolean { return this.silent.has(endpointKey(ep)) && !this.needed.some((n) => n(ep)); }
+  /**
+   * Asks a process that let a scan's time run out again, one question at a time, until it answers or is gone; then
+   * everything is read again. The question is left open, so a suspended process answers it as soon as it's resumed (and
+   * is asked anew each minute, should it have been lost). It counts once it also answers in a scan's time: one that's
+   * always slower would hold up the scans again.
+   */
+  private async hear(ep: Endpoint, path: string): Promise<void> {
+    const key = endpointKey(ep), open = new AbortController();
+    if (this.closing || this.silent.has(key)) return;
+    this.silent.set(key, open);
+    const late = (timeoutMs: number) => call(ep, "GET", path, { directory: ep.directory, timeoutMs, signal: open.signal }).then(() => false, timedOut);
+    while (await late(60_000) || await late(1500)) { /* still silent */ }
+    if (this.closing || this.silent.get(key) !== open) return;
+    this.silent.delete(key);
+    if (!this.healthyPorts.get(ep.pid)?.ok) this.healthyPorts.delete(ep.pid);
+    void this.safeScan(true);
   }
 
   /** What the reachable processes are doing right now. */
@@ -242,8 +266,8 @@ export class OpenCodeAdapter implements Adapter {
         const ep: Endpoint = { via: "port", kind: "tui", pid: p.pid, url: `http://${p.host.includes(":") ? `[${p.host}]` : p.host}:${p.port}`, directory: p.directory, sessions: {}, startedAt: 0 };
         // Asked once it answers; one that didn't (yet: it may be starting) is asked again now and then.
         let known = this.healthyPorts.get(p.pid);
-        if (!known || (!known.ok && Date.now() - known.at > 15_000)) { known = { ok: await healthy(ep), at: Date.now() }; this.healthyPorts.set(p.pid, known); }
-        if (known.ok) { endpoints.push(ep); continue; }
+        if (!this.skips(ep) && (!known || (!known.ok && Date.now() - known.at > 15_000))) { known = { ok: await healthy(ep, 1500, () => void this.hear(ep, "/global/health")), at: Date.now() }; this.healthyPorts.set(p.pid, known); }
+        if (known?.ok) { endpoints.push(ep); continue; }
       }
       unreachable.push(p);
     }
@@ -252,10 +276,14 @@ export class OpenCodeAdapter implements Adapter {
     if (serve) endpoints.push(serve);
     const busy = new Map<string, Endpoint>(), pending: Pending[] = [], answering: Endpoint[] = [];
     await Promise.all(endpoints.map(async (ep) => {
+      if (this.skips(ep)) return;
       const dirs = ep.via === "serve" ? this.serve.dirs : [ep.directory];
       let reached = false;
       for (const dir of dirs) {
-        const get = (path: string) => call(ep, "GET", path, { directory: dir, timeoutMs: 1500 }).then((r) => r.status === 200 ? r.body : null, () => null);
+        const get = (path: string) => call(ep, "GET", path, { directory: dir, timeoutMs: 1500 }).then((r) => r.status === 200 ? r.body : null, (e) => {
+          if (path === "/session/status" && ep.via !== "serve" && timedOut(e)) void this.hear(ep, path);
+          return null;
+        });
         const [status, questions, permissions] = await Promise.all([get("/session/status"), get("/question"), get("/permission")]);
         if (status === null) continue;
         reached = true;
@@ -270,6 +298,7 @@ export class OpenCodeAdapter implements Adapter {
           }
         }
       }
+      if (reached) { const key = endpointKey(ep); this.silent.get(key)?.abort(); this.silent.delete(key); }
       // A socket nobody answers on is a crashed process's (or a reused pid's): left out, like a dead one.
       if (reached || ep.via === "serve") answering.push(ep);
     }));
@@ -403,6 +432,7 @@ export class OpenCodeAdapter implements Adapter {
     // the open log directly too. The folder still tells us when SQLite creates a new one.
     const wal = this.dbPath + "-wal";
     if (process.platform === "darwin") wanted.set(wal, () => true);
+    let added = false;
     for (const [path, w] of this.watchers) if (!wanted.has(path)) { w.close(); this.watchers.delete(path); }
     for (const [path, relevant] of wanted) {
       if (this.watchers.has(path)) continue;
@@ -416,9 +446,15 @@ export class OpenCodeAdapter implements Adapter {
           else if (relevant(name ? String(name) : null)) this.schedule();
         });
         w.on("error", detach);
-        this.watchers.set(path, w);
+        this.watchers.set(path, w); added = true;
       } catch { /* Not there yet: the periodic rescan finds it. */ }
     }
+    if (!added) return;
+    // On macOS a watch is live only a moment after it's made: a file's from the loop's next poll, a folder's once a thread
+    // has begun one stream for them all again. What changed after this scan read the database but before that is told by
+    // neither, so one more scan follows, no sooner than that takes, whatever was already due: this one has seen to it.
+    if (this.debounce) clearTimeout(this.debounce);
+    this.debounce = null; this.schedule();
   }
   /** Each reachable process's event stream: a change there (busy, idle, a question) rescans at once. */
   private follow(live: Live) {
@@ -529,6 +565,13 @@ export class OpenCodeAdapter implements Adapter {
 
   async check(action: Action): Promise<string | null> {
     if (this.closed || this.closing || !this.loaded) return "OpenCode sessions aren't loaded right now.";
+    // A send, a stop or new work waits for each process that has its session or folder, or might, silent or not: one just
+    // resumed is found, and never sent past. Only the plugin says which sessions a process ran, so any on a port might.
+    const id = action.kind === "start_work" ? null : action.itemId, row = id === null ? undefined : this.rows.get(id);
+    const dir = action.kind === "start_work" ? this.roots.get(action.placeId) : row?.s.directory;
+    if (!dir || action.kind === "start_work" || action.kind === "follow_up" || action.kind === "stop") {
+      this.needed.push((ep) => !dir || sameFolder(ep.directory, dir) || (id !== null && (ep.via === "port" || !!ep.sessions[id])));
+    }
     await this.scan(true);
     return this.preflight(action);
   }
@@ -664,7 +707,8 @@ export class OpenCodeAdapter implements Adapter {
   private async arrived(ep: Endpoint, id: string, dir: string, words: string, known: Set<string>): Promise<boolean> {
     const deadline = Date.now() + (this.opts.acceptanceTimeoutMs ?? 15_000);
     let asked = 0;
-    while (Date.now() < deadline && !this.closed) {
+    for (let looked = 0; looked < deadline && !this.closed;) {
+      looked = Date.now(); // One look after the deadline: this process may have been frozen past it.
       try { if (withDb(this.dbPath, (db) => newUserMessages(db, id, known)).some((m) => m.text === words)) return true; } catch { /* locked: next time */ }
       // The process's own view too, once a second, should the database be slow to show it.
       if (Date.now() - asked > 1000) {
@@ -813,6 +857,7 @@ export class OpenCodeAdapter implements Adapter {
     if (this.debounce) clearTimeout(this.debounce);
     for (const w of this.watchers.values()) w.close(); this.watchers.clear();
     for (const s of this.streams.values()) s.stop(); this.streams.clear();
+    for (const open of this.silent.values()) open.abort();
     await Promise.allSettled([...this.writes]);
     await this.scanning?.catch(() => {});
     // Driver's own server stops with the connector unless it's still running a turn or waiting on the user: then it's

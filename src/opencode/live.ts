@@ -43,9 +43,11 @@ export class CallError extends Error {
   readonly sent: boolean;
   constructor(message: string, sent: boolean) { super(message); this.sent = sent; }
 }
+/** Whether a call ended because nothing came back in its time: a suspended or hung process, never one that's gone. */
+export const timedOut = (e: unknown) => e instanceof CallError && e.message === "timed out";
 export type Reply = { status: number; body: any };
 
-export function call(ep: Endpoint, method: string, path: string, opts: { body?: unknown; directory?: string | null; timeoutMs?: number } = {}): Promise<Reply> {
+export function call(ep: Endpoint, method: string, path: string, opts: { body?: unknown; directory?: string | null; timeoutMs?: number; signal?: AbortSignal } = {}): Promise<Reply> {
   const headers: Record<string, string> = { accept: "application/json" };
   if (opts.directory) headers["x-opencode-directory"] = encodeURIComponent(opts.directory);
   if (ep.auth) headers.authorization = ep.auth;
@@ -54,7 +56,8 @@ export function call(ep: Endpoint, method: string, path: string, opts: { body?: 
   const target = ep.socket ? { socketPath: ep.socket } : { host: new URL(ep.url!).hostname, port: Number(new URL(ep.url!).port) };
   return new Promise((resolvePromise, reject) => {
     let connected = false;
-    const req = httpRequest({ ...target, method, path, headers }, (res) => {
+    // A connection of its own: OpenCode may be closing one kept since the last call, and what goes out on it is lost.
+    const req = httpRequest({ ...target, method, path, headers, agent: false, signal: opts.signal }, (res) => {
       let out = ""; res.setEncoding("utf8");
       res.on("data", (c) => { if (out.length < 8 * 1024 * 1024) out += c; });
       res.on("end", () => { let body: any = out; try { body = out ? JSON.parse(out) : null; } catch { /* text */ } resolvePromise({ status: res.statusCode ?? 0, body }); });
@@ -62,7 +65,13 @@ export function call(ep: Endpoint, method: string, path: string, opts: { body?: 
     });
     req.on("socket", (s) => { if (!s.connecting) connected = true; else s.once("connect", () => { connected = true; }); });
     req.on("error", (e) => reject(new CallError(e.message, connected)));
-    req.setTimeout(opts.timeoutMs ?? 10_000, () => req.destroy(new Error("timed out")));
+    // Time's up only when nothing is waiting to be read either: had this process been frozen (a slow disk, a computer
+    // that slept), its timers run before it reads what came meanwhile. Anything read starts the time again.
+    req.setTimeout(opts.timeoutMs ?? 10_000);
+    req.on("timeout", () => {
+      const read = req.socket?.bytesRead;
+      setImmediate(() => { if (req.socket?.bytesRead === read) req.destroy(new Error("timed out")); });
+    });
     req.end(data);
   });
 }
@@ -133,7 +142,10 @@ export function processes(): Promise<Proc[]> {
   const uid = process.getuid?.();
   if (process.platform === "win32" || uid === undefined) return Promise.resolve([]);
   return new Promise((resolvePromise) => {
-    execFileCommand("ps", ["-U", String(uid), "-o", "pid=,args="], { timeout: 3000, maxBuffer: 4 * 1024 * 1024 }, (err, stdout) => {
+    // Not execFile's own timeout, which drops what a finished `ps` said if this process was frozen past it (`call`).
+    const late = setTimeout(() => ps?.kill(), 3000);
+    const ps = execFileCommand("ps", ["-U", String(uid), "-o", "pid=,args="], { maxBuffer: 4 * 1024 * 1024 }, (err, stdout) => {
+      clearTimeout(late);
       if (err && !stdout) return resolvePromise([]);
       const out: Proc[] = [];
       for (const line of stdout.split("\n")) {
@@ -157,7 +169,7 @@ export function events(ep: Endpoint, path: string, onEvent: (type: string, props
   const target = ep.socket ? { socketPath: ep.socket } : { host: new URL(ep.url!).hostname, port: Number(new URL(ep.url!).port) };
   let closed = false;
   const done = () => { if (!closed) { closed = true; onClose(); } };
-  const req = httpRequest({ ...target, method: "GET", path, headers }, (res: IncomingMessage) => {
+  const req = httpRequest({ ...target, method: "GET", path, headers, agent: false }, (res: IncomingMessage) => {
     if (res.statusCode !== 200) { res.resume(); done(); return; }
     let buf = ""; res.setEncoding("utf8");
     res.on("data", (c: string) => {
@@ -185,11 +197,11 @@ export async function activeSessions(ep: Endpoint, timeoutMs = 1500): Promise<st
   return Object.keys(data).filter((id) => data[id]?.type === "running");
 }
 
-/** Whether a process at this address answers as OpenCode. */
-export async function healthy(ep: Endpoint, timeoutMs = 1500): Promise<boolean> {
+/** Whether a process at this address answers as OpenCode; `late` is called when it answers nothing in time. */
+export async function healthy(ep: Endpoint, timeoutMs = 1500, late?: () => void): Promise<boolean> {
   try {
     const r = await call(ep, "GET", "/global/health", { timeoutMs });
     if (r.status === 200 && r.body?.healthy === true) return true;
     return ep.via === "serve" && await activeSessions(ep, timeoutMs) !== null;
-  } catch { return false; }
+  } catch (e) { if (timedOut(e)) late?.(); return false; }
 }

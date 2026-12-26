@@ -3,9 +3,13 @@
 // 127.0.0.1 with a token), and Driver's own `opencode serve` (a fake command on TCP). No real OpenCode, no network.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import fs, { chmodSync, existsSync, mkdirSync, mkdtempSync, readFile, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { DatabaseSync, StatementSync } from "node:sqlite";
 import { createServer } from "node:net";
 import { createServer as createHttpServer } from "node:http";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -13,8 +17,8 @@ import type { TestContext } from "node:test";
 import { OpenCodeAdapter, answersFor, openCodeCounts, sameFolder } from "../src/opencode/adapter.ts";
 import { installOpenCodePlugin, openCodePluginStatus, uninstallOpenCodePlugin, MARKER, pluginSource } from "../src/opencode/plugin.ts";
 import { reach, sessionRules, serveCeiling, evaluate, wildcard } from "../src/opencode/rules.ts";
-import { alive, call, parseProc, pluginEndpoints } from "../src/opencode/live.ts";
-import { fromStorage } from "../src/opencode/db.ts";
+import { alive, call, parseProc, pluginEndpoints, processes } from "../src/opencode/live.ts";
+import { fromStorage, runSteps, withDb } from "../src/opencode/db.ts";
 import { Serve } from "../src/opencode/serve.ts";
 import type { Rule } from "../src/opencode/rules.ts";
 import type { Policy } from "../src/policy.ts";
@@ -22,7 +26,7 @@ import type { Action, LaunchProfile } from "../src/contract.ts";
 import { FakeDb } from "./fixtures/opencode/db.ts";
 import { fakeOpenCode, AGENTS } from "./fixtures/opencode/server.ts";
 import { fakeBun } from "./fixtures/opencode/bun.ts";
-import { assertPrivate, nodeCommand, removeDir, SLOW, WINDOWS } from "./fixtures/platform.ts";
+import { assertPrivate, NODE, nodeCommand, removeDir, SLOW, WINDOWS } from "./fixtures/platform.ts";
 import { Local } from "../src/local.ts";
 import { ANSWERED } from "../src/util.ts";
 
@@ -113,6 +117,32 @@ test("writes to an open OpenCode log wake the adapter even after SQLite replaces
   db.db.exec("PRAGMA journal_mode=DELETE; PRAGMA journal_mode=WAL");
   await write(); // Creates the new log.
   await write(); // Appends without closing it.
+});
+
+test("a change made before a new watch is live shows with no event, by one more scan that ends there", { skip: WINDOWS && "a Mac's folder names, as its watches" }, async (t) => {
+  // As macOS, where a watch says nothing of what happens until a moment after it's made; here it never does. Only the
+  // folder tells of the -shm, which reading the database changes.
+  const listeners = new Map<string, (event: string, name: string | null) => void>();
+  t.mock.method(fs, "watch", (path: string, _: unknown, listener: any) => { listeners.set(path, listener); return { on() {}, close() { listeners.delete(path); } }; });
+  syncBuiltinESMExports(); t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  Object.defineProperty(process, "platform", { ...platform, value: "darwin" }); t.after(() => { Object.defineProperty(process, "platform", platform); });
+  const { adapter, db, cwd, data } = harness(t), wal = db.path + "-wal", seen = new Set<string>();
+  const once = (adapter as any).scanOnce; let scans = 0;
+  (adapter as any).scanOnce = async (ask: boolean) => { scans++; await once.call(adapter, ask); listeners.get(data)?.("change", "opencode.db-shm"); };
+  adapter.watch((ids) => { for (const id of ids) seen.add(id); });
+  await adapter.start();
+  assert.ok(listeners.has(wal) && listeners.has(data));
+  const ends = async (n: number) => { await pause(700); assert.equal(scans, n); };
+  const first = db.finished(cwd);
+  await until(() => seen.has(first));
+  await ends(2);
+  // The log replaced: the watch on the old one goes, and what's written once the new one is read, before its watch is live, shows too.
+  scans = 0; listeners.get(wal)!("rename", null);
+  await until(() => scans === 1 && listeners.has(wal));
+  const next = db.finished(cwd);
+  await until(() => seen.has(next));
+  await ends(2);
 });
 
 test("lists the user's own top-level sessions from the last two weeks, in visible folders, with their titles", async (t) => {
@@ -440,6 +470,20 @@ test("a message OpenCode took without recording it is unknown, and never sent ag
   await h.adapter.check(follow(id, "x"));
   assert.deepEqual(await h.adapter.execute(follow(id, "After the crash"), "after"), { ok: true });
   assert.equal(h.serve.log().filter((l) => l.path?.endsWith("/prompt_async")).length, 1);
+});
+
+test("a message OpenCode recorded while this process was frozen past the deadline is sent, not unknown", async (t) => {
+  const h = harness(t, { acceptanceTimeoutMs: 300 });
+  const id = h.db.finished(h.cwd), fake = await h.tui();
+  fake.state.accept = false; // Taken, and recorded only below.
+  await h.adapter.start();
+  const sent = h.adapter.execute(follow(id, "While frozen"), "frozen");
+  await until(() => fake.writes().length === 1);
+  await pause(50);
+  h.db.user(id, "While frozen");
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400);
+  assert.deepEqual(await sent, { ok: true });
+  assert.equal(fake.writes().length, 1);
 });
 
 test("settle, snooze and archive are kept by 10 & 2; archive hides it here and changes nothing in OpenCode", async (t) => {
@@ -849,6 +893,193 @@ test("stop aborts a busy OpenCode session and refuses an idle one", async (t) =>
   assert.equal((await h.adapter.list())[0]!.status, "completed");
 });
 
+/** Freezes this process for `ms` in a file's callback, as a slow disk or a sleeping computer does: its timers then run before it reads its sockets. */
+const freeze = (ms: number) => readFile(import.meta.filename, () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms));
+
+test("a reply that came while this process was frozen past the timeout is read, a long one whole; one that never comes still times out", async (t) => {
+  // Its own process, so it answers meanwhile: at once, with as many KB as asked, or never.
+  const server = spawn(NODE, ["-e", `require("node:http").createServer((q, r) => { if (q.url !== "/never") setTimeout(() => r.end(JSON.stringify("x".repeat(1024 * q.url.slice(1)))), 30); })
+    .listen(0, "127.0.0.1", function () { console.log(this.address().port); })`], { stdio: ["ignore", "pipe", "inherit"] });
+  t.after(() => { server.kill(); });
+  const port = await new Promise((r) => server.stdout.once("data", r));
+  const ep = { via: "port", kind: "tui", pid: 1, url: `http://127.0.0.1:${String(port).trim()}`, directory: null, sessions: {}, startedAt: 0 } as const;
+  for (const kb of [1, 8000]) {
+    const reply = call(ep, "GET", `/${kb}`, { timeoutMs: 300 });
+    setTimeout(() => freeze(700), 25);
+    assert.equal((await reply).body.length, kb * 1024);
+  }
+  const never = call(ep, "GET", "/never", { timeoutMs: 300 });
+  setTimeout(() => freeze(700), 25);
+  await assert.rejects(never, /timed out/);
+});
+
+test("no call goes out on a connection kept from the last, which OpenCode may be closing: it would be lost, and a send's outcome unknown", async (t) => {
+  // Closes a kept connection just as it's used again, as a server whose idle time runs out then does.
+  const taken: string[] = [];
+  const server = createServer((c) => {
+    let used = false;
+    c.on("error", () => {});
+    c.on("data", (d) => {
+      if (used) return void c.destroy();
+      used = true; taken.push(String(d).split(" ", 1)[0]!);
+      c.write("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\ntrue");
+    });
+  });
+  const port = await new Promise<number>((r) => server.listen(0, "127.0.0.1", () => r((server.address() as { port: number }).port)));
+  t.after(() => { server.close(); });
+  const ep = { via: "port", kind: "tui", pid: 1, url: `http://127.0.0.1:${port}`, directory: null, sessions: {}, startedAt: 0 } as const;
+  for (const method of ["GET", "GET", "POST"]) {
+    assert.equal((await call(ep, method, "/")).body, true);
+    await pause(5); // Time for a connection to be kept.
+  }
+  assert.deepEqual(taken, ["GET", "GET", "POST"]);
+});
+
+test("a `ps` that ended while this process was frozen past its timeout is still read", { skip: WINDOWS && "no ps there" }, async (t) => {
+  const h = harness(t), bin = join(h.root, "bin"), path = process.env.PATH;
+  mkdirSync(bin); writeFileSync(join(bin, "ps"), `#!/bin/sh\nsleep 0.1\necho "${process.ppid} opencode ${h.cwd}"\n`); chmodSync(join(bin, "ps"), 0o755);
+  t.after(() => { process.env.PATH = path; });
+  process.env.PATH = `${bin}:${path}`;
+  const found = processes();
+  setTimeout(() => freeze(3200), 25);
+  assert.deepEqual((await found).map((p) => p.pid), [process.ppid]);
+});
+
+/** Makes a fake OpenCode hang: what it's asked from now on is kept in `open`, unanswered, until `resume`; `lost` leaves those unanswered for good. */
+function hang(fake: Awaited<ReturnType<ReturnType<typeof harness>["tui"]>>) {
+  const [answer] = fake.server.listeners("request") as ((req: IncomingMessage, res: ServerResponse) => void)[];
+  const open: [IncomingMessage, ServerResponse][] = [];
+  fake.server.removeAllListeners("request");
+  fake.server.on("request", (req, res) => { open.push([req, res]); });
+  return { open, resume: (lost = false) => {
+    fake.server.removeAllListeners("request"); fake.server.on("request", answer!);
+    if (!lost) for (const [req, res] of open) answer!(req, res);
+  } };
+}
+const question = (id: string, sessionID: string) => ({ id, sessionID, questions: [{ question: "Which one?", header: "Pick", options: [{ label: "Alpha", description: "a" }, { label: "Beta", description: "b" }] }] });
+
+test("an OpenCode that answers nothing is waited for once; other folders go on without it, and it counts as soon as it answers", async (t) => {
+  const h = harness(t), other = join(h.root, "other");
+  mkdirSync(join(other, ".git"), { recursive: true });
+  const here = h.db.finished(h.cwd), there = h.db.finished(other, "Pick one", "Asked.", { title: "There" });
+  const good = await h.tui(h.cwd, 0), stuck = await h.tui(other, 1);
+  stuck.state.questions = [question("que_1", there)];
+  const status = async () => (await h.adapter.list()).find((i) => i.id === there)!.status;
+  await h.adapter.start();
+  assert.equal(await status(), "waiting");
+  const held = hang(stuck);
+  assert.equal(await status(), "completed", "waited for, then left out: only what the database says is known");
+  await until(() => held.open.length === 4); // The scan's three questions, and the one left open.
+  for (let i = 0; i < 5; i++) assert.equal(await status(), "completed");
+  assert.deepEqual(await h.adapter.execute({ kind: "settle", itemId: there }, "settle"), { ok: true });
+  assert.deepEqual(await h.adapter.execute(follow(here, "Carry on"), "here"), { ok: true });
+  assert.equal(good.writes().length, 1);
+  assert.equal(held.open.length, 4, "nothing more is asked of it, or waited for");
+  // Back: its question is told of at once, with nothing listed.
+  const urgent: string[] = [];
+  h.adapter.watch((ids, now) => { if (now) urgent.push(...ids); });
+  held.resume();
+  await until(() => urgent.includes(there));
+  assert.equal(await status(), "waiting");
+  assert.deepEqual(await h.adapter.execute(follow(there, "Beta"), "answer"), { ok: true });
+  assert.deepEqual(stuck.writes().map((w) => [w.path, w.body]), [["/question/que_1/reply", { answers: [["Beta"]] }]]);
+});
+
+test("a send or a stop always asks the silent OpenCode that has the session, by its folder or as one it ran, and never goes past it", async (t) => {
+  const h = harness(t), other = join(h.root, "other"), third = join(h.root, "third");
+  for (const d of [other, third]) mkdirSync(join(d, ".git"), { recursive: true });
+  const mine = h.db.finished(other, "One", "Done.", { title: "Mine" }), ran = h.db.finished(third, "Two", "Done.", { title: "Ran" });
+  const stuck = await h.tui(other, 1, { announce: { sessions: { [ran]: Date.now() } } });
+  let held = hang(stuck);
+  await h.adapter.start();
+  for (const [id, act] of [[mine, follow(mine, "Go on")], [ran, follow(ran, "Go on")], [ran, { kind: "stop", itemId: ran }]] as [string, Action][]) {
+    // It answers again, but the question left open to it is lost: only being asked again finds it.
+    held.resume(true);
+    if (act.kind === "stop") stuck.state.status = { [id]: { type: "busy" } };
+    assert.deepEqual(await h.adapter.execute(act, `${act.kind}-${id}`), { ok: true });
+    assert.equal(stuck.writes().at(-1)!.path, `/session/${id}/${act.kind === "stop" ? "abort" : "prompt_async"}`);
+    held = hang(stuck);
+    await h.adapter.list();
+  }
+  // Still silent: asked and waited for before each one, with today's answer.
+  await until(() => held.open.length === 4);
+  assert.match((await h.adapter.check({ kind: "stop", itemId: ran })) ?? "", /isn't running/);
+  assert.equal(held.open.length, 7);
+  assert.equal(h.serve.log().length, 0, "10 & 2's own server was never started for them");
+});
+
+test("two sends at once each wait for the silent OpenCode that has their own session", async (t) => {
+  const h = harness(t), dirs = ["one", "two"].map((n) => join(h.root, n));
+  const ids = dirs.map((d) => { mkdirSync(join(d, ".git"), { recursive: true }); return h.db.finished(d, "Go", "Done.", { title: d }); });
+  const fakes = [await h.tui(dirs[0], 0), await h.tui(dirs[1], 1)], held = fakes.map(hang);
+  await h.adapter.start();
+  for (const f of held) f.resume(true);
+  assert.deepEqual(await Promise.all(ids.map((id, i) => h.adapter.execute(follow(id, "Go on"), `k${i}`))), [{ ok: true }, { ok: true }]);
+  assert.deepEqual(fakes.map((f) => f.writes().length), [1, 1]);
+});
+
+test("closing never waits for a silent OpenCode, and leaves no question open to it", async (t) => {
+  const h = harness(t);
+  h.db.finished(h.cwd);
+  const held = hang(await h.tui());
+  await h.adapter.start();
+  await until(() => held.open.length === 4);
+  const last = held.open.at(-1)![1];
+  assert.equal(last.destroyed, false);
+  await h.adapter.close();
+  await until(() => last.destroyed);
+});
+
+test("an OpenCode suspended, resumed, suspended again and killed shows as it did each time, then and once its pid is another program's", { skip: WINDOWS && "no signals to suspend it with", timeout: 60_000 }, async (t) => {
+  const h = harness(t), other = join(h.root, "other"), port = await freePort(), config = join(h.root, "tui.json"), log = join(h.root, "tui.log");
+  mkdirSync(join(other, ".git"), { recursive: true });
+  const there = h.db.finished(other);
+  writeFileSync(config, JSON.stringify({ db: h.db.path, log, status: { [there]: { type: "busy" } } })); writeFileSync(log, "");
+  const [bin, ...args] = nodeCommand(FAKE_OPENCODE);
+  const tui = spawn(bin!, [...args, "serve", "--port", String(port)], { env: { ...process.env, FAKE_OPENCODE: config }, stdio: ["ignore", "pipe", "inherit"] });
+  t.after(() => { tui.kill("SIGKILL"); });
+  await new Promise((r) => tui.stdout!.once("data", r));
+  writeFileSync(join(h.live, `${tui.pid}-0.json`), JSON.stringify({ v: 1, pid: tui.pid, kind: "tui", url: `http://127.0.0.1:${port}`, auth: "Bearer x", directory: other, startedAt: Date.now(), sessions: {} }));
+  const status = async () => (await h.adapter.list())[0]!.status;
+  await h.adapter.start();
+  for (let round = 0; round < 2; round++) {
+    assert.equal(await status(), "running");
+    tui.kill("SIGSTOP");
+    for (let i = 0; i < 3; i++) assert.equal(await status(), "completed");
+    tui.kill("SIGCONT");
+    await until(async () => await status() === "running");
+  }
+  tui.kill("SIGSTOP");
+  assert.equal(await status(), "completed");
+  tui.kill("SIGKILL");
+  await new Promise((r) => tui.once("exit", r));
+  assert.equal(await status(), "completed");
+  // Its pid is another program's now, and nothing listens where it said.
+  writeFileSync(join(h.live, `${tui.pid}-0.json`), JSON.stringify({ v: 1, pid: process.pid, kind: "tui", url: `http://127.0.0.1:${port}`, auth: "Bearer x", directory: other, startedAt: Date.now(), sessions: {} }));
+  assert.equal(await status(), "completed");
+  assert.equal(await h.adapter.check(follow(there, "x")), null);
+});
+
+test("a terminal on a port that answers nothing is asked for its health once, and is refused as unreachable until it answers", { skip: WINDOWS && "no ps there" }, async (t) => {
+  const h = harness(t), bin = join(h.root, "bin"), other = join(h.root, "other");
+  mkdirSync(bin); mkdirSync(other);
+  const mine = h.db.finished(h.cwd);
+  const fake = fakeOpenCode(h.db.path), port = await fake.listen(0), held = hang(fake), path = process.env.PATH;
+  // A `ps` that knows only this one: what else runs on this computer is never looked at.
+  writeFileSync(join(bin, "ps"), `#!/bin/sh\necho "${process.ppid} opencode ${h.cwd} --port ${port}"\n`); chmodSync(join(bin, "ps"), 0o755);
+  process.env.PATH = `${bin}:${path}`;
+  const adapter = new OpenCodeAdapter({ ...h.options, scanProcesses: true });
+  t.after(async () => { process.env.PATH = path; await adapter.close(); await fake.close(); });
+  await adapter.start();
+  for (let i = 0; i < 5; i++) assert.equal((await adapter.list()).length, 1);
+  assert.deepEqual(held.open.map(([req]) => req.url), ["/global/health", "/global/health"], "once, and the question left open");
+  assert.match((await adapter.check(follow(mine, "x"))) ?? "", /can't reach/);
+  held.resume();
+  await until(() => !adapter.refusals()[mine]);
+  assert.deepEqual(await adapter.execute(follow(mine, "Go on"), "k"), { ok: true });
+  assert.equal(fake.writes().length, 1);
+});
+
 test("OpenCode 2 starts and interrupts Driver's own turn, leaving other sessions alone", async (t) => {
   const h = harness(t, { v2: true, policy: { maxRuntimeMode: "full-access" } });
   h.db.project(h.cwd);
@@ -876,4 +1107,30 @@ test("OpenCode 2 starts and interrupts Driver's own turn, leaving other sessions
   assert.equal(h.serve.log().filter((l) => l.path.endsWith("/interrupt")).length, 1);
   h.policy.maxRuntimeMode = "auto";
   assert.match(await h.adapter.check(follow("ses_test", "again")) ?? "", /more than/);
+});
+
+test("receipts: only the turn's own parts are looked at, and only a check's output is taken", (t) => {
+  const h = harness(t);
+  const id = h.db.session({ directory: h.cwd, title: "Long" });
+  const turn = (words: string, exit: number) => {
+    const u = h.db.user(id, words), step = h.db.assistant(id, u, { finish: "tool-calls" });
+    h.db.tool(id, step.id, "bash", { status: "completed", input: { command: "cat big.log" }, output: "NOISE".repeat(1000), metadata: { exit: 0 } });
+    h.db.tool(id, step.id, "read", { status: "completed", input: { filePath: "/x" }, output: "NOISE" });
+    h.db.tool(id, step.id, "bash", { status: "completed", input: { command: "go test ./..." }, output: exit ? "FAIL\tpkg\t0.01s\n" : "ok", metadata: { exit } });
+    return u;
+  };
+  turn("Earlier", 1);
+  const last = turn("Fix it", 0);
+  let read = ""; const sql: string[] = [];
+  const all = StatementSync.prototype.all, get = StatementSync.prototype.get, prepare = DatabaseSync.prototype.prepare;
+  t.mock.method(StatementSync.prototype, "all", function (this: StatementSync, ...a: any[]) { const r = all.apply(this, a as any); read += JSON.stringify(r); return r; });
+  t.mock.method(StatementSync.prototype, "get", function (this: StatementSync, ...a: any[]) { const r = get.apply(this, a as any); read += JSON.stringify(r); return r; });
+  t.mock.method(DatabaseSync.prototype, "prepare", function (this: DatabaseSync, q: string) { sql.push(q); return prepare.call(this, q); });
+  const steps = withDb(h.db.path, (db) => runSteps(db, id, last));
+  t.mock.restoreAll();
+  assert.deepEqual(steps.map((s) => s === "edit" ? s : [s.label, s.ok]), [["go test", true]]);
+  assert.doesNotMatch(read, /NOISE/);
+  const parts = sql.find((q) => /FROM message m|FROM part p/.test(q))!;
+  const plan = (h.db.db.prepare(`EXPLAIN QUERY PLAN ${parts}`).all(id, last) as { detail: string }[]).map((r) => r.detail).join("; ");
+  assert.match(plan, /p USING INDEX part_message_id_id_idx/, plan);
 });

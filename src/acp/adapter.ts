@@ -15,9 +15,10 @@ import { allows, answers, ceilingFor, ceilingRefusal, registeredPlaces, steers, 
 import { talk, type Question } from "../pi/bridge.ts";
 import { answersFor } from "../claude/adapter.ts";
 import type { ThreadDocContext } from "../documents.ts";
-import { addWorktree, firstAsk, folderOf, gitRoot, group, lastActive } from "../work.ts";
+import { addWorktree, firstAsk, folderOf, gitRoot, group, lastActive, seenFolders } from "../work.ts";
 import { Store } from "../claude/store.ts";
 import { pidState, procStart } from "../claude/registry.ts";
+import { ended } from "../command.ts";
 import { describe, promptRefusal } from "../util.ts";
 import type { Projection } from "./session.ts";
 import { AcpClient } from "./rpc.ts";
@@ -38,6 +39,13 @@ export type Found = {
   says(words: string, after: number): boolean;
 };
 
+/**
+ * What `Source.sessions` may save itself; one or the other, never both. `look`: it finds every session the same way, but
+ * one whose files are as they were when last read isn't read again: it's the same `Found` as then. `only`: sessions but
+ * this one may be left out, and nothing is remembered of any, so what's left out isn't taken for gone or unchanged later.
+ */
+export type Which = { look?: boolean; only?: undefined } | { only: string; look?: undefined };
+
 export interface Source {
   readonly agent: "gemini" | "copilot" | "antigravity";
   /** As the user says it: "Gemini CLI". */
@@ -48,14 +56,21 @@ export interface Source {
   readonly worktrees: string;
   /** Folders whose changes mean the sessions should be read again. */
   dirs(): string[];
-  /** Sessions changed since `sinceMs`, and those in `also` whenever they changed. With `only`, others may be left out. */
-  sessions(sinceMs: number, also: Set<string>, only?: string): Found[];
+  /** Sessions changed since `sinceMs`, and those in `also` whenever they changed: every one read again, but for `which`. */
+  sessions(sinceMs: number, also: Set<string>, which?: Which): Found[];
   /** One session, wherever it is (new work's, once the agent has named it). */
   find(id: string, purpose?: "setup"): Found | null;
   /** Which of these are open in the agent itself now (a terminal, an editor), apart from Driver's own runs (`own` pids). */
   open(found: Found[], own: Set<number>): Set<string>;
+  /** Those the last `open` left out only because processes couldn't be listed: any of them could be open. */
+  readonly unsure?: Set<string>;
   /** `open` is a guess from when sessions were last written (Gemini's), so what Driver's own last run wrote can look open. */
   readonly openGuessed?: boolean;
+  /**
+   * It writes the user's words itself, in the processes a run starts, so once those have ended nothing more is written.
+   * Not said for an agent that may leave that to a server of its own (Antigravity's), or where it isn't known (Copilot).
+   */
+  readonly writesItself?: boolean;
   /** What a launch with this mode sets: the agent's mode and options (approvals). Plan: its plan mode. */
   launch(runtime: RuntimeMode, plan: boolean): Settings;
   /** What a loaded session may keep at this ceiling; anything else is lowered to `launch(ceiling, false)`. */
@@ -78,7 +93,7 @@ export type Reach = { status: "idle" | "busy" | "waiting"; questions: Question[]
 
 export type Options = {
   policy: Policy; source: Source; db: string; stateDir: string; log: (m: string) => void; now?: () => number;
-  /** A one-shot read's session: `Source.sessions` is asked for no other (adapters.ts `AdapterOptions`). */
+  /** A one-shot call's session: `Source.sessions` is asked for no other (adapters.ts `AdapterOptions`). */
   only?: string;
   /** How long inactive sessions remain in the briefing. Open ones are always included. */
   days?: number;
@@ -89,6 +104,8 @@ export type Options = {
   entryScript?: string;
   /** How often the models are read again (6 hours), and after a read that failed (5 minutes). */
   modelsEveryMs?: number;
+  /** Whether the models are read, which starts the agent and leaves an unused session in it. On by default. */
+  readModels?: boolean;
 };
 
 const hash = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -108,7 +125,7 @@ const questionText = (q: Question) => `${q.title}${q.options.length ? ` Options:
 /** The narrower of two runtime modes. */
 const lower = (a: RuntimeMode, b: RuntimeMode): RuntimeMode => RUNTIME_MODES.indexOf(a) <= RUNTIME_MODES.indexOf(b) ? a : b;
 
-type Row = { found: Found; open: boolean; live: Reach | null; item: WorkItem };
+type Row = { found: Found; open: boolean; unsure: boolean; live: Reach | null; item: WorkItem };
 
 export class AcpAdapter implements Adapter {
   readonly name: string;
@@ -134,6 +151,8 @@ export class AcpAdapter implements Adapter {
   private modelsClient: AcpClient | null = null;
   private writes = new Set<Promise<Receipt>>();
   private scannedAt = 0;
+  /** Driver's own records as the rows were last made from them (`Store.version`). */
+  private records = "";
   private models: CodingModel[] = [];
 
   constructor(opts: Options) {
@@ -173,10 +192,10 @@ export class AcpAdapter implements Adapter {
   connected(): boolean { return this.loaded && !this.closed && !this.closing && this.opts.policy[this.source.agent] === true; }
   private schedule = () => {
     if (this.closed || this.closing || this.debounce) return;
-    this.debounce = setTimeout(() => { this.debounce = null; this.safeScan(); }, 250); this.debounce.unref();
+    this.debounce = setTimeout(() => { this.debounce = null; this.safeScan(true); }, 250); this.debounce.unref();
   };
-  private fresh() { if (Date.now() - this.scannedAt >= (this.opts.readCacheMs ?? 1000)) this.scan(); }
-  private safeScan() { if (!this.closed) { try { this.scan(); } catch (e) { this.opts.log(`${this.name}: local scan failed (${describe(e)}); will retry`); } } }
+  private fresh() { if (Date.now() - this.scannedAt >= (this.opts.readCacheMs ?? 1000)) this.scan(true); }
+  private safeScan(look = false) { if (!this.closed) { try { this.scan(look); } catch (e) { this.opts.log(`${this.name}: local scan failed (${describe(e)}); will retry`); } } }
 
   /**
    * What a new session can start on, as the agent's ACP mode lists it for a new session, asked in a private folder of
@@ -184,7 +203,7 @@ export class AcpAdapter implements Adapter {
    * by itself first.
    */
   private async readModels(): Promise<void> {
-    if (this.closed || this.closing) return;
+    if (this.closed || this.closing || this.opts.readModels === false) return;
     const dir = join(this.opts.stateDir, "models");
     let failed = false;
     try {
@@ -211,7 +230,12 @@ export class AcpAdapter implements Adapter {
     this.schedule();
   }
 
-  private scan(): void {
+  /**
+   * `look`, for reads and file events: the same scan, but a session whose files haven't changed isn't read again, nor its
+   * row made again while all else it's made from is as it was. A computer can keep thousands, and a running one writes
+   * many times a second. Checks and actions, and the rescan every 30 s, read everything.
+   */
+  private scan(look = false): void {
     if (this.closed) return;
     this.scannedAt = Date.now();
     const policy = this.opts.policy, agent = this.source.agent;
@@ -220,19 +244,24 @@ export class AcpAdapter implements Adapter {
     for (const run of runs) if (run.pid && pidState(run.pid, run.procStart) === "dead") { this.ran(run.sessionId, this.now()); this.store.ended(run.sessionId, run.pid); }
     const running = new Map(this.store.runs().filter((r) => r.pid).map((r) => [r.sessionId, r.pid!]));
     const cutoff = this.now() - (this.opts.days ?? 14) * 86_400_000;
-    const found = this.source.sessions(cutoff, new Set(running.keys()), this.opts.only).filter((f) => f.started && visible(policy, f.cwd));
+    const { only } = this.opts, records = this.store.version(), seen = seenFolders(policy), prior = this.rows, kept = look && records === this.records ? prior : null;
+    const found = this.source.sessions(cutoff, new Set(running.keys()), only ? { only } : { look }).filter((f) => f.started && seen(f.cwd));
     const open = this.source.open(found, new Set(running.values()));
     const lives = this.source.live?.() ?? new Map<string, Reach>();
     const next = new Map<string, Row>();
     for (const f of found) {
       if (!policy[agent]) continue;
-      const overlay = this.store.overlay(f.id);
-      if (overlay.archived) continue;
       // Open where the agent says so, but not for what Driver's own last run wrote, where the source can only guess from
       // when a session was written and would take that for a terminal's. A lock (Copilot's) is exact.
-      const ranAt = this.source.openGuessed ? this.remembered(f.id).ranAt : null;
+      const ranAt = this.source.openGuessed && (open.has(f.id) || this.source.unsure?.has(f.id)) ? this.remembered(f.id).ranAt : null;
       const live = running.has(f.id) ? null : lives.get(f.id) ?? null;
-      const p = f.projection, isOpen = !!live || (open.has(f.id) && !running.has(f.id) && !(ranAt !== null && f.mtimeMs <= ranAt + 3000));
+      const elsewhere = !running.has(f.id) && !(ranAt !== null && f.mtimeMs <= ranAt + 3000);
+      const p = f.projection, isOpen = !!live || (open.has(f.id) && elsewhere), unsure = !isOpen && elsewhere && !!this.source.unsure?.has(f.id);
+      const was = kept?.get(f.id);
+      if (was?.found === f && !was.live && !live && was.open === isOpen && was.unsure === unsure && was.item.group === seen(f.cwd)!.group
+        && !(was.item.snoozedUntil && Date.parse(was.item.snoozedUntil) <= this.now()) && Date.parse(was.item.updatedAt) >= cutoff) { next.set(f.id, was); continue; }
+      const overlay = this.store.overlay(f.id);
+      if (overlay.archived) continue;
       const question = live?.questions[0] ? questionText(live.questions[0]) : f.question;
       const pending = isOpen && !!question;
       // The extension can ask the same words twice. Include its own ID when it has one.
@@ -251,23 +280,22 @@ export class AcpAdapter implements Adapter {
         parentId: null, pendingQuestion: pending, questionId: pending ? hash(questionKey).slice(0, 16) : null,
         lastRunAt, wroteAt: p.wroteAt, createdAt: f.createdAt,
       };
-      next.set(f.id, { found: f, open: isOpen, live, item });
+      next.set(f.id, { found: f, open: isOpen, unsure, live, item });
     }
-    this.rows = next;
+    this.rows = next; this.records = records;
+    const roots = new Set([...next.values()].flatMap((row) => seen(row.found.cwd)?.root ?? []));
     this.roots.clear();
-    for (const row of next.values()) {
-      const root = gitRoot(row.found.cwd);
-      // A visible subfolder must not grant a launch into its hidden repository parent.
-      if (root && visible(policy, root)) this.roots.set(hash(root).slice(0, 12), root);
-    }
+    // A visible subfolder must not grant a launch into its hidden repository parent.
+    for (const root of roots) if (seen(root)) this.roots.set(hash(root).slice(0, 12), root);
     for (const root of registeredPlaces(policy)) {
       const id = hash(root).slice(0, 12);
       if (!this.roots.has(id)) this.roots.set(id, root);
     }
     const changed: string[] = []; let urgent = false;
     for (const [id, row] of next) {
+      if (prior.get(id) === row) continue;
       const w = row.item, reply = row.found.projection.replies[0];
-      const key = JSON.stringify([w.status, w.title, w.settled, w.snoozedUntil, w.questionId, w.lastRunAt, row.open, reply?.messageId, reply?.text]);
+      const key = JSON.stringify([w.status, w.title, w.settled, w.snoozedUntil, w.questionId, w.lastRunAt, row.open, row.unsure, reply?.messageId, reply?.text]);
       if (this.keys.get(id) !== key) { changed.push(id); urgent ||= w.pendingQuestion && this.questions.get(id) !== w.questionId; }
       this.keys.set(id, key); this.questions.set(id, w.questionId ?? null);
     }
@@ -276,15 +304,22 @@ export class AcpAdapter implements Adapter {
     if (changed.length) for (const listener of this.listeners) listener(changed, urgent);
   }
   private watchPaths(wanted: Set<string>) {
+    let added = false;
     for (const [path, watcher] of this.watchers) if (!wanted.has(path)) { watcher.close(); this.watchers.delete(path); }
     for (const path of wanted) {
       if (this.watchers.has(path)) continue;
       try {
         const watcher = watch(path, { persistent: false }, this.schedule);
         watcher.on("error", () => { watcher.close(); this.watchers.delete(path); this.schedule(); });
-        this.watchers.set(path, watcher);
+        this.watchers.set(path, watcher); added = true;
       } catch { /* missing folders and exhausted watch limits: the periodic scan covers them */ }
     }
+    // A one-shot call is over before it matters.
+    if (!added || this.opts.only) return;
+    // On macOS a new watch is live only a moment after it's made (pi/adapter.ts): one more look sees what changed meanwhile,
+    // no sooner than that takes, whatever was already due. That one watches nothing new, so it's the last.
+    if (this.debounce) clearTimeout(this.debounce);
+    this.debounce = null; this.schedule();
   }
 
   places(): Place[] {
@@ -374,6 +409,7 @@ export class AcpAdapter implements Adapter {
       ? `It's waiting for your answer in ${name}. Answer it there${hint ? `. ${hint}` : ": 10 & 2 can't reach it."}`
       : `It's open in ${name}, where 10 & 2 can't reach it. Say it there, or close it${hint ? `. ${hint}` : "."}`;
     if (this.store.run(id)) return "10 & 2 is already running that session, or can't yet tell that its last run ended.";
+    if (row.unsure) return "10 & 2 can't verify whether a terminal holds that session right now.";
     if (!existsSync(row.found.cwd)) return "That session's folder isn't on this computer anymore.";
     return this.source.exceeds?.(this.runtimeOf(id)) ?? null;
   }
@@ -521,7 +557,8 @@ export class AcpAdapter implements Adapter {
     closeSync(err);
     const pid = child.pid;
     if (pid) this.store.started(runId, pid, procStart(pid)); else this.store.ended(runId);
-    let failed = false, code: number | null | undefined, sending = false, said: string | null = null;
+    let failed = false, code: number | null | undefined, sending = false, heard = false, said: string | null = null;
+    const over = ended(child, true);
     child.on("error", () => { failed = true; if (!this.closed) this.store.ended(runId); });
     child.on("exit", (c) => { code = c; if (!this.closed && pid) { if (sessionId) this.ran(sessionId, this.now()); this.store.ended(sessionId ?? runId, pid); this.schedule(); } });
     child.stdin!.on("error", () => {});
@@ -544,15 +581,20 @@ export class AcpAdapter implements Adapter {
         if (typeof m?.error === "string") said = m.error;
       }
     });
+    // Its exit can be seen before its last lines are. An output that failed never ends, so it never counts as read.
+    child.stdout!.on("end", () => { heard = true; });
     child.stdout!.on("error", () => {});
     child.unref(); (child.stdout as any)?.unref?.();
     const deadline = Date.now() + (this.opts.acceptanceTimeoutMs ?? 30_000);
-    while (Date.now() < deadline) {
+    for (let looked = 0; looked < deadline;) { looked = Date.now(); // One look after the deadline: this process may have been frozen past it.
+      const last = !!this.source.writesItself && over();
       const f = sessionId ? this.source.find(sessionId) : null;
       if (f?.says(promptText(action.message), starting ? 0 : before)) return finish(starting ? { ok: true, itemId: sessionId! } : { ok: true });
       if (failed || code === NOT_STARTED) return finish({ ok: false, error: `${name} couldn't be started. Check that it's installed on this machine.` });
-      // It stopped before the words went (a session it couldn't load, a mode it refused): nothing was sent.
-      if (code !== undefined && !sending) return finish({ ok: false, error: said ? `${name} said: ${said}` : `${name} didn't take that.` });
+      // It stopped before the words went (a session it couldn't load, a mode it refused), and all it said has been read:
+      // nothing was sent.
+      if (code !== undefined && heard && !sending) return finish({ ok: false, error: said ? `${name} said: ${said}` : `${name} didn't take that.` });
+      if (last) break;
       await new Promise((r) => setTimeout(r, code === undefined ? 50 : 100));
     }
     return finish(this.unknown());

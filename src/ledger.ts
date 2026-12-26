@@ -50,7 +50,8 @@ export class Ledger {
   get sendsVersion(): number { return this.sendsRev; }
   private readonly pending = new Map<string, { hash: string; result: Promise<Receipt> }>();
 
-  constructor(directory = stateDirectory()) {
+  /** `busyMs`: how long opening may stop this thread for another owner to let go. */
+  constructor(directory = stateDirectory(), busyMs = 1000) {
     // The mode is only a new folder's: one already there keeps its own until it's set.
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     chmodSync(directory, 0o700);
@@ -61,7 +62,7 @@ export class Ledger {
       // Keep one owner of the ledger. SQLite releases this lock on a crash, unlike a PID file; another connector
       // must not mistake this process's in-flight dispatch for crash recovery and send it again. A second waits a
       // moment for it, as it does for `10and2 status` looking whether it's held (ledgerHeld), and then fails.
-      this.db.exec(`PRAGMA busy_timeout=1000; PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+      this.db.exec(`PRAGMA busy_timeout=${busyMs}; PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
         CREATE TABLE IF NOT EXISTS actions (key TEXT PRIMARY KEY, action_hash TEXT NOT NULL, state TEXT NOT NULL, action TEXT NOT NULL, receipt TEXT);
         CREATE TABLE IF NOT EXISTS sent (key TEXT PRIMARY KEY, item TEXT, digest TEXT NOT NULL, at INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS schedules (id TEXT PRIMARY KEY, v INTEGER, device TEXT NOT NULL, hash TEXT NOT NULL, body TEXT NOT NULL,

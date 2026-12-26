@@ -24,7 +24,8 @@ paths. Only enable agents and projects that the calling application should see.
 
 The executable accepts one JSON request on stdin and returns one receipt on stdout.
 Pass absolute paths to the policy and a private state directory. Use a separate state
-directory per app. Serialize requests to the same agent in that directory.
+directory per app. One process at a time can make requests to an agent in a
+directory. Another waits up to a second for its turn, then fails.
 
 ```sh
 policy="$HOME/.config/switchyard/agents.json"
@@ -50,9 +51,17 @@ if ("sessions" in result) console.log(result.sessions);
 console.log(shortfall("t3", "0.0.45"));
 ```
 
+Calls may overlap. In one process, those for the same agent and state directory run one
+at a time in the order they were made, and different agents run side by side. The same
+list or read asked for again while one is waiting shares its answer. If a call runs for
+over a minute, those waiting behind it fail having done nothing, as do new ones until it
+ends. Worker threads and other processes aren't in this queue. They wait up to a second,
+as above.
+
 `request` and the CLI use the same policy and ledger. Omitted agents are disabled,
 projects default to none and actions default to read-only. Pending questions and
 approvals block sends. Managed 10 & 2 installations require the full connector.
+While T3 Code is closed the answer is `unavailable`, after about a second. One that is starting gets 40 seconds.
 Keep the same key, ID and message on retries. Only `ok: true` confirms acceptance.
 An uncertain dispatch stays uncertain. Check the session before trying a new key.
 Keys must be unique per agent and contain 1–128 letters, digits, underscores or dashes.

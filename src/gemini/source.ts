@@ -7,11 +7,12 @@
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import type { RuntimeMode } from "../policy.ts";
-import type { Found, Source } from "../acp/adapter.ts";
+import type { Found, Source, Which } from "../acp/adapter.ts";
 import type { Settings } from "../acp/turn.ts";
-import { recentProcesses, type Proc } from "../acp/processes.ts";
+import { recentProcesses, type Listed } from "../acp/processes.ts";
+import { stampOf, unchanged, type Stamp } from "../work.ts";
 import { GeminiSession } from "./session.ts";
 
 /** Gemini's own folder: `$GEMINI_CLI_HOME/.gemini`, else `~/.gemini`. */
@@ -34,14 +35,19 @@ export class GeminiSource implements Source {
   readonly command: string[];
   readonly worktrees = join(".gemini", "worktrees");
   readonly openGuessed = true;
+  readonly writesItself = true;
   readonly dir: string;
   private readonly readers = new Map<string, GeminiSession>();
+  /** What each file gave when `sessions` last read it, and its size and time then. */
+  private readonly last = new Map<string, { stamp: Stamp; root: string; found: Found | null }>();
   private readonly roots = new Map<string, string>();
   /** No file named for `only` held it: every file is read, as without it. */
   private wide = false;
-  private readonly procs: (match: (args: string[]) => boolean) => Proc[];
+  private readonly procs: (match: (args: string[]) => boolean) => Listed;
+  /** Left out of the last `open` only because processes couldn't be listed (`Source.unsure`). */
+  unsure = new Set<string>();
 
-  constructor(opts: { dir?: string; command?: string[]; processes?: (match: (args: string[]) => boolean) => Proc[] } = {}) {
+  constructor(opts: { dir?: string; command?: string[]; processes?: (match: (args: string[]) => boolean) => Listed } = {}) {
     this.dir = resolve(opts.dir ?? geminiDir());
     this.command = opts.command ?? ["gemini", "--acp"];
     this.procs = opts.processes ?? recentProcesses();
@@ -82,30 +88,39 @@ export class GeminiSource implements Source {
       started: s.started, question: null, userCount: s.userCount, says: (w, after) => session.says(w, after) };
   }
 
-  sessions(sinceMs: number, also: Set<string>, only?: string): Found[] {
+  sessions(sinceMs: number, also: Set<string>, { look, only }: Which = {}): Found[] {
     const out = new Map<string, Found>(), seen = new Set<string>();
     let folders: string[] = [];
     try { folders = readdirSync(this.tmp); } catch { return []; }
     for (const folder of folders) {
+      const chats = join(this.tmp, folder, "chats");
       let files: string[];
-      try { files = readdirSync(join(this.tmp, folder, "chats")).filter((f) => /^session-.*\.jsonl?$/.test(f)); } catch { continue; }
+      try { files = readdirSync(chats).filter((f) => /^session-.*\.jsonl?$/.test(f)); } catch { continue; }
       const root = this.rootOf(folder);
       if (!root) continue;
       for (const f of files) {
-        const path = join(this.tmp, folder, "chats", f);
+        // Added up by hand: with thousands of sessions, `join` takes as long as looking at them.
+        const path = chats + sep + f;
         // `session-<time>-<first 8 of the id>.jsonl`: one Driver runs is read whatever its age.
-        const prefix = /-([0-9a-f]{8})\.jsonl?$/.exec(f)?.[1];
+        const prefix = () => /-([0-9a-f]{8})\.jsonl?$/.exec(f)?.[1];
         // Only part of the id: enough to say it's another session's, and one it fits is known by the id inside.
-        if (only && !this.wide && prefix && !only.startsWith(prefix)) continue;
-        try { if (statSync(path).mtimeMs < sinceMs && ![...also].some((id) => id.startsWith(prefix ?? "-"))) continue; } catch { continue; }
+        if (only && !this.wide && !only.startsWith(prefix() ?? "")) continue;
+        let stamp: Stamp;
+        try {
+          const st = statSync(path);
+          if (st.mtimeMs < sinceMs && ![...also].some((id) => id.startsWith(prefix() ?? "-"))) continue;
+          stamp = stampOf(st);
+        } catch { continue; }
         seen.add(path);
-        const found = this.read(path, root);
+        const was = this.last.get(path), same = look && was?.root === root && unchanged(was.stamp, stamp), found = same ? was!.found : this.read(path, root);
+        if (!same && !only) { if (this.readers.get(path)!.whole) this.last.set(path, { stamp, root, found }); else this.last.delete(path); }
         if (found && (!out.has(found.id) || out.get(found.id)!.mtimeMs < found.mtimeMs)) out.set(found.id, found);
       }
     }
-    if (only && !this.wide && !out.has(only)) { this.wide = true; return this.sessions(sinceMs, also, only); }
+    if (only && !this.wide && !out.has(only)) { this.wide = true; return this.sessions(sinceMs, also, { only }); }
+    if (only) return [...out.values()];
     // Deleted, or too old to list by now: read again from the start if it's ever needed.
-    for (const path of this.readers.keys()) if (!seen.has(path)) this.readers.delete(path);
+    for (const path of this.readers.keys()) if (!seen.has(path)) { this.readers.delete(path); this.last.delete(path); }
     return [...out.values()];
   }
 
@@ -126,9 +141,10 @@ export class GeminiSource implements Source {
 
   open(found: Found[], own: Set<number>): Set<string> {
     const out = new Set<string>();
+    this.unsure = new Set();
     // No session to tell open: no need to list processes, which is the slow part of a scan.
     if (!found.length) return out;
-    const running = this.procs(isGemini).filter((p) => !own.has(p.pid));
+    const { procs, failed } = this.procs(isGemini), running = procs.filter((p) => !own.has(p.pid));
     for (const f of found) {
       for (const p of running) {
         // Started before the session was last written, in its folder (or anywhere, where the folder can't be read).
@@ -136,6 +152,7 @@ export class GeminiSource implements Source {
         const named = p.args.some((a) => a === f.id || (a.length >= 8 && f.id.startsWith(a) && /^[0-9a-f-]+$/.test(a)));
         if (named || (here && p.startMs <= f.mtimeMs + 2000)) { out.add(f.id); break; }
       }
+      if (failed && !out.has(f.id)) this.unsure.add(f.id);
     }
     return out;
   }

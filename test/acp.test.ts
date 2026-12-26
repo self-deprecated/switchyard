@@ -2,15 +2,16 @@
 // (fixtures/acp/agent.mjs) continuing and starting sessions through the detached runner, and what a launch sets.
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, truncateSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { AcpAdapter } from "../src/acp/adapter.ts";
 import { changes } from "../src/acp/turn.ts";
-import { parseLsofCwd, parsePs, processes, recentProcesses, windowsArgs, type Proc } from "../src/acp/processes.ts";
+import { parseLsofCwd, parsePs, processes, recentProcesses, windowsArgs, type Listed, type Proc } from "../src/acp/processes.ts";
 import { GeminiSession } from "../src/gemini/session.ts";
 import { linuxStartMs } from "../src/claude/registry.ts";
+import { AntigravitySource } from "../src/antigravity/source.ts";
 import { GeminiSource, isGemini } from "../src/gemini/source.ts";
 import { askText, CopilotSession, parseWorkspace } from "../src/copilot/session.ts";
 import { AGENT, CopilotSource, PLAN } from "../src/copilot/source.ts";
@@ -20,7 +21,8 @@ import { createServer } from "node:net";
 import { spawn, type ChildProcess } from "node:child_process";
 import type { Action, LaunchProfile } from "../src/contract.ts";
 import type { Policy } from "../src/policy.ts";
-import { NODE, nodeBin, nodeCommand, removeDir, SLOW } from "./fixtures/platform.ts";
+import { answered, LATE_MS, NEVER_MS, unknown } from "./fixtures/ending.ts";
+import { NODE, nodeBin, nodeCommand, removeDir, SLOW, WINDOWS } from "./fixtures/platform.ts";
 
 const agentScript = resolve(import.meta.dirname, "fixtures", "acp", "agent.mjs");
 const runner = resolve(import.meta.dirname, "fixtures", "acp", "turn.ts");
@@ -70,6 +72,41 @@ test("a Gemini session file: its edits, rewinds and patches applied; Gemini's ow
     messages: [{ id: "a", timestamp: at(1), type: "user", content: "Hello" }, { id: "b", timestamp: at(2), type: "gemini", content: "Hi." }] }));
   const o = new GeminiSession(old); o.read();
   assert.equal(o.projection.replies[0]?.text, "Hi.");
+  removeDir(dir);
+});
+
+test("an old-format Gemini file is parsed again only when it changed, or might have", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "gemini-old-")), chats = join(dir, "tmp", "app", "chats"), id = "11111111-0000-4000-8000-000000000000";
+  mkdirSync(chats, { recursive: true }); writeFileSync(join(dir, "tmp", "app", ".project_root"), dir);
+  const path = join(chats, "session-2026-01-01T00-00-11111111.json");
+  const file = (reply: string) => JSON.stringify({ sessionId: id, projectHash: "h", startTime: at(0), lastUpdated: at(2),
+    messages: [{ id: "a", timestamp: at(1), type: "user", content: "Hello" }, { id: "b", timestamp: at(2), type: "gemini", content: reply }] });
+  // An old time, whole seconds: put back below exactly, so only the file's change time tells of the rewrite.
+  const old = new Date(at(0));
+  writeFileSync(path, file("One.")); utimesSync(path, old, old);
+  const real = JSON.parse, parse = t.mock.method(JSON, "parse").mock, source = new GeminiSource({ dir, processes: () => ({ procs: [], failed: false }) });
+  /** The reply a scan finds, and how many times it parsed the file. */
+  const scan = () => { const n = parse.callCount(); return [source.sessions(0, new Set())[0]?.projection.replies[0]?.text, parse.callCount() - n]; };
+  // Just written: a second write could look the same to a coarse clock, so it's read every time.
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  assert.deepEqual(scan(), ["One.", 1]); assert.deepEqual(scan(), ["One.", 1]);
+  now += 60_000;
+  assert.deepEqual(scan(), ["One.", 1]); assert.deepEqual(scan(), ["One.", 0]); assert.deepEqual(scan(), ["One.", 0]);
+  // A setup read is a fresh one, whatever the scans remember.
+  const n = parse.callCount();
+  assert.equal(source.find(id, "setup")?.projection.replies[0]?.text, "One."); assert.equal(parse.callCount() - n, 1);
+  // Rewritten in place, as long as before and with its old time put back.
+  await pause(50); // past the clock tick of the first write
+  writeFileSync(path, file("Two.")); utimesSync(path, old, old);
+  assert.deepEqual(scan(), ["Two.", 1]); assert.deepEqual(scan(), ["Two.", 0]);
+  // Caught half-written: what was read before stays, and it's tried again even while it looks the same.
+  truncateSync(path, 100);
+  assert.deepEqual(scan(), ["Two.", 1]); assert.deepEqual(scan(), ["Two.", 1]);
+  writeFileSync(path, file("Three."));
+  // Rewritten while it's being read: this scan has the words it read, the next one the new ones.
+  parse.mockImplementationOnce((s: string) => { writeFileSync(path, file("Four, and longer.")); return real(s); });
+  assert.deepEqual(scan(), ["Three.", 1]); assert.deepEqual(scan(), ["Four, and longer.", 1]); assert.deepEqual(scan(), ["Four, and longer.", 0]);
   removeDir(dir);
 });
 
@@ -197,28 +234,44 @@ test("processes on Linux: a process's start from its start ticks and the compute
   const marker = `acp-start-${randomUUID()}`, spawnedAt = Date.now();
   const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)", marker], { stdio: "ignore" });
   t.after(() => child.kill());
-  await until(() => processes((args) => args.includes(marker), "linux").length > 0);
-  const [p] = processes((args) => args.includes(marker), "linux");
+  await until(() => !!processes((args) => args.includes(marker), "linux")?.length);
+  const [p] = processes((args) => args.includes(marker), "linux") ?? [];
   assert.equal(p?.pid, child.pid);
   // btime is in whole seconds.
   assert.ok(Math.abs(p!.startMs - spawnedAt) < 1500, `started ${p!.startMs - spawnedAt} ms from when it was spawned`);
+});
+
+test("processes through ps and lsof: a process's true start, whatever the time zone, and its folder", { skip: WINDOWS && "no ps" }, async (t) => {
+  // Linux's ps takes the same arguments as macOS's.
+  const marker = `acp-ps-${randomUUID()}`, cwd = realpathSync(mkdtempSync(join(tmpdir(), "acp-ps-"))), zone = process.env.TZ, spawnedAt = Date.now();
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)", marker], { stdio: "ignore", cwd });
+  t.after(() => { child.kill(); if (zone === undefined) delete process.env.TZ; else process.env.TZ = zone; removeDir(cwd); });
+  await until(() => !!processes((args) => args.includes(marker), "darwin")?.length);
+  for (const TZ of ["Asia/Tokyo", "America/New_York", "UTC"]) {
+    process.env.TZ = TZ;
+    const [p] = processes((args) => args.includes(marker), "darwin") ?? [];
+    assert.equal(p?.pid, child.pid);
+    assert.ok(Math.abs(p!.startMs - spawnedAt) < 3000, `${TZ}: started ${p!.startMs - spawnedAt} ms from when it was spawned`);
+    // Linux may have no lsof.
+    if (process.platform === "darwin") assert.equal(p!.cwd, cwd);
+  }
 });
 
 test("processes are listed at most once in a while, and not at all when there's no Gemini session to tell open", () => {
   let clock = 0, lists = 0;
   const procs: Proc[] = [{ pid: 7, args: ["gemini"], cwd: "/p", startMs: 0 }];
   const recent = recentProcesses(() => { lists++; return procs; }, 10_000, () => clock);
-  assert.equal(recent(isGemini), procs); assert.equal(recent(isGemini), procs);
+  assert.equal(recent(isGemini).procs, procs); assert.equal(recent(isGemini).procs, procs);
   assert.equal(lists, 1, "a burst of scans lists once");
   clock = 10_000; recent(isGemini);
   assert.equal(lists, 2, "listed again once it's old");
   let asked = 0;
-  const source = new GeminiSource({ dir: "/nonexistent", processes: () => { asked++; return procs; } });
+  const source = new GeminiSource({ dir: "/nonexistent", processes: () => { asked++; return { procs, failed: false }; } });
   assert.deepEqual([...source.open([], new Set())], []);
   assert.equal(asked, 0, "no sessions: no process listing");
 });
 
-type Opts = { policy?: Partial<Policy>; procs?: Proc[]; env?: Record<string, string> };
+type Opts = { policy?: Partial<Policy>; procs?: Proc[]; processes?: (match: (args: string[]) => boolean) => Listed; env?: Record<string, string>; runner?: string; command?: string[]; acceptanceTimeoutMs?: number };
 /** A private Gemini folder, a project, the fake ACP agent as `gemini --acp`, and an adapter over them. */
 function harness(t: TestContext, opts: Opts = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "acp-test-"))), gemini = join(root, ".gemini"), cwd = join(root, "project"), log = join(root, "acp.jsonl");
@@ -228,10 +281,10 @@ function harness(t: TestContext, opts: Opts = {}) {
   const policy: Policy = { brain: "wss://brain.invalid/connector", projects: [cwd], actions: ["follow_up", "settle", "snooze", "archive", "start_work"], maxRuntimeMode: "full-access",
     claude: false, t3: false, codex: false, opencode: false, pi: false, gemini: true, steer: true, answer: true, limits: {}, worktreeBase: "HEAD", ...opts.policy };
   const procs = opts.procs ?? [];
-  const source = new GeminiSource({ dir: gemini, command: nodeCommand(agentScript), processes: () => procs });
+  const source = new GeminiSource({ dir: gemini, command: opts.command ?? nodeCommand(agentScript), processes: opts.processes ?? (() => ({ procs, failed: false })) });
   const logs: string[] = [];
-  const adapter = new AcpAdapter({ policy, source, db: join(root, "gemini.db"), stateDir: join(root, "state"), nodeBin, entryScript: runner, readCacheMs: 0,
-    log: (s) => logs.push(s), acceptanceTimeoutMs: 8000 * SLOW });
+  const adapter = new AcpAdapter({ policy, source, db: join(root, "gemini.db"), stateDir: join(root, "state"), nodeBin, entryScript: opts.runner ?? runner, readCacheMs: 0,
+    log: (s) => logs.push(s), acceptanceTimeoutMs: opts.acceptanceTimeoutMs ?? 8000 * SLOW });
   t.after(async () => { await adapter.close(); for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k]; Object.assign(process.env, saved); removeDir(root); });
   /** A session the user had in a terminal, as Gemini writes it. */
   function session(text: string, reply: string, id = randomUUID()) {
@@ -292,6 +345,75 @@ test("Gemini through ACP: listed and read; a closed session continued; new work 
   assert.ok(!(await h.adapter.list()).some((i) => i.id === s.id), "archived here, never in Gemini's own files");
 });
 
+for (const [label, line, expected] of [
+  ["that the words were going makes it unknown, not refused", { sending: true }, { ok: false, unknown: true, error: "I can't tell whether Gemini CLI received that. 10 & 2 won't send it again." }],
+  ["why nothing was sent is still a refusal, in its words", { error: "Session not found" }, { ok: false, error: "Gemini CLI said: Session not found" }],
+] as const) {
+  test(`a runner's last line, written after its exit: ${label}`, async (t) => {
+    // The runner ends at once; the line comes from a process it leaves its output to, well after. That one is detached:
+    // Windows ends any other with the runner, and the output would end with no line at all.
+    const dir = mkdtempSync(join(tmpdir(), "acp-late-")), late = join(dir, "late.cjs");
+    t.after(() => removeDir(dir));
+    writeFileSync(late, `require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(`setTimeout(() => console.log(${JSON.stringify(JSON.stringify(line))}), 400)`)}], { detached: true, windowsHide: true, stdio: ["ignore", "inherit", "ignore"] }).unref(); process.exit(1);`);
+    const h = harness(t, { runner: late, acceptanceTimeoutMs: 2500 * SLOW }), s = h.session("Ask", "Answer");
+    await h.adapter.start();
+    assert.deepEqual(await h.adapter.execute(follow(s.id, "Did it go?"), "late"), expected);
+  });
+
+  test(`a runner's last line, written just before its exit and both read late: ${label}`, async (t) => {
+    // What really happens: the runner writes and ends while this process is busy with another child's output. On Linux its
+    // exit is then always seen first, as exits are collected after the output that was waiting when the busy turn began.
+    const dir = mkdtempSync(join(tmpdir(), "acp-busy-")), script = join(dir, "runner.cjs"), at = (name: string) => join(dir, name);
+    t.after(() => removeDir(dir));
+    const nap = (ms: number) => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); };
+    const frozenUntil = (name: string) => { for (let n = 0; n < 1000 && !existsSync(at(name)); n++) nap(10); assert.ok(existsSync(at(name)), name); nap(200); };
+    writeFileSync(script, `const fs = require("node:fs"), file = (n) => require("node:path").join(__dirname, n);
+      fs.writeFileSync(file("ready"), "");
+      for (let n = 0; n < 2000 && !fs.existsSync(file("go")); n++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+      console.log(${JSON.stringify(JSON.stringify(line))}); fs.writeFileSync(file("written"), ""); process.exit(1);`);
+    const h = harness(t, { runner: script, acceptanceTimeoutMs: 4000 * SLOW }), s = h.session("Ask", "Answer");
+    await h.adapter.start();
+    const receipt = h.adapter.execute(follow(s.id, "Did it go?"), "busy");
+    await until(() => existsSync(at("ready")));
+    const other = spawn(NODE, ["-e", `console.log("busy"); require("node:fs").writeFileSync(${JSON.stringify(at("other"))}, "")`], { stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
+    other.stdout.once("data", () => { writeFileSync(at("go"), ""); frozenUntil("written"); });
+    frozenUntil("other");
+    assert.deepEqual(await receipt, expected);
+  });
+}
+
+/** An ACP agent that loads a session and answers its prompt with an error; what it does besides is `then` (JavaScript, with the prompt's `text`). */
+function refusing(t: TestContext, then: string) {
+  const dir = mkdtempSync(join(tmpdir(), "acp-refuse-")), script = join(dir, "agent.cjs");
+  t.after(() => removeDir(dir));
+  writeFileSync(script, `const fs = require("node:fs"), lines = require("node:readline").createInterface({ input: process.stdin });
+    lines.on("line", (l) => { const m = JSON.parse(l), prompt = m.method === "session/prompt", text = prompt && m.params.prompt[0].text;
+      if (prompt) { fs.appendFileSync(process.env.FAKE_ACP_LOG, l + "\\n"); ${then} }
+      console.log(JSON.stringify({ jsonrpc: "2.0", id: m.id, ...(prompt ? { error: { code: -32000, message: "Quota" } } : { result: {} }) })); });`);
+  return [NODE, script];
+}
+
+test("a Gemini that refuses the words and ends is answered then, not at the deadline, and never sent again", { skip: WINDOWS && "there its runner can't show that Gemini ended" }, async (t) => {
+  const h = harness(t, { command: refusing(t, ""), acceptanceTimeoutMs: NEVER_MS }), s = h.session("Ask", "Answer");
+  await h.adapter.start();
+  const first = await answered(h.adapter.execute(follow(s.id, "Anyone there?"), "ended")); unknown(first);
+  assert.deepEqual(await h.adapter.execute(follow(s.id, "Anyone there?"), "ended"), first);
+  assert.equal(h.requests().length, 1);
+});
+
+test("words a Gemini writes after its runner has ended still count", { skip: WINDOWS && "Windows can't say what a process left behind" }, async (t) => {
+  const late = `setTimeout(() => fs.appendFileSync(process.env.LATE_FILE, JSON.stringify({ id: "late", timestamp: new Date().toISOString(), type: "user", content: [{ text }] }) + "\\n"), ${LATE_MS});`;
+  const h = harness(t, { command: refusing(t, late), acceptanceTimeoutMs: NEVER_MS }), s = h.session("Ask", "Answer");
+  process.env.LATE_FILE = s.path;
+  await h.adapter.start();
+  assert.deepEqual(await answered(h.adapter.execute(follow(s.id, "Late but taken"), "late")), { ok: true });
+});
+
+test("only an agent known to write its own sessions is taken at its end", () => {
+  assert.equal(new GeminiSource({ dir: "/nonexistent" }).writesItself, true);
+  for (const s of [new CopilotSource({ dir: "/nonexistent" }), new AntigravitySource({ dir: "/nonexistent" })]) assert.ok(!(s as { writesItself?: boolean }).writesItself, s.agent);
+});
+
 test("Gemini through ACP: a permission is never granted, a plan starts in plan mode, and a session open in a terminal isn't sent to", async (t) => {
   const h = harness(t, { policy: { maxRuntimeMode: "auto-accept-edits" } }), s = h.session("Tidy the docs", "Tidied.");
   await h.adapter.start();
@@ -309,6 +431,41 @@ test("Gemini through ACP: a permission is never granted, a plan starts in plan m
   assert.deepEqual(await h.adapter.execute(follow(s.id, "x"), "p2"), { ok: false, error: refused });
   // Not what Driver's own run wrote, though: that's its own (once that run has ended).
   await until(async () => (await h.adapter.check(follow(id, "x"))) === null);
+});
+
+/** A `powershell.exe` on PATH that answers with `say`'s processes, or fails while they're null. */
+function fakePowershell(t: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), "fake-powershell-")), answer = join(dir, "answer.json");
+  writeFileSync(join(dir, "powershell.exe"), `#!/bin/sh\necho x >> "${dir}/starts"\nexec cat "${answer}"\n`);
+  chmodSync(join(dir, "powershell.exe"), 0o755);
+  const say = (procs: { pid: number; line: string; startMs: number }[] | null) => {
+    if (procs) writeFileSync(answer, JSON.stringify(procs.map((p) => ({ ProcessId: p.pid, CommandLine: p.line, Start: new Date(p.startMs).toISOString() }))));
+    else if (existsSync(answer)) unlinkSync(answer);
+  };
+  t.after(() => removeDir(dir));
+  return { say, starts: () => existsSync(join(dir, "starts")) ? readFileSync(join(dir, "starts"), "utf8").length / 2 : 0, env: { PATH: `${dir}${delimiter}${process.env.PATH}` } };
+}
+
+test("Gemini through ACP: a process listing that fails isn't an answer: nothing is sent, and the list keeps the last good one", { skip: WINDOWS && "the fake is a shell script" }, async (t) => {
+  const shell = fakePowershell(t), other = { pid: 4, line: "System", startMs: 0 }, open = { pid: 999_999, line: "gemini", startMs: Date.now() - 3_600_000 };
+  const h = harness(t, { env: shell.env, processes: recentProcesses((m) => processes(m, "win32"), 0) }), s = h.session("Tidy the docs", "Tidied.");
+  // Nothing has been listed yet: a terminal could hold it.
+  await h.adapter.start();
+  const unknown = "10 & 2 can't verify whether a terminal holds that session right now.";
+  assert.equal(await h.adapter.check(follow(s.id, "x")), unknown);
+  assert.deepEqual(await h.adapter.execute(follow(s.id, "x"), "f1"), { ok: false, error: unknown });
+  assert.deepEqual(h.adapter.refusals(), { [s.id]: { follow_up: unknown } });
+  assert.equal((await h.adapter.list())[0]?.status, "completed", "still listed");
+  shell.say([other]);
+  assert.equal(await h.adapter.check(follow(s.id, "x")), null, "listed, and no Gemini runs");
+  shell.say([other, open]);
+  assert.match(await h.adapter.check(follow(s.id, "x")) ?? "", /open in Gemini CLI/);
+  shell.say(null);
+  assert.match(await h.adapter.check(follow(s.id, "x")) ?? "", /open in Gemini CLI/, "as the last good listing had it, not closed");
+  assert.ok(!h.requests().some((r) => r.method === "session/prompt"));
+  // PowerShell can fail and still exit 0, with nothing or an empty list written.
+  shell.say([]);
+  assert.match(await h.adapter.check(follow(s.id, "x")) ?? "", /open in Gemini CLI/);
 });
 
 test("Gemini through ACP: a mode the agent refuses stops the turn before anything is sent, and says why", async (t) => {

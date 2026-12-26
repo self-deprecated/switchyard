@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,6 +16,7 @@ import type { Policy } from "../src/policy.ts";
 import type { Action, LaunchProfile } from "../src/contract.ts";
 import { FakeCodex, HANG } from "./fixtures/codex/fake-daemon.ts";
 import { NODE, removeDir, SLOW } from "./fixtures/platform.ts";
+import { CodexRpc } from "../src/codex/rpc.ts";
 import { Local } from "../src/local.ts";
 import { ANSWERED } from "../src/util.ts";
 
@@ -559,6 +561,268 @@ test("reconnects when Codex's daemon restarts, and reads everything again", asyn
   assert.equal(adapter.connected(), true);
   assert.equal(fake.count("initialize"), 2);
   assert.deepEqual((await adapter.list()).map((i) => i.id), [id]);
+});
+
+test("the first load reads several threads' turns at once, at most 8, each thread once", async (t) => {
+  let atOnce = 0, peak = 0;
+  const { fake, adapter } = await setup(t, { before: (fake, cwd) => {
+    for (let i = 0; i < 40; i++) fake.thread(cwd, { reply: `Answer ${i}` });
+    fake.handlers["thread/turns/list"] = async (p) => {
+      peak = Math.max(peak, ++atOnce); await pause(5); atOnce--;
+      return { data: fake.threads.get(p.threadId)!.turns };
+    };
+  } });
+  assert.equal(peak, 8);
+  assert.equal(fake.count("thread/turns/list"), 40);
+  assert.ok((await adapter.list()).every((i) => i.status === "completed"));
+});
+
+test("a connection lost midway through the first load stops it, and the next one reads only what's left", async (t) => {
+  const asked: string[] = [];
+  let dropped = 0;
+  const { fake, adapter } = await setup(t, { before: (fake, cwd) => {
+    for (let i = 0; i < 40; i++) fake.thread(cwd);
+    fake.handlers["thread/turns/list"] = async (p) => {
+      asked.push(p.threadId);
+      if (asked.length === 20) { dropped = 20; await fake.stop(); return HANG; }
+      if (dropped && fake.count("initialize") === 1) return HANG;
+      return { data: fake.threads.get(p.threadId)!.turns };
+    };
+  } });
+  assert.equal(adapter.isLoaded, false, "a load cut short isn't one");
+  const before = asked.length;
+  assert.ok(before < 20 + 8, `nothing more is asked once it's lost (${before})`);
+  await fake.listen();
+  await until(() => adapter.connected(), 5000 * SLOW);
+  assert.equal(new Set(asked).size, 40);
+  assert.ok(asked.length <= 40 + 8, `only what was being read is read again (${asked.length})`);
+  assert.ok((await adapter.list()).every((i) => i.status === "completed"));
+});
+
+test("a thread that changes while the first load runs is read as it is then", async (t) => {
+  let last = "", changed = false;
+  const { fake, adapter } = await setup(t, { before: (fake, cwd) => {
+    const now = Math.floor(Date.now() / 1000);
+    for (let i = 0; i < 30; i++) last = fake.thread(cwd, { updatedAt: now - 60 - i }).id;
+    fake.handlers["thread/turns/list"] = async (p) => {
+      if (!changed) { changed = true; fake.begin(last, "More"); fake.finish(last, "Changed midway."); }
+      await pause(5);
+      return { data: [...fake.threads.get(p.threadId)!.turns].reverse() };
+    };
+  } });
+  assert.equal(adapter.personWrites(last).length, 2, "its new turn is there once loaded");
+  await until(async () => (await adapter.report(last)).text === "Changed midway.");
+  assert.equal((await adapter.list()).find((i) => i.id === last)!.status, "completed");
+  void fake;
+});
+
+test("a daemon that slows down is read one thread at a time again, and a read that may wait for others has time for them all", async (t) => {
+  const asked: { ms: number; beside: number }[] = [];
+  const request = CodexRpc.prototype.request;
+  let open = 0;
+  t.after(() => { CodexRpc.prototype.request = request; });
+  CodexRpc.prototype.request = function (this: CodexRpc, method: string, params: unknown, ms = 20_000) {
+    if (method !== "thread/turns/list") return request.call(this, method, params, ms) as Promise<any>;
+    asked.push({ ms, beside: open++ });
+    return (request.call(this, method, params, ms) as Promise<any>).finally(() => { open--; });
+  };
+  // One call answered at a time: 30 quickly, then each past what counts as quick.
+  let last: Promise<unknown> = Promise.resolve(), answered = 0;
+  const { adapter } = await setup(t, { before: (fake, cwd) => {
+    for (let i = 0; i < 42; i++) fake.thread(cwd);
+    fake.handlers["thread/turns/list"] = async (p) => {
+      await (last = last.then(() => pause(answered++ < 30 ? 1 : 300)));
+      return { data: fake.threads.get(p.threadId)!.turns };
+    };
+  } });
+  assert.equal(adapter.isLoaded, true);
+  assert.equal(asked.length, 42);
+  assert.equal(asked[0]!.beside, 0, "the first is asked alone");
+  assert.equal(Math.max(...asked.map((a) => a.beside)), 7, "it widens while answers are quick");
+  assert.deepEqual(asked.slice(-3).map((a) => a.beside), [0, 0, 0], "and narrows when they aren't");
+  // Eight in turn at 20 s each is the longest the last of them waits when each alone would be in time.
+  for (const a of asked) assert.ok(a.ms >= (a.beside ? 160_000 : 20_000), JSON.stringify(a));
+});
+
+test("after a burst, the changed threads' turns are read several at once, never more than 8 with a load going on", async (t) => {
+  const ids: string[] = [];
+  let atOnce = 0, peak = 0;
+  const { fake, adapter } = await setup(t, { before: (fake, cwd) => {
+    for (let i = 0; i < 40; i++) ids.push(fake.thread(cwd, { status: { type: "idle" } }).id);
+    fake.handlers["thread/turns/list"] = async (p) => {
+      peak = Math.max(peak, ++atOnce); await pause(5); atOnce--;
+      return { data: [...fake.threads.get(p.threadId)!.turns].reverse() };
+    };
+  } });
+  peak = 0;
+  for (const id of ids) { fake.begin(id, "Go"); fake.finish(id, `Done ${id}.`); }
+  await until(async () => (await adapter.list()).every((i) => adapter.personWrites(i.id).length === 2));
+  assert.equal(peak, 8);
+  // A load and a burst's reads together: one lot after the other.
+  peak = 0;
+  for (const id of ids) { fake.threads.get(id)!.updatedAt += 5; (adapter as any).stale.add(id); }
+  (adapter as any).touch(ids[0]);
+  await pause(140);
+  await (adapter as any).refresh();
+  await until(() => !(adapter as any).turnsTimer && atOnce === 0);
+  assert.equal(peak, 8);
+});
+
+test("a burst of notifications makes the rows again a few times, not once each, and reads what's settled in one query a time", async (t) => {
+  const ids: string[] = [];
+  const { fake, adapter } = await setup(t, { before: (fake, cwd) => { for (let i = 0; i < 20; i++) ids.push(fake.thread(cwd, { status: { type: "idle" } }).id); } });
+  const told = new Set<string>();
+  adapter.watch((changed) => { for (const id of changed) told.add(id); });
+  let queries = 0;
+  const prepare = DatabaseSync.prototype.prepare;
+  t.after(() => { DatabaseSync.prototype.prepare = prepare; });
+  DatabaseSync.prototype.prepare = function (...args) { if (args[0].includes("claude_overlay")) queries++; return prepare.apply(this, args); };
+  for (const id of ids) { fake.begin(id, "Go"); fake.finish(id, `Done ${id}.`); }
+  await until(() => ids.every((id) => told.has(id)));
+  await until(async () => (await adapter.list()).every((i) => i.status === "completed"));
+  // 40 notifications about 20 threads: one query each for every one was 800. How many arrive together is the system's.
+  assert.ok(queries < 40, `${queries} queries`);
+});
+
+test("rows read straight after a notification are never the ones before it, and a wait on the user is told at once", async (t) => {
+  let busy = "", gone = "", asks = "";
+  const { adapter } = await setup(t, { before: (fake, cwd) => {
+    [busy, gone, asks] = [0, 1, 2].map(() => fake.thread(cwd, { status: { type: "idle" } }).id) as [string, string, string];
+  } });
+  const seen: { ids: string[]; urgent: boolean }[] = [];
+  adapter.watch((ids, urgent) => seen.push({ ids, urgent }));
+  // As the connection hands them over, so that nothing else runs in between.
+  const notify = (method: string, params: object) => (adapter as any).onNotification(method, params);
+  const status = (threadId: string, type: string, activeFlags: string[] = []) => notify("thread/status/changed", { threadId, status: { type, activeFlags } });
+
+  assert.notEqual(adapter.workFolder("follow_up", gone), null);
+  notify("thread/archived", { threadId: gone });
+  assert.equal(adapter.workFolder("follow_up", gone), null);
+
+  status(busy, "active");
+  const stop = adapter.check({ kind: "stop", itemId: busy }), list = adapter.list();
+  assert.equal(await stop, null, "it runs, so it can be stopped");
+  assert.equal((await list).find((i) => i.id === busy)!.status, "running");
+  status(busy, "systemError");
+  assert.match(adapter.refusals()[busy]!.follow_up!, /hit an error/);
+
+  seen.length = 0;
+  status(asks, "active", ["waitingOnUserInput"]);
+  assert.deepEqual(seen, [{ ids: [asks], urgent: true }], "told before anything else runs");
+
+  // What's due when it closes is still told, as it was when each notification was told by itself.
+  seen.length = 0;
+  notify("thread/name/updated", { threadId: busy, threadName: "Renamed" });
+  assert.deepEqual(seen, []);
+  await adapter.close();
+  assert.deepEqual(seen, [{ ids: [busy], urgent: false }]);
+});
+
+/**
+ * An adapter and one that makes its rows again at every notification, on one daemon: whatever either says right after
+ * the same notifications, the other must say too.
+ */
+async function beside(t: TestContext, threads: number) {
+  const ids: string[] = [], at = Date.now();
+  const { fake, adapter, policy } = await setup(t, { now: () => at, before: (fake, cwd) => {
+    // A folder each, so a place comes and goes with its thread.
+    for (let i = 0; i < threads; i++) ids.push(fake.thread(project(cwd, `p${i}`), { id: `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`, prompt: `Ask ${i}`, status: { type: "idle" } }).id);
+  } });
+  // A folder of its own: `setup` removes its own first, and Windows removes no file that's still open.
+  const dir = mkdtempSync(join(tmpdir(), "driver-codex-each-"));
+  const each = new CodexAdapter({ policy, codexHome: fake.home, db: join(dir, "each.db"), log: () => {}, autoStart: false, refreshMs: 60_000, codexCommand: PROXY, now: () => at });
+  t.after(async () => { await each.close(); removeDir(dir); });
+  (each as any).soon = () => (each as any).recompute();
+  await each.start();
+  const both = [adapter, each] as const;
+  const told = both.map((a) => { const said: { ids: string[]; urgent: boolean }[] = []; a.watch((ids, urgent) => said.push({ ids, urgent })); return said; }) as [{ ids: string[]; urgent: boolean }[], { ids: string[]; urgent: boolean }[]];
+  // As the connection hands them over, so that nothing else runs in between.
+  const notify = (method: string, params: object) => { for (const a of both) (a as any).onNotification(method, params); };
+  const status = (threadId: string, type: string, activeFlags: string[] = []) => notify("thread/status/changed", { threadId, status: { type, activeFlags } });
+  const ask = (threadId: string, itemId: string) => { for (const a of both) (a as any).onRequest({ id: 1, method: QUESTION, params: { threadId, itemId, questions: QUESTIONS } }); };
+  const sub = (id: string, parent: string, type: string) => ({ id, ephemeral: true, parentThreadId: parent, name: "Helper", preview: "", cwd: "", updatedAt: 1, status: { type } });
+  return { both, each, ids, told, notify, status, ask, sub };
+}
+
+test("every public method says right after a notification what it says when the rows are made again at once", async (t) => {
+  type Call = (a: CodexAdapter, id: string, place: string) => unknown;
+  // Every public member, by its type: a new one doesn't compile until it's called here, or said to read no rows. Each way
+  // through one that reads rows of its own is a call of its own, as the first read brings them up to date.
+  const calls: Record<keyof CodexAdapter, Call | Call[] | "reads no rows"> = {
+    name: "reads no rows", readsChecks: "reads no rows", actions: "reads no rows", codexHome: "reads no rows", socketPath: "reads no rows",
+    start: "reads no rows", isLoaded: "reads no rows", connected: "reads no rows", sendLeftOut: "reads no rows", markRead: "reads no rows",
+    watch: "reads no rows", // what it tells is the next test's
+    close: "reads no rows", // it tells what's due: above
+    list: (a) => a.list(),
+    places: (a) => a.places(),
+    refusals: (a) => a.refusals(),
+    workFolder: [(a, id) => a.workFolder("follow_up", id), (a, _, place) => a.workFolder("start_work", place)],
+    personWrites: (a, id) => a.personWrites(id),
+    docContext: (a, id) => a.docContext(id),
+    report: (a, id) => a.report(id),
+    replies: (a, id) => a.replies(id),
+    firstAsk: (a, id) => a.firstAsk(id),
+    check: [(a, id) => a.check({ kind: "stop", itemId: id }), (a, id) => a.check(follow(id, "Carry on")),
+      (a, _, placeId) => a.check({ kind: "start_work", placeId, message: "Go", profile: { name: "Normal", workspace: "root", runtimeMode: "approval-required", interactionMode: "default" } })],
+    execute: (a, id) => a.execute({ kind: "settle", itemId: id }, `settle-${id}`),
+  };
+  const methods = Object.entries(calls).flatMap(([name, c]) => c === "reads no rows" ? [] : [c].flat().map((call) => [name, call] as const));
+  const notices = ["running", "failed", "waiting", "answered", "renamed", "archived", "subagent"] as const;
+  const { both, ids, notify, status, ask, sub } = await beside(t, methods.length * notices.length);
+  const places = new Map(both[0].places().map((p) => [p.name, p.id]));
+  // Said before anything is awaited, then waited for: a refusal is an answer too.
+  const say = (call: Call, id: string, place: string) => Promise.all(both.map((a) => { try { return Promise.resolve(call(a, id, place)).catch(String); } catch (e) { return String(e); } }));
+  let k = 0;
+  for (const [name, call] of methods) for (const notice of notices) {
+    const place = places.get(`p${k}`)!, id = ids[k++]!;
+    assert.ok(place);
+    if (notice === "answered") { status(id, "active", ["waitingOnUserInput"]); ask(id, "call-1"); notify("serverRequest/resolved", { threadId: id, requestId: 1 }); status(id, "active"); }
+    if (notice === "running") status(id, "active");
+    if (notice === "failed") status(id, "systemError");
+    if (notice === "waiting") { status(id, "active", ["waitingOnUserInput"]); ask(id, "call-1"); }
+    if (notice === "renamed") notify("thread/name/updated", { threadId: id, threadName: `Renamed ${k}` });
+    if (notice === "archived") notify("thread/archived", { threadId: id });
+    if (notice === "subagent") notify("thread/started", { thread: sub(`sub-${k}`, id, "active") });
+    assert.equal((both[0] as any).due !== null, notice !== "waiting", `a rebuild is due after ${notice}`);
+    const [now, atOnce] = await say(call, id, place);
+    assert.deepEqual(now, atOnce, `${name} right after ${notice}`);
+  }
+});
+
+test("a watcher is told of every thread it would be told of one notification at a time, and of every wait as urgently", async (t) => {
+  const { ids, told, notify, status, ask, sub } = await beside(t, 8);
+  const all = (said: { ids: string[] }[]) => [...new Set(said.flatMap((s) => s.ids))].sort();
+  const same = async (what: string, act: () => void) => {
+    // Past what the notifications before this had read again.
+    await pause(250);
+    told[0].length = told[1].length = 0;
+    act();
+    await new Promise((r) => setImmediate(() => setImmediate(r)));
+    assert.ok(told[1].length, what);
+    assert.deepEqual(all(told[0]), all(told[1]), what);
+    return told.map((said) => said.filter((s) => s.urgent).map((s) => s.ids)) as [string[][], string[][]];
+  };
+  const [blink, renamed, parent, gone, twice, asked] = ids as [string, string, string, string, string, string];
+  await same("a turn that starts and ends at once", () => { status(blink, "active"); status(blink, "idle"); });
+  await same("a name changed and changed back", () => { notify("thread/name/updated", { threadId: renamed, threadName: "Other" }); notify("thread/name/updated", { threadId: renamed, threadName: null }); });
+  await same("a subagent that starts and ends at once", () => { notify("thread/started", { thread: sub("s", parent, "active") }); notify("thread/status/changed", { threadId: "s", status: { type: "idle" } }); });
+  // One Codex keeps, then one it doesn't: each works already, stops and goes on.
+  for (const ephemeral of [false, true]) {
+    const s = { ...sub(`kept-${ephemeral}`, parent, "active"), ephemeral };
+    notify("thread/started", { thread: s });
+    await same("a subagent that stops and goes on at once", () => { status(s.id, "idle"); status(s.id, "active"); });
+    status(s.id, "idle");
+  }
+  await same("an archived thread", () => notify("thread/archived", { threadId: gone }));
+  let [now, each] = await same("a wait that ends and begins again at once", () => { status(twice, "active", ["waitingOnUserInput"]); status(twice, "active"); status(twice, "active", ["waitingOnUserInput"]); });
+  assert.deepEqual(now, each);
+  assert.equal(now.length, 2, "each wait is urgent");
+  [now, each] = await same("two questions, one after the other", () => {
+    for (const call of ["call-1", "call-2"]) { status(asked, "active", ["waitingOnUserInput"]); ask(asked, call); notify("serverRequest/resolved", { threadId: asked, requestId: 1 }); status(asked, "active"); }
+  });
+  // Made again at each notification, the rows also said it waited, urgently, between the answer and Codex saying it runs.
+  assert.equal(now.length, 4, "each wait, and each question read");
+  assert.equal(each.length, 6);
 });
 
 test("with no daemon (and starting one off), it isn't connected and refuses in words", async (t) => {

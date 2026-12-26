@@ -172,26 +172,32 @@ const EDITS = ["edit", "write", "patch", "multiedit", "apply_patch"];
  * Tests passed or failed (docs/launch/engine.md §11 stage 3.10): what the turn the user's message `runId` started ran of
  * its checks, from its tool parts in order (`runSteps`): each `bash` that's a check (`checksIn`), with its exit
  * (`state.metadata.exit`, as OpenCode's bash tool records it; one with none, cut off or refused, says nothing), its
- * output (`verdictOf`, read whole and dropped) and the folder it ran in (its `workdir`, from the session's folder), and
+ * output (`verdictOf`, read whole and dropped; no other command's is) and the folder it ran in (its `workdir`, from the session's folder), and
  * each edit that completed. Only the kind, the result and the label are kept.
  */
 export function runSteps(db: DatabaseSync, sessionId: string, runId: string, own: OwnChecks = {}): Step[] {
+  // From the turn's messages to their parts (CROSS JOIN keeps that order): from the session's parts, every tool output
+  // in it was loaded to look for its type.
   const rows = db.prepare(`SELECT p.id, json_extract(p.data,'$.tool') AS tool, json_extract(p.data,'$.state.status') AS status,
       CASE WHEN json_extract(p.data,'$.tool') = 'bash' THEN json_extract(p.data,'$.state.input.command') END AS command,
       CASE WHEN json_extract(p.data,'$.tool') = 'bash' THEN json_extract(p.data,'$.state.metadata.exit') END AS exit,
-      CASE WHEN json_extract(p.data,'$.tool') = 'bash' THEN json_extract(p.data,'$.state.output') END AS output,
       CASE WHEN json_extract(p.data,'$.tool') = 'bash' THEN json_extract(p.data,'$.state.input.workdir') END AS workdir
-    FROM part p JOIN message m ON m.id = p.message_id
-    WHERE p.session_id = ? AND json_extract(m.data,'$.parentID') = ? AND json_extract(p.data,'$.type') = 'tool'
+    FROM message m CROSS JOIN part p ON p.message_id = m.id
+    WHERE m.session_id = ? AND json_extract(m.data,'$.parentID') = ? AND json_extract(p.data,'$.type') = 'tool'
     ORDER BY p.id`).all(sessionId, runId) as any[];
   const home = (db.prepare("SELECT directory FROM session WHERE id = ?").get(sessionId) as { directory?: unknown } | undefined)?.directory;
   const base = typeof home === "string" && home ? home : null;
+  const outputOf = db.prepare("SELECT json_extract(data,'$.state.output') AS output FROM part WHERE id = ?");
   const steps: Step[] = [];
   for (const r of rows) {
     if (EDITS.includes(r.tool) && r.status === "completed") steps.push("edit");
     if (r.tool !== "bash" || typeof r.command !== "string") continue;
+    const ran = checksIn(r.command, own);
+    if (!ran || r.status !== "completed" || typeof r.exit !== "number") continue;
+    const part = outputOf.get(r.id) as { output: unknown } | undefined;
+    if (!part) continue; // Deleted since the rows were read.
     const cwd = typeof r.workdir === "string" && r.workdir ? (base ? resolve(base, r.workdir) : r.workdir) : base;
-    steps.push(...stepsOf(checksIn(r.command, own), r.status === "completed" && typeof r.exit === "number" ? r.exit === 0 : null, typeof r.output === "string" ? r.output : "", cwd));
+    steps.push(...stepsOf(ran, r.exit === 0, typeof part.output === "string" ? part.output : "", cwd));
   }
   return steps;
 }

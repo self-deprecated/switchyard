@@ -15,7 +15,7 @@ import { answersFor } from "../claude/adapter.ts";
 import { Store } from "../claude/store.ts";
 import { describe, promptRefusal } from "../util.ts";
 import { firstAsk, folderOf, gitRoot, group, lastActive } from "../work.ts";
-import { entryDirs, Host, readEntries, ROOT, type Said } from "./host.ts";
+import { entryDirs, Host, readEntries, ROOT, type Entry, type Said } from "./host.ts";
 import { project, type ChatState, type Projection } from "./chat.ts";
 
 const PROVIDER = "copilotcli", NAME = "VS Code";
@@ -25,6 +25,8 @@ const ERROR = 1 << 1, BUSY = 1 << 3, ARCHIVED = 1 << 6;
 const TURNS = 20;
 /** Chats read ahead of being asked for, newest first: beyond them, a session is listed by its summary alone. */
 const AHEAD = 20;
+/** How long the list waits for a window that's silent: one that's well answers in a fraction of it. */
+const GRACE_MS = 1000;
 
 export type Options = {
   policy: Policy; db: string; log: (m: string) => void; now?: () => number; client?: { name: string; version: string };
@@ -35,12 +37,18 @@ export type Options = {
 
 type Session = { id: string; uri: string; host: Host; summary: any; cwd: string; root: string };
 type Chat = { state: ChatState; projection: Projection };
-type Link = { host: Host; sessions: Map<string, any>; chats: Map<string, Chat>; stale: Set<string>; reading: Map<string, Promise<Chat>>; models: CodingModel[]; approvesAll: boolean };
+/** `chats`: null for one the window was asked for and didn't say. `silent`: it's behind with an answer, so nothing waits for it. */
+type Link = { host: Host; silent: boolean; sessions: Map<string, any>; chats: Map<string, Chat | null>; stale: Set<string>; reading: Map<string, Promise<Chat>>; models: CodingModel[]; approvesAll: boolean };
 type Row = { session: Session; chat: Chat | null; item: WorkItem };
 
 const hash = (s: string) => createHash("sha256").update(s).digest("hex");
 const path = (uri: unknown): string | null => { try { return typeof uri === "string" && uri.startsWith("file:") ? fileURLToPath(uri) : null; } catch { return null; } };
 const idOf = (uri: string) => /^ahp-session:\/([A-Za-z0-9._~-]{1,200})$/.exec(uri)?.[1] ?? null;
+/** What `p` gives, or "late" when that takes longer than `ms`. */
+async function within<A>(p: Promise<A>, ms: number): Promise<A | "late"> {
+  let timer: NodeJS.Timeout;
+  try { return await Promise.race([p, new Promise<"late">((r) => { timer = setTimeout(r, ms, "late"); })]); } finally { clearTimeout(timer!); }
+}
 
 /** What a launch sets, by the names VS Code gives them. */
 export const configFor = (runtime: RuntimeMode, plan: boolean, worktree: boolean) => ({
@@ -57,6 +65,9 @@ export class VSCodeAdapter implements Adapter {
   private readonly now: () => number;
   private readonly dirs: string[];
   private readonly links = new Map<string, Link>();
+  /** Windows being connected to, each asked once at a time, and every connection open, theirs too. */
+  private readonly joining = new Map<string, Promise<void>>();
+  private readonly hosts = new Set<Host>();
   private rows = new Map<string, Row>();
   private roots = new Map<string, string>();
   private keys = new Map<string, string>();
@@ -70,6 +81,7 @@ export class VSCodeAdapter implements Adapter {
   private again = false;
   private loaded = false;
   private closed = false;
+  /** Windows that didn't answer when last connected to. */
   private readonly refused = new Set<string>();
 
   constructor(opts: Options) {
@@ -103,28 +115,49 @@ export class VSCodeAdapter implements Adapter {
     })();
     try { await this.refreshing; } finally { this.refreshing = null; }
   }
+  /**
+   * Connects to the windows there's no connection to. One that takes the connection and never answers (hung, suspended, in a
+   * debugger) looks like a slow one, so each joins on its own when it answers. A refresh gives new ones a moment, so that a
+   * window that's well is there at once, and doesn't wait again for one that's still silent. Starting waits for them all, as
+   * long as a request may take: a one-shot `list` has no later one to show what it left out.
+   */
   private async connect() {
     if (!this.opts.policy.vscode) return;
-    await Promise.all(readEntries(this.dirs).filter((e) => !this.links.has(e.instanceId)).map(async (entry) => {
-      let host: Host;
-      try { host = await Host.connect(entry, this.opts.client ?? { name: "switchyard", version: "1" }, this.opts.requestMs); }
-      catch (e) { if (!this.refused.has(entry.instanceId)) { this.refused.add(entry.instanceId); this.opts.log(`vscode: ${describe(e)}`); } return; }
+    const asked = readEntries(this.dirs).filter((e) => !this.links.has(e.instanceId) && !this.joining.has(e.instanceId)).map((entry) => {
+      const id = entry.instanceId, waited = !this.loaded || !this.refused.has(id), join = this.join(entry).finally(() => this.joining.delete(id));
+      this.joining.set(id, join);
+      return waited ? join : null;
+    });
+    const all = Promise.all(asked);
+    await (this.loaded ? within(all, GRACE_MS) : all);
+  }
+  private async join(entry: Entry): Promise<void> {
+    const id = entry.instanceId;
+    let host: Host | null = null;
+    try {
+      host = await Host.connect(entry, this.opts.client ?? { name: "switchyard", version: "1" }, this.opts.requestMs);
       if (this.closed) return host.close();
-      const link: Link = { host, sessions: new Map(), chats: new Map(), stale: new Set(), reading: new Map(), models: [], approvesAll: false };
-      this.agents(link, host.root.agents); this.config(link, host.root.config?.values, true);
-      this.links.set(entry.instanceId, link);
-      host.onEvent = (channel, method, body) => this.event(link, channel, method, body);
-      host.onClose = () => { this.links.delete(entry.instanceId); this.schedule(); };
-      try {
-        let cursor: string | undefined;
-        for (let page = 0; page < 20; page++) {
-          const r = await host.request("listSessions", { channel: ROOT, ...(cursor ? { cursor } : {}) });
-          for (const s of r?.items ?? []) if (typeof s?.resource === "string" && !link.sessions.has(s.resource)) link.sessions.set(s.resource, s);
-          cursor = typeof r?.nextCursor === "string" ? r.nextCursor : undefined;
-          if (!cursor) break;
-        }
-      } catch (e) { host.close(); throw e; }
-    }));
+      const h = host, link: Link = { host: h, silent: false, sessions: new Map(), chats: new Map(), stale: new Set(), reading: new Map(), models: [], approvesAll: false };
+      this.agents(link, h.root.agents); this.config(link, h.root.config?.values, true);
+      this.hosts.add(h);
+      h.onEvent = (channel, method, body) => this.event(link, channel, method, body);
+      h.onClose = () => { this.hosts.delete(h); if (this.links.get(id) === link) { this.links.delete(id); this.schedule(); } };
+      let cursor: string | undefined;
+      for (let page = 0; page < 20; page++) {
+        const r = await h.request("listSessions", { channel: ROOT, ...(cursor ? { cursor } : {}) });
+        for (const s of r?.items ?? []) if (typeof s?.resource === "string" && !link.sessions.has(s.resource)) link.sessions.set(s.resource, s);
+        cursor = typeof r?.nextCursor === "string" ? r.nextCursor : undefined;
+        if (!cursor) break;
+      }
+      // Only now: a window that hasn't said what it has is neither listed in part nor given work.
+      this.links.set(id, link); this.refused.delete(id);
+    } catch (e) {
+      host?.close();
+      if (this.closed || this.refused.has(id)) return;
+      this.refused.add(id); this.opts.log(`vscode: ${describe(e)}`);
+    }
+    // It joined, or what was last known of it goes: the list may have been made without waiting for this.
+    if (this.loaded) this.schedule();
   }
   private agents(link: Link, agents: any) {
     const own = Array.isArray(agents) ? agents.find((a: any) => a?.provider === PROVIDER) : null, seen = new Set<string>();
@@ -149,10 +182,10 @@ export class VSCodeAdapter implements Adapter {
 
   /** A chat as it is now, read again when something in it has changed. */
   private read(link: Link, uri: string): Promise<Chat> {
-    const kept = link.chats.get(uri);
-    if (kept && !link.stale.has(uri)) return Promise.resolve(kept);
-    const going = link.reading.get(uri);
+    // One being read again comes first: what's kept is known to be old, and nothing may be sent by it.
+    const going = link.reading.get(uri), kept = link.chats.get(uri);
     if (going) return going;
+    if (kept && !link.stale.has(uri)) return Promise.resolve(kept);
     const reading = (async () => {
       link.stale.delete(uri);
       const r = await link.host.request("subscribe", { channel: uri, view: { turns: TURNS } });
@@ -160,10 +193,11 @@ export class VSCodeAdapter implements Adapter {
       if (!state || typeof state !== "object") throw new Error("VS Code didn't say what's in that chat");
       const chat = { state, projection: project(state) };
       link.chats.set(uri, chat);
+      if (link.silent) { link.silent = false; this.schedule(); }
       return chat;
     })();
     link.reading.set(uri, reading);
-    void reading.catch(() => { link.stale.add(uri); }).finally(() => link.reading.delete(uri));
+    void reading.catch(() => { link.stale.add(uri); if (!link.chats.has(uri)) link.chats.set(uri, null); }).finally(() => link.reading.delete(uri));
     return reading;
   }
 
@@ -180,6 +214,12 @@ export class VSCodeAdapter implements Adapter {
       const prior = found.get(id);
       if (!prior || (!(prior.summary.status & BUSY) && s.status & BUSY)) found.set(id, { id, uri, host: link.host, summary: s, cwd, root });
     }
+    // A window that closed its connection and is being asked again keeps what was last known of it until it answers or
+    // doesn't. Nothing is sent by that: a send reads the chat first, and there's no connection to read it on.
+    for (const { session: s } of this.rows.values()) {
+      const id = s.host.entry.instanceId;
+      if (!this.links.has(id) && this.joining.has(id) && !this.refused.has(id) && visible(this.opts.policy, s.root)) found.set(s.id, s);
+    }
     return [...found.values()];
   }
   private linkOf(host: Host): Link | null { return this.links.get(host.entry.instanceId) ?? null; }
@@ -187,15 +227,22 @@ export class VSCodeAdapter implements Adapter {
 
   private async build() {
     const sessions = this.sessions().sort((a, b) => (b.summary.status & BUSY) - (a.summary.status & BUSY) || String(b.summary.modifiedAt).localeCompare(String(a.summary.modifiedAt)));
-    const chats = await Promise.all(sessions.map(async (s, i): Promise<Chat | null> => {
-      const link = this.linkOf(s.host), uri = this.chatUri(s.summary);
-      if (!link || !uri) return null;
-      if (i >= AHEAD && !(s.summary.status & BUSY) && !link.chats.has(uri)) return null;
-      try { return await this.read(link, uri); } catch { return link.chats.get(uri) ?? null; }
+    const chats = await Promise.all(sessions.map(async (s, i): Promise<Chat | null | "late"> => {
+      const link = this.linkOf(s.host), uri = this.chatUri(s.summary), before = this.rows.get(s.id);
+      if (!link) return before?.chat ?? null;
+      if (!uri) return null;
+      if (i >= AHEAD && !(s.summary.status & BUSY) && !link.chats.get(uri)) return null;
+      try {
+        const reading = this.read(link, uri), chat = await (this.loaded ? within(reading, link.silent ? 0 : GRACE_MS) : reading);
+        if (chat !== "late") return chat;
+        link.silent = true;
+        // By what was last known, until it answers. A new one waits for that: it may turn out to be empty, and not listed.
+        return link.chats.get(uri) ?? before?.chat ?? (link.chats.has(uri) || before ? null : "late");
+      } catch { return link.chats.get(uri) ?? null; }
     }));
     if (this.closed) return;
     const next = new Map<string, Row>();
-    sessions.forEach((s, i) => { const row = this.row(s, chats[i]!); if (row) next.set(s.id, row); });
+    sessions.forEach((s, i) => { const chat = chats[i]!, row = chat === "late" ? null : this.row(s, chat); if (row) next.set(s.id, row); });
     this.rows = next;
     this.roots.clear();
     for (const root of [...[...next.values()].map((r) => gitRoot(r.session.root)), ...registeredPlaces(this.opts.policy)]) if (root && visible(this.opts.policy, root)) this.roots.set(hash(root).slice(0, 12), root);
@@ -376,8 +423,9 @@ export class VSCodeAdapter implements Adapter {
     if (this.soon) clearTimeout(this.soon);
     for (const w of this.watchers) w.close();
     await Promise.allSettled([...this.writes]);
-    for (const l of [...this.links.values()]) l.host.close();
+    for (const h of [...this.hosts]) h.close();
     await this.refreshing?.catch(() => {});
+    await Promise.all(this.joining.values());
     this.listeners.clear(); this.loaded = false;
     this.store.close();
   }

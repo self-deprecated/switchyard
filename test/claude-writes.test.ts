@@ -8,7 +8,8 @@ import { createHash } from "node:crypto";
 import { ClaudeAdapter, permissionMode, resumeMode, sessionForKey } from "../src/claude/adapter.ts";
 import type { Action, LaunchProfile } from "../src/contract.ts";
 import { harness, until } from "./fixtures/claude/helpers.ts";
-import { assertPrivate, NODE, SLOW } from "./fixtures/platform.ts";
+import { answered, leaveBehind, NEVER_MS, unknown } from "./fixtures/ending.ts";
+import { assertPrivate, NODE, SLOW, WINDOWS } from "./fixtures/platform.ts";
 
 const profile: LaunchProfile = { name: "Normal", runtimeMode: "approval-required", workspace: "root", interactionMode: "default" };
 function env(t: Parameters<typeof harness>[0], key: string, value: string) {
@@ -88,6 +89,39 @@ test("no echo and no new user record returns durable unknown, even after restart
   const first = await h.adapter.execute(action, "unknown"); assert.equal(first.ok, false); if (!first.ok) assert.equal(first.unknown, true);
   await h.adapter.close(); const next = h.reopen(); await next.start(); assert.deepEqual(await next.execute(action, "unknown"), first);
   assert.equal(calls(h.config).length, 1);
+});
+
+test("a record written while this process was frozen past the deadline still counts", async (t) => {
+  env(t, "FAKE_CLAUDE_BEFORE_ACCEPT_MS", "200");
+  const h = harness(t), f = h.completed(); await h.adapter.start();
+  const nap = (ms: number) => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); };
+  // Frozen from when Claude runs until its record is there and the deadline is past.
+  const timer = setInterval(() => {
+    if (!existsSync(join(h.config, "calls.jsonl"))) return;
+    clearInterval(timer);
+    for (let n = 0; n < 500 && !readFileSync(f.path, "utf8").includes("While frozen"); n++) nap(20);
+    nap(h.options.acceptanceTimeoutMs + 100);
+  }, 5);
+  t.after(() => clearInterval(timer));
+  assert.deepEqual(await h.adapter.execute({ kind: "follow_up", itemId: f.id, message: "While frozen" }, "frozen"), { ok: true });
+});
+
+test("a Claude that ends without taking the message is answered then, not at the deadline, and never sent again", async (t) => {
+  const h = harness(t, { acceptanceTimeoutMs: NEVER_MS }), f = h.completed(), ran = join(h.root, "ran"), script = join(h.root, "out.cjs");
+  writeFileSync(script, `require("node:fs").appendFileSync(${JSON.stringify(ran)}, "x"); console.error("Not logged in"); process.exit(1);`);
+  await h.adapter.start(); h.options.claudeCommand = [NODE, script];
+  const action: Action = { kind: "follow_up", itemId: f.id, message: "Anyone there?" };
+  const first = await answered(h.adapter.execute(action, "ended")); unknown(first);
+  assert.deepEqual(await h.adapter.execute(action, "ended"), first);
+  assert.equal(readFileSync(ran, "utf8"), "x");
+});
+
+test("a record written after Claude's own process ended, by one it left behind, still counts", { skip: WINDOWS && "Windows can't say what a process left behind" }, async (t) => {
+  const h = harness(t, { acceptanceTimeoutMs: NEVER_MS }), f = h.completed(), script = join(h.root, "late.cjs");
+  writeFileSync(script, `require("node:readline").createInterface({ input: process.stdin }).once("line", (l) => { const m = JSON.parse(l);
+    ${leaveBehind(JSON.stringify(f.path), `JSON.stringify({ type: "user", sessionId: m.session_id, uuid: m.uuid, message: m.message }) + "\\n"`)} process.exit(0); });`);
+  await h.adapter.start(); h.options.claudeCommand = [NODE, script];
+  assert.deepEqual(await answered(h.adapter.execute({ kind: "follow_up", itemId: f.id, message: "Late but taken" }, "late")), { ok: true });
 });
 
 test("a reused key with changed words is rejected before any spawn", async (t) => {

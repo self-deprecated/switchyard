@@ -7,6 +7,8 @@ import { databasePath } from "../paths.ts";
 /** What Driver keeps for a Claude session itself, since Claude has no such state. */
 export type OverlayKind = "settle" | "snooze" | "archive" | "unsettle" | "unsnooze";
 export type Overlay = { settledAt: string | null; snoozedAt: string | null; snoozedUntil: string | null; archived: number };
+/** A session nothing was kept for. */
+export const NO_OVERLAY: Overlay = { settledAt: null, snoozedAt: null, snoozedUntil: null, archived: 0 };
 export type Operation = { hash: string; receipt: string | null };
 export type Run = { sessionId: string; pid: number | null; procStart: string | null };
 
@@ -24,7 +26,11 @@ export class Store {
       CREATE TABLE IF NOT EXISTS claude_started (sessionId TEXT PRIMARY KEY);`);
   }
   overlay(id: string): Overlay {
-    return (this.db.prepare("SELECT * FROM claude_overlay WHERE sessionId=?").get(id) as Overlay | undefined) ?? { settledAt: null, snoozedAt: null, snoozedUntil: null, archived: 0 };
+    return (this.db.prepare("SELECT * FROM claude_overlay WHERE sessionId=?").get(id) as Overlay | undefined) ?? { ...NO_OVERLAY };
+  }
+  /** Every session's at once, for a pass over them all. */
+  overlays(): Map<string, Overlay> {
+    return new Map((this.db.prepare("SELECT * FROM claude_overlay").all() as (Overlay & { sessionId: string })[]).map((o) => [o.sessionId, o]));
   }
   operation(key: string): Operation | undefined { return this.db.prepare("SELECT hash, receipt FROM claude_operations WHERE key=?").get(key) as Operation | undefined; }
   /** Every operation's key: what an adapter's own sends were made from (Codex's message ids). */
@@ -71,5 +77,7 @@ export class Store {
     if (kind === "unsettle") this.db.prepare("UPDATE claude_overlay SET settledAt=NULL WHERE sessionId=?").run(id);
     if (kind === "unsnooze") this.db.prepare("UPDATE claude_overlay SET snoozedAt=NULL,snoozedUntil=NULL WHERE sessionId=?").run(id);
   }
+  /** Differs once anything is written here, by this process or another. */
+  version(): string { return JSON.stringify([this.db.prepare("PRAGMA data_version").get(), this.db.prepare("SELECT total_changes()").get()]); }
   close() { this.db.close(); }
 }

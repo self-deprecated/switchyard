@@ -3,6 +3,7 @@ import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { mkdirSync, mkdtempSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
+import type { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -198,6 +199,107 @@ test("a session settled here comes back with its next reply; an archived one doe
   await until("it to be open again", async () => (await h.adapter.list())[0]?.settled === false);
   assert.deepEqual(await h.adapter.execute({ kind: "archive", itemId: "s1" }, "k2"), { ok: true });
   assert.deepEqual(await h.adapter.list(), []);
+});
+
+/**
+ * Several windows, each its own stand-in host with one session, `s0`, `s1`… A `hung` one takes connections and requests and
+ * answers none until `wake`, as a suspended one does. Requests may take a minute, so nothing here passes by one timing out.
+ */
+async function windows(t: TestContext, count: number, over: { requestMs?: number } = {}) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "vscode-windows-"))), cwd = join(root, "project"), dir = join(root, "entries");
+  mkdirSync(join(cwd, ".git"), { recursive: true }); mkdirSync(dir);
+  const all = await Promise.all(Array.from({ length: count }, async (_, n) => {
+    const held: (() => void)[] = [], sockets = new Set<Socket>(), http = createServer(), wss = new WebSocketServer({ noServer: true });
+    const w = { hung: false, diesListing: false, delay: 0, connections: 0, asked: [] as string[], sent: [] as any[], title: `Window ${n}`, turns: [turn("1", "Go", `Said ${n}`, 0)] as any[], activeTurn: undefined as any,
+      open: () => writeFileSync(join(dir, `${identity(entry)}.json`), JSON.stringify(entry)), drop: () => { for (const s of sockets) s.destroy(); },
+      wake: () => { w.hung = false; for (const go of held.splice(0)) go(); },
+      say: (method: string, params: object) => { for (const c of wss.clients) c.send(JSON.stringify({ jsonrpc: "2.0", method, params })); },
+      rename: (title: string) => { w.title = title; w.say("root/sessionSummaryChanged", { channel: "ahp-root://", session: `ahp-session:/s${n}`, changes: { title } }); },
+      changed: () => w.say("action", { channel: `ahp-chat:/c${n}`, action: { type: "chat/turnComplete" }, serverSeq: 2 }) };
+    const answer = (go: () => void) => { if (w.hung) held.push(go); else if (w.delay) setTimeout(go, w.delay); else go(); };
+    http.on("connection", (s) => { w.connections++; sockets.add(s); s.on("error", () => {}); s.on("close", () => sockets.delete(s)); });
+    http.on("upgrade", (req, socket, head) => answer(() => wss.handleUpgrade(req, socket, head, (ws) => ws.on("message", (d) => {
+      const m = JSON.parse(String(d));
+      if (m.method === "dispatchAction") { w.sent.push(m.params.action); return; }
+      w.asked.push(m.method);
+      if (m.method === "listSessions" && w.diesListing) return ws.terminate();
+      answer(() => ws.send(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: m.method === "initialize" ? { snapshots: [{ resource: "ahp-root://", state: { agents: [{ provider: "copilotcli", models: [{ id: "m1", name: "One" }] }] } }] }
+        : m.method === "listSessions" ? { items: [{ resource: `ahp-session:/s${n}`, provider: "copilotcli", title: w.title, status: 1, createdAt: at(0), modifiedAt: at(5), workingDirectories: [pathToFileURL(cwd).href], defaultChat: `ahp-chat:/c${n}` }] }
+        : { snapshot: { state: { turns: w.turns, activeTurn: w.activeTurn } } } })));
+    }))));
+    await new Promise<void>((r) => http.listen(0, "127.0.0.1", r));
+    const entry = { schemaVersion: 2, type: "editor", pid: process.pid, instanceId: `i${n}`, connectionToken: "secret", endpoint: { type: "tcp", host: "127.0.0.1", port: (http.address() as any).port } } as const;
+    return Object.assign(w, { end: () => { w.drop(); http.close(); } });
+  }));
+  const policy: Policy = { brain: "wss://brain.invalid/connector", projects: [cwd], registeredProjects: [cwd], actions: ["follow_up", "settle", "snooze", "archive", "start_work"], maxRuntimeMode: "full-access",
+    claude: false, t3: false, codex: false, opencode: false, pi: false, vscode: true, steer: true, answer: true, limits: {}, worktreeBase: "HEAD" };
+  const adapter = new VSCodeAdapter({ policy, db: join(root, "vscode.db"), dirs: [dir], log: () => {}, requestMs: over.requestMs ?? 60_000, settleMs: 5, rescanMs: 20 });
+  t.after(async () => { for (const w of all) w.end(); await adapter.close(); removeDir(root); });
+  return { adapter, all, titles: async () => (await adapter.list()).map((i) => i.title).sort() };
+}
+const count = (asked: string[], method: string) => asked.filter((m) => m === method).length;
+
+test("a window that takes the connection and never answers holds up no other, is asked once, and joins when it answers", async (t) => {
+  const { adapter, all: [a, b, stuck], titles } = await windows(t, 3);
+  a!.open(); b!.open();
+  await adapter.start();
+  stuck!.hung = true; stuck!.open();
+  await until("it to be connected to", () => stuck!.connections === 1);
+  for (const title of ["First", "Second", "Third"]) { a!.rename(title); await until(title, async () => (await titles()).includes(title)); }
+  assert.deepEqual(await titles(), ["Third", "Window 1"]);
+  assert.equal(stuck!.connections, 1, "nothing piles up at the silent one");
+  assert.equal(a!.connections, 1); assert.equal(count(a!.asked, "listSessions"), 1);
+  stuck!.wake();
+  await until("it to join", async () => (await titles()).length === 3);
+  assert.equal(stuck!.connections, 1);
+});
+
+test("a window that goes silent later keeps what was last known, holds up no other, and is sent nothing by it", async (t) => {
+  const { adapter, all: [a, stuck], titles } = await windows(t, 2);
+  a!.open(); stuck!.open();
+  await adapter.start();
+  assert.equal(count(stuck!.asked, "subscribe"), 1);
+  // It says its chat changed, and nothing after that: what's known of the chat is old.
+  stuck!.hung = true; stuck!.changed();
+  await until("the chat to be asked for", () => count(stuck!.asked, "subscribe") === 2);
+  for (const title of ["First", "Second", "Third"]) { a!.rename(title); await until(title, async () => (await titles()).includes(title)); }
+  assert.deepEqual(await titles(), ["Third", "Window 1"]);
+  const send = adapter.execute({ kind: "follow_up", itemId: "s1", message: "Go on" }, "k1");
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(count(stuck!.asked, "subscribe"), 2, "one request at a time, whoever asks");
+  assert.equal(stuck!.sent.length, 0);
+  stuck!.activeTurn = { id: "2", startedAt: at(20), message: user("Go"), responseParts: [{ kind: "toolCall", toolCall: { status: "pending-confirmation", toolCallId: "t1", intention: "Push" } }] };
+  stuck!.wake();
+  assert.deepEqual(await send, { ok: false, error: "It's waiting for your permission in VS Code. Answer it there." });
+  assert.equal(stuck!.sent.length, 0);
+  await until("the permission to be shown", async () => (await adapter.list()).find((i) => i.id === "s1")?.questionKind === "approval");
+});
+
+test("starting waits for a slow window, and one that dies while it's read takes no other with it", async (t) => {
+  const { adapter, all: [a, slow, dies], titles } = await windows(t, 3);
+  slow!.delay = 400; dies!.diesListing = true;
+  for (const w of [a, slow, dies]) w!.open();
+  await adapter.start();
+  assert.deepEqual(await titles(), ["Window 0", "Window 1"]);
+  dies!.diesListing = false;
+  await until("it to join", async () => (await titles()).length === 3);
+});
+
+test("a window whose connection drops keeps its sessions listed while it's asked again, and loses them when it doesn't answer", async (t) => {
+  const { adapter, all: [a, b], titles } = await windows(t, 2, { requestMs: 1800 * SLOW });
+  a!.open(); b!.open();
+  await adapter.start();
+  const gone: string[] = [];
+  adapter.watch((ids) => { gone.push(...ids.filter((id) => id === "s1")); });
+  b!.hung = true; b!.drop();
+  await until("it to be asked again", () => b!.connections === 2);
+  // Past the moment a refresh waits: the list is made without its answer.
+  a!.rename("Renamed");
+  await until("the other's change", async () => (await titles()).includes("Renamed"));
+  assert.deepEqual(await titles(), ["Renamed", "Window 1"]); assert.deepEqual(gone, []);
+  assert.deepEqual(await adapter.execute({ kind: "follow_up", itemId: "s1", message: "x" }, "k1"), { ok: false, error: "VS Code said: That session's VS Code window is closed." });
+  await until("it to be given up", async () => (await titles()).length === 1);
+  assert.equal(b!.sent.length, 0);
 });
 
 test("Copilot CLI's reader leaves VS Code's sessions to VS Code's own adapter, and has them where that's off", (t) => {

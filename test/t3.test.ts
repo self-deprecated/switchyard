@@ -6,9 +6,10 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { AddressInfo } from "node:net";
+import { DatabaseSync } from "node:sqlite";
 import type { TestContext } from "node:test";
 import { WebSocketServer, type WebSocket } from "ws";
-import { answersFor, folderOf, HISTORY_PAGES, instanceOn, mapStatus, newThreadModel, offeredModels, outputVerdict, runItems, providerLabel, snoozedUntil, t3Home, t3Origin, T3Adapter, titleFrom, toCommand, toLaunch, toWorkItem, type ShellThread, type T3Config, type T3Provider, type T3Settings } from "../src/t3/adapter.ts";
+import { answersFor, folderOf, HISTORY_PAGES, instanceOn, mapStatus, newThreadModel, offeredModels, outputVerdict, pastReplies, runItems, providerLabel, snoozedUntil, t3Home, t3Origin, t3Starting, T3Adapter, titleFrom, toCommand, toLaunch, toWorkItem, type ShellThread, type T3Config, type T3Provider, type T3Settings } from "../src/t3/adapter.ts";
 import { CONNECTOR_SCOPES, issueSession, revokeSession } from "../src/t3/auth.ts";
 import { resolveCommand } from "../src/command.ts";
 import { Local } from "../src/local.ts";
@@ -77,7 +78,7 @@ test("a follow-up answers a question with the option it names, or else in its ow
  * whole-thread snapshot (`/api/orchestration/threads/<id>`) with a projection, or a status to fail with; `onHttp` answers
  * any other GET it returns something for (a thread's bounded window or a page of its history).
  */
-async function fakeT3(handlers: { onRequest: (frame: any, ws: WebSocket) => void; tokens?: Set<string>; threads?: (id: string) => object | number; onHttp?: (url: URL, headers: Record<string, unknown>) => object | null }) {
+async function fakeT3(handlers: { onRequest: (frame: any, ws: WebSocket) => void; tokens?: Set<string>; threads?: (id: string) => object | number; onHttp?: (url: URL, headers: Record<string, unknown>) => object | null; ready?: () => boolean }) {
   const tokens = handlers.tokens ?? new Set(["good"]);
   const frames: any[] = [];
   const sockets: WebSocket[] = [];
@@ -90,6 +91,7 @@ async function fakeT3(handlers: { onRequest: (frame: any, ws: WebSocket) => void
       return res.end(JSON.stringify(got));
     }
     if (req.url === "/api/auth/websocket-ticket" && req.method === "POST") {
+      if (handlers.ready?.() === false) return res.writeHead(503).end();
       res.writeHead(authorized ? 200 : 401, { "content-type": "application/json" });
       return res.end(JSON.stringify(authorized ? { ticket: "tk" } : { error: "no" }));
     }
@@ -402,6 +404,33 @@ test("T3Adapter: a run longer than the projection's window still has the replies
     await adapter.close();
     t3.close();
   }
+});
+
+test("a long thread's past replies are found reading each message a few times, however many runs it has", () => {
+  let reads = 0;
+  const said = (id: string, runId: string | null, role: string, text: string, over: object = {}) =>
+    ({ id, get runId() { reads++; return runId; }, role, text, streaming: false, ...over });
+  const at = (n: number) => new Date(Date.parse("2026-11-18T09:00:00Z") + n * 60_000).toISOString();
+  const runs = Array.from({ length: 300 }, (_, n) => ({ id: `r${n}`, ordinal: n + 1, status: "completed", completedAt: at(n), userMessageId: `u${n}` as string | undefined }));
+  const messages: any[] = runs.flatMap((r, n) => [said(`u${n}`, r.id, "user", `Ask ${n}`), said(`n${n}`, r.id, "assistant", "Looking."), said(`a${n}`, r.id, "assistant", `Done ${n}`), said(`e${n}`, r.id, "assistant", " ")]);
+  // Started by a message filed under no run; by the agent's own note; by one that isn't there, so its first user message.
+  messages[4] = said("u1", null, "user", "Steered in");
+  messages[8] = said("u2", "r2", "user", "A task finished", { createdBy: "agent" });
+  runs[3].userMessageId = "gone";
+  runs[4].userMessageId = undefined;
+  runs[5].status = "rolled_back";
+  runs[6].status = "running";
+  const got = pastReplies({ runs, messages });
+  assert.ok(reads <= messages.length * 4, `${reads} reads of ${messages.length} messages`);
+  assert.equal(got.length, 298);
+  assert.deepEqual(got[0], { runId: "r299", messageId: "a299", at: at(299), text: "Done 299", prompt: "Ask 299" });
+  assert.deepEqual(got.slice(-5), [
+    { runId: "r4", messageId: "a4", at: at(4), text: "Done 4", prompt: "Ask 4" },
+    { runId: "r3", messageId: "a3", at: at(3), text: "Done 3", prompt: "Ask 3" },
+    { runId: "r2", messageId: "a2", at: at(2), byAgent: true, text: "Done 2", prompt: null },
+    { runId: "r1", messageId: "a1", at: at(1), text: "Done 1", prompt: "Steered in" },
+    { runId: "r0", messageId: "a0", at: at(0), text: "Done 0", prompt: "Ask 0" },
+  ]);
 });
 
 test("T3Adapter: whole reads at once share one renewed session, and a long thread's replies are cut to what the link carries", async () => {
@@ -1521,6 +1550,8 @@ test("receipts: a report carries its run's checks, from command_execution exits 
     await adapter.start();
     assert.deepEqual(await adapter.report("t1", "setup"), { text: "All done!", question: null });
     assert.deepEqual(fetched, [], "checking a reply never fetches individual commands or their output");
+    assert.deepEqual(await adapter.report("t1", "read"), { text: "All done!", progress: null, question: null });
+    assert.deepEqual(fetched, [], "nor does a one-shot read, which gives no checks");
     const report = await adapter.report("t1");
     assert.equal(report.text, "All done!");
     const edited = { edited: true as const };
@@ -1820,6 +1851,47 @@ test("receipts: a check that failed after a cd is a failure only when its output
     projection.messages[0] = { id: "m3", role: "assistant", runId: "r3", text: "Built.", streaming: false };
     projection.turnItems = [item(0, { type: "user_message", status: "completed", exitCode: undefined, runId: "r0" }), item(3, { input: "cd web && npm run build", runId: "r3" })];
     assert.deepEqual((await adapter.report("t1")).checks, { build: { ok: false, runs: 1, failed: 1, label: "npm build" } }, "was unknown");
+  } finally { await adapter.close(); t3.close(); }
+});
+
+test("receipts: a run's checks are read eight at a time, kept in its order; one that fails is read again alone, and a dropped connection ends the report", async () => {
+  // Each counts once its output is read (its status alone tells no exit). The label tells which came last.
+  const cmd = (ordinal: number, runId: string) => ({ id: `${runId}-${ordinal}`, runId, ordinal, type: "command_execution", input: `${ordinal % 2 ? "npm" : "pnpm"} test`, status: "completed" });
+  const of = (runId: string, n: number) => ({
+    runs: [{ id: runId, ordinal: 2, status: "completed", completedAt: "2026-11-16T09:00:00Z" }], messages: [{ id: "m", role: "assistant", runId, text: "Done.", streaming: false }],
+    turnItems: [{ id: "u", runId: "r0", ordinal: 0, type: "user_message" }, ...Array.from({ length: n }, (_, k) => cmd(k + 1, runId))],
+  });
+  let projection = of("r1", 20), asked: string[] = [], waiting: (() => void)[] = [], most = 0, broken = "r1-3", silent = false;
+  const t3 = await fakeT3({ onRequest: (f, ws) => {
+    if (f.tag === "orchestration.subscribeShell") ws.send(JSON.stringify({ _tag: "Chunk", requestId: f.id, values: [{ kind: "snapshot", snapshot: { projects: [{ id: "p1", title: "api", workspaceRoot: "/work/api" }], threads: [thread("t1")] } }] }));
+    if (f.tag === "orchestration.getThreadProjection") exit(ws, f.id, projection);
+    if (f.tag !== "orchestration.getTurnItem") return;
+    const id = f.payload.itemId;
+    asked.push(id);
+    if (silent && Number(id.split("-")[1]) > 8) return void setTimeout(() => ws.terminate(), 20);
+    waiting.push(() => (id === broken ? fail(ws, f.id, "couldn't load it") : exit(ws, f.id, { item: { output: `ℹ tests 1\nℹ fail ${id === "r1-20" ? 1 : 0}\n` } })));
+    most = Math.max(most, waiting.length);
+    // Answered together, newest first, once nothing more is asked.
+    if (waiting.length === 1) setTimeout(() => { for (const answer of waiting.splice(0).reverse()) answer(); }, 20);
+  } });
+  const adapter = new T3Adapter({ baseUrl: t3.base, cli: ["t3"], label: "test", log: () => {}, auth: { issue: async () => ({ token: "good", sessionId: "s", expiresAt: new Date(Date.now() + 86400000).toISOString() }), revoke: async () => {} } });
+  try {
+    await adapter.start();
+    const first = await adapter.report("t1");
+    assert.equal(most, 8);
+    assert.deepEqual(asked, projection.turnItems.slice(1).map((i) => i.id), "each once, in the run's order");
+    assert.deepEqual(first.checks?.tests, { ok: false, runs: 19, failed: 1, label: "pnpm test" }, "the last one failed; the one not read isn't counted");
+    asked = []; broken = "";
+    assert.deepEqual((await adapter.report("t1")).checks?.tests, { ok: false, runs: 20, failed: 1, label: "pnpm test" });
+    assert.deepEqual(asked, ["r1-3"], "only what wasn't read is asked for again");
+
+    projection = of("r2", 10); asked = []; silent = true;
+    await assert.rejects(adapter.report("t1"), /T3 is not connected/);
+    asked = []; silent = false;
+    while (!adapter.connected()) await new Promise((r) => setTimeout(r, 20));
+    // All ten pass, the first beside r1's `pnpm test` still failing, so it isn't counted.
+    assert.deepEqual((await adapter.report("t1")).checks?.tests, { ok: true, runs: 9, failed: 0, label: "pnpm test" });
+    assert.deepEqual(asked, ["r2-9", "r2-10"], "what was read before the drop is kept");
   } finally { await adapter.close(); t3.close(); }
 });
 
@@ -2154,6 +2226,347 @@ test("T3 resolves visibility by project and still follows running subagents and 
   await adapter.close();
 });
 
+/** A port on this computer with nothing listening. */
+async function closedPort() {
+  const http = createServer();
+  await new Promise<void>((r) => http.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(http.address() as AddressInfo).port}`;
+  await new Promise((r) => http.close(r));
+  return base;
+}
+
+/** T3's folder as a server leaves it: its lock there, held by nobody (`hold` takes it as a starting server does). */
+function t3Folder(t: TestContext) {
+  const home = mkdtempSync(join(tmpdir(), "t3-folder-"));
+  mkdirSync(join(home, "userdata"));
+  const lock = join(home, "userdata", "server-owner.sqlite");
+  writeFileSync(lock, "");
+  const held: DatabaseSync[] = [];
+  const release = () => { for (const db of held.splice(0)) db.close(); };
+  t.after(() => { release(); removeDir(home); });
+  return { home, lock, release, hold: () => { const db = new DatabaseSync(lock); db.exec("BEGIN EXCLUSIVE"); held.push(db); } };
+}
+/** An `auth` that counts, and an adapter for one request. */
+function oneRequest(baseUrl: string, t3Home: string, onceMs: number) {
+  const issued: string[] = [], revoked: string[] = [];
+  const auth = {
+    issue: async () => { const sessionId = `s${issued.length + 1}`; issued.push(sessionId); return { token: "good", sessionId, expiresAt: new Date(Date.now() + 86_400_000).toISOString() }; },
+    revoke: async (id: string) => { revoked.push(id); },
+  };
+  return { issued, revoked, auth, adapter: new T3Adapter({ baseUrl, t3Home, cli: ["t3"], label: "test", log: () => {}, auth, onceMs }) };
+}
+const shell = (ws: WebSocket, id: number, threads: ShellThread[]) =>
+  ws.send(JSON.stringify({ _tag: "Chunk", requestId: id, values: [{ kind: "snapshot", snapshot: { projects: [{ id: "p1", title: "nix" }], threads } }] }));
+
+test("T3 is starting while it holds its lock and hasn't said where it listens", (t) => {
+  const { home, lock, hold, release } = t3Folder(t);
+  const runtime = (pid: number) => writeFileSync(join(home, "userdata", "server-runtime.json"), JSON.stringify({ version: 1, pid, port: 3774, origin: "http://127.0.0.1:3774" }));
+  assert.equal(t3Starting(home), false, "closed");
+  hold();
+  assert.equal(t3Starting(home), true);
+  runtime(spawnSync(NODE, ["-e", ""]).pid);
+  assert.equal(t3Starting(home), true, "the file is one a crashed server left");
+  runtime(process.pid);
+  assert.equal(t3Starting(home), null, "up");
+  release();
+  writeFileSync(join(home, "userdata", "server-runtime.json"), "");
+  assert.equal(t3Starting(home), false, "the lock goes with its server");
+  writeFileSync(lock, "not a database, and longer than SQLite's own header is, so that it's read as one and refused as such: 100 bytes");
+  assert.equal(t3Starting(home), null);
+  assert.equal(t3Starting(join(home, "none")), null, "a T3 from before the lock, or none");
+});
+
+test("T3Adapter: one request to a closed T3 fails within a moment; to one that's starting, dropping or not ready, it gets its threads", { timeout: 20000 }, async (t) => {
+  await t.test("closed", async (t) => {
+    const { home } = t3Folder(t);
+    const { adapter, issued, revoked } = oneRequest(await closedPort(), home, 60_000);
+    const began = Date.now();
+    await assert.rejects(adapter.start());
+    assert.ok(Date.now() - began < 10_000, "not the whole limit");
+    await adapter.close();
+    assert.deepEqual([issued, revoked], [["s1"], ["s1"]]);
+  });
+  await t.test("starting: it listens only after longer than a closed T3 is given", async (t) => {
+    const { home, hold } = t3Folder(t);
+    hold();
+    const t3 = await fakeT3({ onRequest: (f, ws) => { if (f.tag === "orchestration.subscribeShell") shell(ws, f.id, [thread("a")]); } });
+    t.after(() => t3.close());
+    // Refused here rather than by its port, which another program could take before T3 listens on it.
+    const real = globalThis.fetch, up = Date.now() + 1600;
+    let refused = 0;
+    t.mock.method(globalThis, "fetch", async (...a: Parameters<typeof fetch>) => {
+      if (Date.now() >= up) return real(...a);
+      refused++;
+      throw Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error("refused"), { code: "ECONNREFUSED" }) });
+    });
+    const { adapter, issued, revoked } = oneRequest(t3.base, home, 60_000);
+    await adapter.start();
+    assert.ok(refused > 1);
+    assert.deepEqual((await adapter.list()).map((i) => i.id), ["a"]);
+    await adapter.close();
+    assert.deepEqual([issued, revoked], [["s1"], ["s1"]]);
+  });
+  await t.test("starting, but never up: the limit ends it", async (t) => {
+    const { home, hold } = t3Folder(t);
+    hold();
+    const { adapter, revoked } = oneRequest(await closedPort(), home, 300);
+    await assert.rejects(adapter.start());
+    await adapter.close();
+    assert.deepEqual(revoked, ["s1"]);
+  });
+  await t.test("503, then drops, then up: one session, and a send goes once", async (t) => {
+    const { home } = t3Folder(t);
+    let tickets = 0, shells = 0;
+    const sent: unknown[] = [];
+    const t3 = await fakeT3({
+      ready: () => ++tickets > 2,
+      onRequest: (f, ws) => {
+        if (f.tag === "orchestration.subscribeShell") { if (++shells > 2) shell(ws, f.id, [thread("a")]); else ws.terminate(); }
+        if (f.tag === "orchestration.dispatchCommand") { sent.push(f.payload); ws.terminate(); }
+      },
+    });
+    t.after(() => t3.close());
+    const { adapter, issued, revoked } = oneRequest(t3.base, home, 60_000);
+    await adapter.start();
+    const r = await adapter.execute({ kind: "follow_up", itemId: "a", message: "hi" }, "k");
+    assert.equal(!r.ok && r.unknown, true);
+    await new Promise((r) => setTimeout(r, 600));
+    assert.equal(shells, 3, "once it has its threads it never connects again");
+    assert.equal(sent.length, 1);
+    await adapter.close();
+    assert.deepEqual([issued, revoked], [["s1"], ["s1"]]);
+  });
+  await t.test("its CLI fails while it starts, as T3 upgrades its database", async (t) => {
+    const { home, hold } = t3Folder(t);
+    hold();
+    const t3 = await fakeT3({ onRequest: (f, ws) => { if (f.tag === "orchestration.subscribeShell") shell(ws, f.id, [thread("a")]); } });
+    t.after(() => t3.close());
+    let runs = 0;
+    const { auth } = oneRequest(t3.base, home, 60_000);
+    const failing = (code: number | string) => new T3Adapter({ baseUrl: t3.base, t3Home: home, cli: ["t3"], label: "test", log: () => {}, onceMs: 60_000,
+      auth: { ...auth, issue: async () => { if (++runs === 1) throw Object.assign(new Error("failed"), { code }); return auth.issue(); } } });
+    const busy = failing(1);
+    await busy.start();
+    assert.equal(runs, 2);
+    await busy.close();
+    runs = 0;
+    const missing = failing("ENOENT");
+    await assert.rejects(missing.start());
+    assert.equal(runs, 1, "no CLI: starting or not, there's nothing to wait for");
+    await missing.close();
+  });
+});
+
+test("a long message still arriving isn't silence: the socket and one request's limit both wait for it", async (t) => {
+  /** The start of one WebSocket text message of `size` bytes, and its rest. */
+  const split = (text: string, at: number) => {
+    const body = Buffer.from(text), head = Buffer.alloc(10);
+    head[0] = 0x81; head[1] = 127; head.writeBigUInt64BE(BigInt(body.length), 2);
+    return [Buffer.concat([head, body.subarray(0, at)]), body.subarray(at)] as const;
+  };
+  const raw = (ws: WebSocket) => (ws as unknown as { _socket: import("node:net").Socket })._socket;
+
+  await t.test("one request", async (t) => {
+    const { home } = t3Folder(t);
+    const t3 = await fakeT3({ onRequest: (f, ws) => {
+      if (f.tag !== "orchestration.subscribeShell") return;
+      const [first, rest] = split(JSON.stringify({ _tag: "Chunk", requestId: f.id, values: [{ kind: "snapshot", snapshot: { projects: [{ id: "p1", title: "nix" }], threads: [thread("a", { title: "x".repeat(3_000_000) })] } }] }), 1_500_000);
+      raw(ws).write(first);
+      setTimeout(() => raw(ws).write(rest), 1000);
+    } });
+    t.after(() => t3.close());
+    const { adapter } = oneRequest(t3.base, home, 700);
+    await adapter.start();
+    assert.equal((await adapter.list()).length, 1);
+    await adapter.close();
+  });
+
+  await t.test("the socket", async (t) => {
+    const sockets: { ws: WebSocket; id: number }[] = [];
+    const t3 = await fakeT3({ onRequest: (f, ws) => { sockets.push({ ws, id: f.id }); } });
+    t.after(() => t3.close());
+    t.mock.timers.enable({ apis: ["setInterval", "Date"] });
+    const until = async (check: () => boolean) => { for (let n = 0; n < 500 && !check(); n++) await new Promise((r) => setTimeout(r, 5)); assert.ok(check()); };
+    const slow = await RpcClient.connect(t3.base, "good"), silent = await RpcClient.connect(t3.base, "good");
+    const got: unknown[] = [], ended: string[] = [];
+    slow.stream("s", {}, (v) => got.push(v), (e) => ended.push(`slow: ${e?.message}`));
+    await until(() => sockets.length === 1);
+    silent.stream("s", {}, () => {}, (e) => ended.push(`silent: ${e?.message}`));
+    await until(() => sockets.length === 2);
+    const { ws, id } = sockets[0]!;
+    let [now, rest] = split(JSON.stringify({ _tag: "Chunk", requestId: id, values: ["x".repeat(8000)] }), 1000) as [Buffer, Buffer];
+    // Neither server answers a ping: fakeT3 answers nothing by itself.
+    for (let tick = 0; tick < 7; tick++) {
+      const before = slow.received;
+      raw(ws).write(now);
+      await until(() => slow.received > before);
+      t.mock.timers.tick(10_000);
+      now = rest.subarray(0, 1000); rest = rest.subarray(1000);
+    }
+    assert.deepEqual(ended, ["silent: T3 stopped responding"], "70 s: the silent one is dead, the slow one isn't");
+    raw(ws).write(Buffer.concat([now, rest]));
+    await until(() => got.length === 1);
+    slow.close();
+  });
+});
+
+test("T3Adapter: for one request, a failure that stays ends start, revokes the session and can't send", { timeout: 20000 }, async (t) => {
+  const cases: { name: string; tokens?: Set<string>; tries: number; onRequest: (f: any, ws: WebSocket) => void }[] = [
+    { name: "dropped before the snapshot", tries: 2, onRequest: (_f, ws) => ws.terminate() },
+    { name: "the shell refused", tries: 2, onRequest: (f, ws) => fail(ws, f.id, "not allowed") },
+    { name: "open but silent", tries: 1, onRequest: () => {} },
+    // Its CLI is another T3's: the session it issued there is still revoked.
+    { name: "session refused", tokens: new Set(["other"]), tries: 0, onRequest: () => {} },
+  ];
+  for (const c of cases) await t.test(c.name, async (t) => {
+    const t3 = await fakeT3(c);
+    const { adapter, issued, revoked } = oneRequest(t3.base, t3Folder(t).home, 700);
+    try {
+      await assert.rejects(adapter.start());
+      const tried = t3.sockets.length;
+      assert.ok(c.tries === 2 ? tried >= 2 : tried === c.tries, `${tried} connections`);
+      await assert.rejects(adapter.list(), "a list doesn't wait for a T3 that was given up on");
+      // Threads that come after it gave up change nothing, and nothing can be sent on that connection.
+      for (const ws of t3.sockets) if (ws.readyState === ws.OPEN) shell(ws, 0, [thread("a")]);
+      await new Promise((r) => setTimeout(r, 400));
+      assert.equal(adapter.isLoaded, false);
+      assert.equal((await adapter.execute({ kind: "follow_up", itemId: "a", message: "hi" }, "k")).ok, false);
+      assert.equal(t3.sockets.length, tried, "it doesn't look again");
+    } finally {
+      await adapter.close();
+      t3.close();
+    }
+    assert.deepEqual([issued, revoked], [["s1"], ["s1"]]);
+    assert.equal(t3.frames.filter((f) => f.tag === "orchestration.dispatchCommand").length, 0);
+  });
+
+  await t.test("accepts, then never answers", async (t) => {
+    const http = createServer(() => {});
+    await new Promise<void>((r) => http.listen(0, "127.0.0.1", r));
+    const { adapter, revoked } = oneRequest(`http://127.0.0.1:${(http.address() as AddressInfo).port}`, t3Folder(t).home, 100);
+    try { await assert.rejects(adapter.start(), /sent no threads within 0.1 s/); }
+    finally { await adapter.close(); http.closeAllConnections(); http.close(); }
+    assert.deepEqual(revoked, ["s1"]);
+  });
+});
+
+test("T3Adapter: for one request, the wait ends with the threads: a command still going past it isn't cut off", async (t) => {
+  const t3 = await fakeT3({ onRequest: (f, ws) => {
+    if (f.tag === "orchestration.subscribeShell") ws.send(JSON.stringify({ _tag: "Chunk", requestId: f.id, values: [{ kind: "snapshot", snapshot: { projects: [{ id: "p1", title: "nix" }], threads: [thread("a")] } }] }));
+    if (f.tag === "orchestration.dispatchCommand") setTimeout(() => exit(ws, f.id, { sequence: 1 }), 1800);
+  } });
+  const { adapter } = oneRequest(t3.base, t3Folder(t).home, 1500);
+  try {
+    await adapter.start();
+    assert.deepEqual(await adapter.execute({ kind: "follow_up", itemId: "a", message: "hi" }, "k"), { ok: true });
+  } finally {
+    await adapter.close();
+    t3.close();
+  }
+});
+
+test("T3Adapter: a T3 closed on this computer is looked for every second, after 5 minutes every 10 s; every other failure backs off", async (t) => {
+  const refusal = () => Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error("refused"), { code: "ECONNREFUSED" }) });
+  const reset = () => Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error("reset"), { code: "ECONNRESET" }) });
+  const session = async () => ({ token: "good", sessionId: "s1", expiresAt: new Date(Date.now() + 86_400_000).toISOString() });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const tries = async (baseUrl: string, error: () => Error, issue: () => Promise<Awaited<ReturnType<typeof session>>> = session, seconds = 30) => {
+    let count = 0;
+    const said: string[] = [];
+    const calls = t.mock.method(globalThis, "fetch", async () => { count++; throw error(); });
+    const adapter = new T3Adapter({ baseUrl, cli: ["t3"], label: "test", log: (m) => said.push(m), auth: { issue: () => issue().catch((e) => { count++; throw e; }), revoke: async () => {} } });
+    void adapter.start().catch(() => {});
+    for (let s = 0; s < seconds; s++) {
+      await new Promise((r) => setImmediate(r));
+      t.mock.timers.tick(1000);
+    }
+    await new Promise((r) => setImmediate(r));
+    await adapter.close();
+    calls.mock.restore();
+    return { count, said: said.length };
+  };
+  // At 0 s and each second to 30 s, and said once: an evening with T3 closed doesn't fill the log.
+  for (const here of ["http://127.0.0.1:3773", "http://localhost:3773", "http://[::1]:3773"]) assert.deepEqual(await tries(here, refusal), { count: 31, said: 1 }, here);
+  // At 0 to 299 s, then 309, 319, 329, 339, 349 and 359.
+  assert.deepEqual(await tries("http://127.0.0.1:3773", refusal, session, 360), { count: 306, said: 1 });
+  // At 0, 1, 3, 7 and 15 s.
+  assert.deepEqual(await tries("http://192.0.2.1:3773", refusal), { count: 5, said: 5 }, "another computer");
+  assert.deepEqual(await tries("http://127.0.0.1.example:3773", refusal), { count: 5, said: 5 }, "a name that only looks local");
+  assert.deepEqual(await tries("http://127.0.0.1:3773", reset), { count: 5, said: 5 }, "T3 is there, and failing");
+  assert.deepEqual(await tries("http://127.0.0.1:3773", refusal, async () => { throw refusal(); }), { count: 5, said: 5 }, "no session yet: each try starts T3's CLI");
+});
+
+test("T3Adapter: a real refused connection is known as one", async () => {
+  const said: string[] = [];
+  const auth = { issue: async () => ({ token: "good", sessionId: "s1", expiresAt: new Date(Date.now() + 86_400_000).toISOString() }), revoke: async () => {} };
+  const adapter = new T3Adapter({ baseUrl: await closedPort(), cli: ["t3"], label: "test", log: (m) => said.push(m), auth });
+  void adapter.start().catch(() => {});
+  for (let n = 0; n < 500 && !said.length; n++) await new Promise((r) => setTimeout(r, 20));
+  await adapter.close();
+  assert.match(said[0] ?? "", /retrying every second/);
+});
+
+test("standalone T3 answers unavailable while T3 is closed or its CLI is missing, and an uncertain send stays uncertain", { skip: process.platform === "win32", timeout: 30000 }, async (t) => {
+  const { request } = await import("../src/index.ts");
+  const dir = mkdtempSync(join(tmpdir(), "switchyard-t3-down-"));
+  const file = join(dir, "agents.json"), cli = join(dir, "t3"), calls = join(dir, "calls");
+  const commands: any[] = [];
+  const t3 = await fakeT3({
+    onRequest(f, ws) {
+      if (f.tag === "orchestration.subscribeShell") {
+        ws.send(JSON.stringify({ _tag: "Chunk", requestId: f.id, values: [{ kind: "snapshot", snapshot: { projects: [{ id: "p1", title: "test", workspaceRoot: dir }], threads: [thread("one")] } }] }));
+      } else if (f.tag === "orchestration.dispatchCommand") {
+        commands.push(f.payload);
+        ws.terminate(); // applied or not, nobody can know
+      }
+    },
+  });
+  const oldCli = process.env.T3_CLI, oldUrl = process.env.T3_URL, oldHome = process.env.T3CODE_HOME;
+  process.env.T3CODE_HOME = t3Folder(t).home;
+  t.after(() => {
+    if (oldHome === undefined) delete process.env.T3CODE_HOME; else process.env.T3CODE_HOME = oldHome;
+    if (oldCli === undefined) delete process.env.T3_CLI; else process.env.T3_CLI = oldCli;
+    if (oldUrl === undefined) delete process.env.T3_URL; else process.env.T3_URL = oldUrl;
+    t3.close();
+    removeDir(dir);
+  });
+  writeFileSync(cli, `#!${process.execPath}
+require("node:fs").appendFileSync(${JSON.stringify(calls)}, process.argv[4] + "\\n");
+if (process.argv[4] === "issue") console.log(JSON.stringify({ token: "good", sessionId: "test", expiresAt: new Date(Date.now()+86400000).toISOString() }));
+`, { mode: 0o755 });
+  writeFileSync(file, JSON.stringify({ projects: [dir], actions: ["follow_up"], agents: { t3: true } }));
+  process.env.T3_CLI = cli;
+  const list = { version: 1, action: "list", agent: "t3" } as const;
+  const read = { version: 1, action: "read", agent: "t3", id: "t3:one" } as const;
+  const send = { version: 1, action: "send", agent: "t3", id: "t3:one", message: "Finished.", key: "closed" } as const;
+  const uncertain = { ok: false, code: "refused", unknown: true };
+
+  process.env.T3_URL = t3.base;
+  assert.deepEqual(await request({ ...send, key: "dropped" }, file, dir), uncertain);
+  assert.equal(commands.length, 1);
+
+  process.env.T3_URL = await closedPort();
+  writeFileSync(calls, "");
+  // Side by side, each with its own state: every one gives a closed T3 a moment.
+  assert.deepEqual(await Promise.all([request(list, file, join(dir, "list")), request(read, file, join(dir, "read")), request(send, file, dir)]), [
+    { ok: false, code: "unavailable" }, { ok: false, code: "unavailable" }, { ok: false, code: "unavailable", unknown: false },
+  ]);
+  assert.deepEqual(await request({ ...send, key: "dropped" }, file, dir), uncertain, "T3 being closed now doesn't mean the earlier try wasn't sent");
+  assert.deepEqual(readFileSync(calls, "utf8").trim().split("\n").sort(), [...Array(4).fill("issue"), ...Array(4).fill("revoke")], "one session each, revoked");
+
+  process.env.T3_CLI = join(dir, "missing");
+  assert.deepEqual(await request(list, file, dir), { ok: false, code: "unavailable" });
+  assert.deepEqual(await request(send, file, dir), { ok: false, code: "unavailable", unknown: false });
+
+  // T3 is back: what was answered unavailable was never sent, and its key can still be used.
+  process.env.T3_CLI = cli;
+  process.env.T3_URL = t3.base;
+  await request(list, file, dir);
+  assert.equal(commands.length, 1);
+  assert.deepEqual(await request(send, file, dir), uncertain);
+  assert.equal(commands.length, 2);
+});
+
 test("standalone T3 requires opt-in, prefixes public IDs, and never answers a pending prompt", { skip: process.platform === "win32", timeout: 15000 }, async (t) => {
   const { request } = await import("../src/index.ts");
   const dir = mkdtempSync(join(tmpdir(), "switchyard-t3-"));
@@ -2202,4 +2615,46 @@ else if (process.argv[4] !== "revoke") process.exit(1);
   assert.equal(commands.length, 1);
   assert.equal(commands[0].threadId, "one");
   assert.equal(commands[0].type, "message.dispatch");
+});
+
+test("standalone T3 read asks for the thread and nothing else: no history pages or outputs for checks it doesn't give", { skip: process.platform === "win32", timeout: 15000 }, async (t) => {
+  const { request } = await import("../src/index.ts");
+  const dir = mkdtempSync(join(tmpdir(), "switchyard-t3-read-"));
+  const file = join(dir, "agents.json"), cli = join(dir, "t3");
+  const asked: string[] = [];
+  // The window starts inside both runs, so a report's checks need the history pages and each piped check's output.
+  const cmd = (ordinal: number, runId: string) => ({ id: `i${ordinal}`, runId, ordinal, type: "command_execution", input: "npm test | tail", status: "completed" });
+  const projection = {
+    runs: [{ id: "r1", ordinal: 1, status: "completed", completedAt: "2026-11-16T09:00:00Z" }, { id: "r2", ordinal: 2, status: "running" }],
+    messages: [{ id: "m1", role: "assistant", runId: "r1", text: "All done!", streaming: false }, { id: "m2", role: "assistant", runId: "r2", text: "Looking again.", streaming: false }],
+    turnItems: [cmd(1, "r1"), cmd(2, "r1"), cmd(3, "r2"), { id: "ask", runId: "r2", ordinal: 4, type: "user_input_request", requestId: "q", questions: [{ question: "Which one?", options: [{ label: "A" }, { label: "B" }] }] }],
+  };
+  const t3 = await fakeT3({
+    onRequest(f, ws) {
+      if (f.tag === "orchestration.subscribeShell") {
+        ws.send(JSON.stringify({ _tag: "Chunk", requestId: f.id, values: [{ kind: "snapshot", snapshot: {
+          projects: [{ id: "p1", title: "test", workspaceRoot: dir }], threads: [thread("one", { pendingRuntimeRequest: { id: "q", kind: "user_input" } })],
+        } }] }));
+      } else if (f.tag === "orchestration.getThreadProjection" || f.tag === "orchestration.getTurnItem") {
+        asked.push(f.tag);
+        exit(ws, f.id, f.tag.endsWith("getTurnItem") ? { item: { output: "ℹ tests 1\nℹ fail 0\n" } } : projection);
+      } else if (f.tag === "server.getConfig") fail(ws, f.id, "not allowed");
+    },
+    onHttp: (url) => { asked.push(url.pathname); return null; },
+  });
+  const old = { T3_CLI: process.env.T3_CLI, T3_URL: process.env.T3_URL };
+  t.after(() => {
+    for (const [k, v] of Object.entries(old)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    t3.close();
+    removeDir(dir);
+  });
+  writeFileSync(cli, `#!${process.execPath}
+if (process.argv[4] === "issue") console.log(JSON.stringify({ token: "good", sessionId: "test", expiresAt: new Date(Date.now()+3600000).toISOString() }));
+`, { mode: 0o755 });
+  process.env.T3_CLI = cli;
+  process.env.T3_URL = t3.base;
+  writeFileSync(file, JSON.stringify({ projects: [dir], agents: { t3: true } }));
+  assert.deepEqual(await request({ version: 1, action: "read", agent: "t3", id: "t3:one" }, file, dir),
+    { ok: true, report: { text: "All done!", progress: "Looking again.", question: "Which one? Options: A / B." } });
+  assert.deepEqual(asked, ["orchestration.getThreadProjection"]);
 });

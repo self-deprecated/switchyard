@@ -12,6 +12,8 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { databasePath } from "../paths.ts";
 import { ANSWERED, choicesOf, describe, modelKey, promptRefusal } from "../util.ts";
 import type { ThreadDocContext } from "../documents.ts";
 import type { IndexedList } from "../local.ts";
@@ -690,17 +692,21 @@ const HISTORY_RETRY_MS = 60_000;
 const REPLIES_BYTES = 4 << 20;
 
 /** Every finished run's reply in a thread's projection, newest first. */
-function pastReplies(p: any): PastReply[] {
+export function pastReplies(p: any): PastReply[] {
   const messages: any[] = p.messages ?? [];
+  // Looked up by run and by id, not searched for each run: a long thread has thousands of both.
+  const byRun = Map.groupBy(messages, (m) => m.runId), byId = Map.groupBy(messages, (m) => m.id);
   const out: PastReply[] = [];
   // A run the user rolled back isn't in T3's thread any more (its window leaves it out), though the whole snapshot keeps it.
   for (const run of (p.runs ?? []).filter((r: any) => FINISHED.has(r.status) && r.status !== "rolled_back")) {
-    const said = messages.filter((m) => m.runId === run.id && m.role === "assistant" && !m.streaming && m.text?.trim());
-    const last = said.at(-1);
-    const ref = last ? replyRef(last, p.runs, messages) : null;
+    const own = byRun.get(run.id) ?? [];
+    const last = own.findLast((m) => m.role === "assistant" && !m.streaming && m.text?.trim());
+    // The run's own messages, and the one it names as its start, which may be filed under another run or none.
+    const near = run.userMessageId ? [...(byId.get(run.userMessageId) ?? []), ...own] : own;
+    const ref = last ? replyRef(last, [run], near) : null;
     if (!ref) continue;
     // The agent's own note isn't anything the user asked: not read as what they asked, nor matched as their words.
-    out.push({ ...ref, text: last.text, prompt: ref.byAgent ? null : startedBy(run, messages)?.text?.trim() || null });
+    out.push({ ...ref, text: last.text, prompt: ref.byAgent ? null : startedBy(run, near)?.text?.trim() || null });
   }
   return out.sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
 }
@@ -821,18 +827,60 @@ const alive = (pid: unknown) => {
   try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === "EPERM"; }
 };
 
-/**
- * Where this computer's T3 server is: the origin it wrote down when it started (`userdata/server-runtime.json`), as T3's
- * own CLI finds it. T3 takes the next free port when another program has 3773, so that file is where it is. One left
- * by a server that has stopped counts as none: then T3's default.
- */
-export function t3Origin(home: string = t3Home()): string {
+/** The origin T3's server wrote down once it was listening (`userdata/server-runtime.json`), while that server lives. */
+function runningOrigin(home: string): string | null {
   try {
     const state = JSON.parse(readFileSync(join(home, "userdata", "server-runtime.json"), "utf8")) as { origin?: unknown; pid?: unknown };
     if (typeof state.origin === "string" && /^https?:$/.test(new URL(state.origin).protocol) && alive(state.pid)) return state.origin;
   } catch { /* none yet, or not T3's */ }
-  return T3_DEFAULT_ORIGIN;
+  return null;
 }
+
+/**
+ * Where this computer's T3 server is: the origin it wrote down when it started, as T3's own CLI finds it. T3 takes the
+ * next free port when another program has 3773, so that file is where it is. One left by a server that has stopped
+ * counts as none: then T3's default.
+ */
+export const t3Origin = (home: string = t3Home()): string => runningOrigin(home) ?? T3_DEFAULT_ORIGIN;
+
+/**
+ * Whether T3's server is on its way up: it holds SQLite's lock on `userdata/server-owner.sqlite` from its first moments
+ * until it ends, however it ends, and writes its origin down only once it's listening (12 s later with a large
+ * account). Looked at as T3's own CLI does, reading only. False: nobody holds it, so T3 is closed. Null: can't tell (a
+ * T3 from before the lock, or one that's up).
+ */
+export function t3Starting(home: string = t3Home()): boolean | null {
+  if (runningOrigin(home)) return null;
+  let db: DatabaseSync | undefined;
+  try {
+    db = new DatabaseSync(databasePath(join(home, "userdata", "server-owner.sqlite")), { readOnly: true, timeout: 0 });
+    db.prepare("SELECT 1 FROM sqlite_schema").get();
+    return false;
+  } catch (e) {
+    return (e as { errcode?: number }).errcode === 5 ? true : null; // SQLITE_BUSY
+  } finally { db?.close(); }
+}
+
+/** Whether `origin` is this computer: only here does a refused connection cost nothing and mean T3 isn't listening. */
+const loopback = (origin: string) => URL.canParse(origin) && /^(localhost|127(\.\d+){3}|\[::1\])$/.test(new URL(origin).hostname);
+
+/** Whether nothing was listening: `fetch` has the socket's own error as its cause. */
+const wasRefused = (e: unknown) => (((e as Error).cause ?? e) as NodeJS.ErrnoException).code === "ECONNREFUSED";
+
+/**
+ * How long one request waits for T3's threads, from having its session. Each further 40 s has to bring ONCE_BYTES more
+ * of them: 5000 threads (6 MB) load at 200 kbit/s, and a T3 that only answers pings doesn't hold the caller.
+ */
+export const ONCE_MS = 40_000;
+const ONCE_BYTES = 1_000_000;
+/** How often one request looks for a T3 that's starting or restarting. */
+const ONCE_RETRY_MS = 250;
+/** How long it looks for one that seems closed: a T3 just launched needs a moment before it takes its lock (0.2 s to load). */
+const CLOSED_GRACE_MS = 1000;
+/** How long when nothing says which: it dropped the connection, isn't ready, or is a T3 without the lock. */
+const GRACE_MS = 3000;
+/** A T3 closed for this many tries, a second apart (5 minutes: longer than a restart), is then looked for every 10 s. */
+const REFUSED_TRIES = 300;
 
 type Options = {
   /** T3's address ($T3_URL); without it, where T3 says it is (`t3Origin`), read again at each connect. */
@@ -855,6 +903,8 @@ type Options = {
   policy?: Policy;
   /** T3 refused the connector's session: T3 Code alone stops until the connector restarts; nothing else does. */
   onRevoked?: () => void;
+  /** Started for one request (`ONCE_MS`): `start` fails once T3 is closed or this passes, and nothing reconnects after it. */
+  onceMs?: number;
   auth?: { issue(): Promise<T3Session>; revoke(sessionId: string): Promise<void> };
   /** Commands that wait: what's held here changed (status.json). */
   onHolds?: (held: HeldSummary[]) => void;
@@ -925,6 +975,8 @@ const outputChecks = (items: any[], runId: string, parse: (input: string) => Ran
 
 /** One page of a thread's turn items, and the cursor to the page before it. */
 export type Page = { items: any[]; cursor: string | null };
+/** How many checks' outputs are asked for at once: each is a round trip, and a long run has dozens. */
+const CHECKS_AT_ONCE = 8;
 /** How many of T3's history pages (75 items each) a run's receipts read back at most: about 3,000 items. */
 export const HISTORY_PAGES = 40;
 
@@ -1059,6 +1111,10 @@ export class T3Adapter implements Adapter {
   /** A read of T3's config away from a launch failed, and said so in the log; said again once one works. */
   private configFailing = false;
   private retryMs = 1000;
+  /** One request's limit (`onceMs`), running until the threads arrive, and since when T3 has shown no sign of starting. */
+  private limit?: AbortSignal;
+  private deadline?: NodeJS.Timeout;
+  private failingAt?: number;
   /** The server tracks visits: its shell rows carry `lastVisitedAt`. */
   private visits = false;
   /** Long threads' finished replies, read whole (`history`), and the run end they were read after. */
@@ -1103,8 +1159,10 @@ export class T3Adapter implements Adapter {
   }
 
   async start(): Promise<void> {
-    await this.connect();
-    await this.ready;
+    try {
+      await this.connect();
+      await this.ready;
+    } finally { clearTimeout(this.deadline); }
     // Revoking a T3 session doesn't close an open socket (spike finding), so check it ourselves.
     this.authCheck = setInterval(() => void this.checkAuth(), 5 * 60_000);
     this.authCheck.unref();
@@ -1458,7 +1516,7 @@ export class T3Adapter implements Adapter {
       worktreeTrusted: Boolean(t.worktreePath),
     };
   }
-  async report(id: string, purpose?: "setup"): Promise<Report> {
+  async report(id: string, purpose?: "setup" | "read"): Promise<Report> {
     this.requireVisible(id);
     const p = await this.rpc().request<any>(M.getThreadProjection, { threadId: id });
     this.requireVisible(id);
@@ -1505,6 +1563,8 @@ export class T3Adapter implements Adapter {
     const earlier = reply ? before.filter((r) => Date.parse(r.at) < at).slice(0, EARLIER_MAX).map((r) => r.at) : [];
     const gate = this.gates.get(id);
     if (gate) return gateReport(gate, { text, progress, reply, earlier });
+    // A one-shot read gives only these three: a long run's checks can take dozens of requests, all for nothing there.
+    if (purpose === "read") return { text, progress, question };
     // Stage 3.10: the checks of the run the reply ended, and of the run still going, so far, each from its start (`run`):
     // read only in part, its failures and never a pass (the review of 45ec9eccdf6f, F2).
     const own = this.opts.policy?.checks ?? {};
@@ -1570,13 +1630,21 @@ export class T3Adapter implements Adapter {
   private async verdictsFor(threadId: string, items: any[], runId: string, parse: CheckReader): Promise<boolean> {
     const own = this.opts.policy?.checks ?? {};
     let all = true;
-    for (const i of outputChecks(items, runId, parse(own))) {
-      if (this.verdicts.has(i.id)) continue;
-      const got = await this.rpc().request<any>(M.getTurnItem, { threadId, itemId: i.id }).catch(() => null);
-      if (!got) { all = false; continue; }
-      const output = typeof got.item?.output === "string" ? got.item.output : "";
-      this.verdicts.set(i.id, outputVerdict(i, own, output));
-      if (this.verdicts.size > 2000) this.verdicts.delete(this.verdicts.keys().next().value!);
+    const unread = outputChecks(items, runId, parse(own)).filter((i) => !this.verdicts.has(i.id));
+    for (let n = 0; n < unread.length; n += CHECKS_AT_ONCE) {
+      const some = unread.slice(n, n + CHECKS_AT_ONCE);
+      const got = await Promise.all(some.map(async (i) => this.rpc().request<any>(M.getTurnItem, { threadId, itemId: i.id }).catch(() => null)));
+      // Kept in the run's order, whichever came first.
+      for (const [k, i] of some.entries()) {
+        if (!got[k]) continue;
+        const output = typeof got[k].item?.output === "string" ? got[k].item.output : "";
+        this.verdicts.set(i.id, outputVerdict(i, own, output));
+        if (this.verdicts.size > 2000) this.verdicts.delete(this.verdicts.keys().next().value!);
+      }
+      const missed = got.filter((g) => !g).length;
+      if (missed) all = false;
+      // A connection lost with more than its last check to read ends the report: those before it are kept for the next.
+      if (missed > 1) this.rpc();
     }
     return all;
   }
@@ -2178,18 +2246,55 @@ export class T3Adapter implements Adapter {
     return this.renewing;
   }
 
+  /** `onceMs` from now, and on for as long as each brings enough of the threads. */
+  private startLimit(ms: number): AbortSignal {
+    const late = new AbortController();
+    let from: RpcClient | null = null, had = 0;
+    const look = () => {
+      const got = this.client?.received ?? 0;
+      if (got - (this.client === from ? had : 0) < ONCE_BYTES) return late.abort(new Error(`T3 sent no threads within ${ms / 1000} s`));
+      from = this.client;
+      had = got;
+      this.deadline = setTimeout(look, ms);
+    };
+    this.deadline = setTimeout(look, ms);
+    return late.signal;
+  }
+
+  /**
+   * Whether one request looks again after a failure before its threads: while T3 is starting, until the limit; else for a
+   * moment, as T3 may be between stopping and starting. Nothing is sent before `start` ends, so this repeats no send.
+   */
+  private again(e: unknown, issued: boolean): boolean {
+    this.limit ??= this.startLimit(this.opts.onceMs!);
+    if (this.limit.aborted) return false;
+    const starting = loopback(this.base) ? t3Starting(this.opts.t3Home) : null;
+    // T3's CLI may fail while T3 upgrades its database. One that's missing, hangs or fails otherwise won't get better.
+    if (!issued) return starting === true && typeof (e as { code?: unknown }).code === "number";
+    if (e instanceof RpcError && e.tag !== "Unavailable") return false;
+    const now = Date.now();
+    if (starting || this.failingAt === undefined) this.failingAt = now;
+    return starting === true || now - this.failingAt < (starting === false && wasRefused(e) ? CLOSED_GRACE_MS : GRACE_MS);
+  }
+
   private async connect(): Promise<void> {
+    const once = this.opts.onceMs !== undefined;
+    let refused = 0;
     while (!this.closed && !this.revoked) {
+      let token: string | undefined;
       try {
         let client: RpcClient;
         try {
           // A T3 that restarted may be on another port: where it is now is read again each time.
-          const token = await this.token();
+          token = await this.token();
           this.base = this.opts.baseUrl ?? t3Origin(this.opts.t3Home);
-          client = await RpcClient.connect(this.base, token);
+          // Counted only from here: T3's CLI has its own timeout, and cut short it could leave a session nobody revokes.
+          if (once) this.limit ??= this.startLimit(this.opts.onceMs!);
+          client = await RpcClient.connect(this.base, token, this.limit);
         } catch (e) {
-          // token() renews before expiry, so a 401 here means someone revoked the session.
-          if (e instanceof RpcError && e.tag === "Unauthorized") return this.onRevoked();
+          // token() renews before expiry, so a 401 here means someone revoked the session. One just issued for a single
+          // request is another T3's (its CLI doesn't match the server): that one is still there, for close() to revoke.
+          if (!once && e instanceof RpcError && e.tag === "Unauthorized") return this.onRevoked();
           throw e;
         }
         this.live = false;
@@ -2202,6 +2307,11 @@ export class T3Adapter implements Adapter {
           this.client = null;
           this.clearSettings();
           if (this.loaded) this.emit([], false);
+          if (once) {
+            if (!this.loaded && this.again(err, true)) setTimeout(() => void this.connect(), ONCE_RETRY_MS);
+            else this.failReady(err);
+            return;
+          }
           setTimeout(() => void this.connect(), this.retryMs);
           this.retryMs = Math.min(this.retryMs * 2, 30_000);
         });
@@ -2214,6 +2324,21 @@ export class T3Adapter implements Adapter {
         });
         return;
       } catch (e) {
+        if (once) {
+          const issued = token !== undefined;
+          if (!this.again(e, issued)) return this.failReady(e as Error);
+          await new Promise((r) => setTimeout(r, issued ? ONCE_RETRY_MS : 1000));
+          continue;
+        }
+        // T3 isn't running here, and asking again is nearly free: look every second, so it's fresh as soon as T3 is back,
+        // and less often once it's closed for longer than a restart. Said once, not each time. Anything else (a slow
+        // start, another host, its CLI failing) keeps backing off.
+        if (this.session && wasRefused(e) && loopback(this.base)) {
+          if (!refused) this.opts.log(`t3: connect failed (${describe(e)}); retrying every second, then every 10`);
+          await new Promise((r) => setTimeout(r, ++refused < REFUSED_TRIES ? 1000 : 10_000));
+          continue;
+        }
+        refused = 0;
         this.opts.log(`t3: connect failed (${describe(e)}); retrying in ${this.retryMs / 1000}s`);
         await new Promise((r) => setTimeout(r, this.retryMs));
         this.retryMs = Math.min(this.retryMs * 2, 30_000);

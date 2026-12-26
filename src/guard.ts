@@ -204,12 +204,12 @@ function printed(name: string, args: string[]): string {
   const escapes = (s: string) => s.replace(/\\(.)/g, (_, x: string) => (x === "n" ? "\n" : x === "t" ? "\t" : x));
   if (name === "echo") { let k = 0; while (/^-[neE]+$/.test(args[k] ?? "")) k++; return escapes(args.slice(k).join(" ")); }
   const [format = "", ...rest] = args[0] === "--" ? args.slice(1) : args;
-  let out = "";
+  let out = "", at = 0;
   do {
-    let used = 0;
-    out += format.replace(/%(%|[-+ #0-9.]*[a-zA-Z])/g, (_, f: string) => (f === "%" ? "%" : (used++, rest.shift() ?? "")));
-    if (!used) break;
-  } while (rest.length);
+    const from = at;
+    out += format.replace(/%(%|[-+ #0-9.]*[a-zA-Z])/g, (_, f: string) => (f === "%" ? "%" : rest[at++] ?? ""));
+    if (at === from) break;
+  } while (at < rest.length);
   return escapes(out);
 }
 
@@ -227,22 +227,25 @@ function fedBy(from: Simple): string[] {
 
 const home = (p: string) => (p === "~" ? homedir() : p.startsWith("~/") ? homedir() + p.slice(1) : p);
 
-/** A command's words with what runs it taken off the front: assignments, wrappers and their options, keywords. */
+/**
+ * A command's words with what runs it taken off the front: assignments, wrappers and their options, keywords. Counted
+ * past (`j`) and cut once: cutting at each one copies all the words after it every time.
+ */
 function unwrap(words: string[]): string[] {
-  let w = words.slice();
-  for (let before = -1; before !== w.length;) {
-    before = w.length;
-    while (w.length && (ASSIGNMENT.test(w[0]!) || KEYWORDS.has(w[0]!))) w.shift();
-    const name = w[0] && w[0].includes("/") ? basename(w[0]) : w[0];
+  let j = 0;
+  for (;;) {
+    while (j < words.length && (ASSIGNMENT.test(words[j]!) || KEYWORDS.has(words[j]!))) j++;
+    const name = words[j]?.includes("/") ? basename(words[j]!) : words[j];
     const wrapper = name ? WRAPPERS[name] : undefined;
     if (!wrapper) break;
-    let j = 1;
-    while (j < w.length && (w[j]!.startsWith("-") || (name === "env" && ASSIGNMENT.test(w[j]!)))) {
-      if (w[j] === "--") { j++; break; }
-      j += wrapper.value.includes(w[j]!) ? 2 : 1;
+    j++;
+    while (j < words.length && (words[j]!.startsWith("-") || (name === "env" && ASSIGNMENT.test(words[j]!)))) {
+      if (words[j] === "--") { j++; break; }
+      j += wrapper.value.includes(words[j]!) ? 2 : 1;
     }
-    w = w.slice(j + (wrapper.skip ?? 0));
+    j += wrapper.skip ?? 0;
   }
+  const w = words.slice(j);
   // A command run by its path (`/usr/local/bin/terraform`, `./terraform`, `node_modules/.bin/prisma`): by its name.
   if (w[0]?.includes("/")) w[0] = basename(w[0]);
   return w;
@@ -336,7 +339,10 @@ function readings(command: string, cwd: string | undefined, branchOf: BranchOf, 
       }
       words = ["git", ...words.slice(j)];
     }
-    if (name === "terraform" || name === "tofu") words = [name, ...words.slice(1).filter((x, k, all) => !(x.startsWith("-chdir=") && all.slice(0, k).every((y) => y.startsWith("-"))))];
+    if (name === "terraform" || name === "tofu") {
+      const sub = words.findIndex((x, k) => k > 0 && !x.startsWith("-"));
+      words = words.filter((x, k) => !(k > 0 && x.startsWith("-chdir=") && (sub < 0 || k < sub)));
+    }
     // rustup's toolchain before cargo's subcommand (`cargo +nightly publish`), read past.
     if (name === "cargo" && words[1]?.startsWith("+")) words = [name, ...words.slice(2)];
     // A package manager's own options before its subcommand, and Yarn's `workspace <name>`, read past.
@@ -381,7 +387,22 @@ function readings(command: string, cwd: string | undefined, branchOf: BranchOf, 
   return out;
 }
 
-const globRe = (glob: string) => new RegExp(`^${glob.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")}$`, "s");
+/**
+ * Whether `glob` (`*` any text, `?` one character) is all of `text`. Only the last `*` met ever takes more, one character
+ * at a time, so a long command takes time in proportion to its length. As a RegExp, each `*` a `.*`, every `*` was tried
+ * against every other, and a list with a few in one pattern could keep the hook busy for seconds, or far longer.
+ */
+function matches(glob: string, text: string): boolean {
+  let g = 0, t = 0, star = -1, from = 0;
+  while (t < text.length) {
+    if (glob[g] === "*") { star = g++; from = t; }
+    else if (glob[g] === "?" || glob[g] === text[t]) { g++; t++; }
+    else if (star >= 0) { g = star + 1; t = ++from; }
+    else return false;
+  }
+  while (glob[g] === "*") g++;
+  return g === glob.length;
+}
 
 /** The guard pattern a Bash command matches (`commandsOf`), or null: it runs as before. */
 export function guarded(guard: readonly string[], command: unknown, cwd?: string, branchOf?: BranchOf): string | null {
@@ -393,8 +414,7 @@ export function matchOf(guard: readonly string[], command: unknown, cwd?: string
   if (!guard.length || typeof command !== "string" || !command.trim()) return null;
   const ran = commandsOf(command, cwd, branchOf);
   for (const pattern of guard) {
-    const re = globRe(pattern);
-    const matched = ran.find((r) => re.test(r));
+    const matched = ran.find((r) => matches(pattern, r));
     if (matched !== undefined) return { pattern, matched };
   }
   return null;
@@ -407,10 +427,9 @@ export function matchOf(guard: readonly string[], command: unknown, cwd?: string
  */
 export function matchesOf(guard: readonly string[], command: unknown, cwd?: string, branchOf: BranchOf = branchAt): { pattern: string; matched: string }[] {
   if (!guard.length || typeof command !== "string" || !command.trim()) return [];
-  const res = guard.map((pattern) => ({ pattern, re: globRe(pattern) }));
   return readings(command, cwd, branchOf).flatMap((read) => {
-    for (const { pattern, re } of res) {
-      const matched = read.find((r) => re.test(r));
+    for (const pattern of guard) {
+      const matched = read.find((r) => matches(pattern, r));
       if (matched !== undefined) return [{ pattern, matched }];
     }
     return [];

@@ -89,7 +89,9 @@ export function talk(socket: string, request: { id: string; type: string; [k: st
     let connected = false, done = false, text = "";
     const conn = createConnection(socket);
     const finish = (r: any) => { if (!done) { done = true; clearTimeout(timer); conn.destroy(); resolve(r); } };
-    const timer = setTimeout(() => finish(connected ? "silent" : "unreachable"), timeoutMs);
+    // Time's up, but timers run before sockets are read: had this process been frozen, the reply may be waiting. Only for
+    // what was sent: a connection that opens now would send the words after their time.
+    const timer = setTimeout(() => { if (connected) setImmediate(() => finish("silent")); else finish("unreachable"); }, timeoutMs);
     conn.on("error", () => finish(connected ? "silent" : "unreachable"));
     conn.on("close", () => finish(connected ? "silent" : "unreachable"));
     conn.on("connect", () => { connected = true; conn.write(JSON.stringify(request) + "\n"); });

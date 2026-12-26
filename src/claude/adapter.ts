@@ -24,7 +24,7 @@ export { goAhead };
 import type { Write } from "../typed.ts";
 import type { How } from "../local.ts";
 import { attestedMode, envelope, heldFor, peerToken, post } from "./inbox.ts";
-import { execFileCommand, spawnCommand, which } from "../command.ts";
+import { ended, execFileCommand, spawnCommand, which } from "../command.ts";
 import { proof, randomHex, replaceFile } from "../util.ts";
 import { GATE_NOT_ALLOWED, GATE_NOT_SHOWN, GATE_ONE_AT_A_TIME, type GateClaim, gateOf, gateRefusal, gateReport, Gates, type HeldSummary, NOT_ANSWERING, stopGate } from "../gate.ts";
 import { asked } from "./transcript.ts";
@@ -35,7 +35,7 @@ export type Options = {
   configDir?: string; policy: Policy; db: string; stateDir: string; log: (m: string) => void; now?: () => number;
   /** How to run Claude Code: `claude` on PATH, or a program and its first arguments (`[node, fake.mjs]` in tests). */
   claudeCommand?: string[];
-  /** A one-shot read's session: no other transcript is opened (adapters.ts `AdapterOptions`). */
+  /** A one-shot call's session: no other transcript is opened (adapters.ts `AdapterOptions`). */
   only?: string;
   /** How long inactive sessions remain in the briefing. Live holders are always included. */
   days?: number;
@@ -52,6 +52,13 @@ export type Options = {
   listenHooks?: boolean;
   /** False keeps starts and follow-ups headless (`claude -p`) even where background sessions are available. */
   background?: boolean;
+  /** Whether the models new work can start on are read (a `claude -p` that only initializes). On by default. */
+  readModels?: boolean;
+  /**
+   * Whether `claude --version` and `--help` are asked for what this Claude Code can do. On by default; without it,
+   * follow-ups go headless and worktrees are refused.
+   */
+  readVersion?: boolean;
   /** Commands that wait: where a held command of a session this adapter doesn't list may be held instead (a T3 Code thread's). */
   claimGate?: GateClaim;
   /** Commands that wait: a command on the list of a session nobody shows was stopped at once (status counts them). */
@@ -115,6 +122,8 @@ const ASKING = ["AskUserQuestion", "ExitPlanMode"];
  * harness on a loaded machine, 3 December).
  */
 const HOOK_WAIT_MS = 5000;
+/** What `claude --bg` says once it has started a session: its short id. */
+const STARTED = /backgrounded · ([0-9a-f]{8})/;
 /** An answer to one question (a tap) the hook no longer holds: sent, it would be a message, and leave the question open. */
 const NOT_HELD = "It's asking in its terminal now, where 10 & 2 can't answer it. Answer it there.";
 /**
@@ -314,7 +323,7 @@ export class ClaudeAdapter implements Adapter {
    * again in 6 hours, or 5 minutes after a read that failed (a slow start at boot), then 10, 20…, up to 6 hours.
    */
   private async probeModels() {
-    if (this.closed || this.closing) return;
+    if (this.closed || this.closing || this.opts.readModels === false) return;
     const models = await listClaudeModels(this.opts.claudeCommand ?? ["claude"], this.childEnv(), this.opts.stateDir, this.stopping.signal);
     if (this.closed || this.closing) return;
     if (!models && !this.modelsRetry) this.opts.log("claude: couldn't read Claude Code's models; new work starts on its own");
@@ -326,6 +335,7 @@ export class ClaudeAdapter implements Adapter {
     for (const listener of this.listeners) listener([], false);
   }
   private async probeWorktrees() {
+    if (this.opts.readVersion === false) return;
     // Claude Code on Windows is a 370 MB program its antivirus scans as it starts: 3 s wasn't always enough there.
     const timeout = process.platform === "win32" ? 10_000 : 3000;
     const output = (flag: string) => new Promise<string>((resolve) => {
@@ -1022,7 +1032,7 @@ export class ClaudeAdapter implements Adapter {
     // One Claude Code will hold for the user's approval needs no long wait (unless its settings accept every message).
     const held = heldFor(sessionMode, mode);
     const deadline = Date.now() + Math.min(this.opts.acceptanceTimeoutMs ?? 15_000, held ? 3000 : Infinity);
-    while (Date.now() < deadline) {
+    for (let looked = 0; looked < deadline;) { looked = Date.now(); // One look after the deadline: this process may have been frozen past it.
       // A transcript that wasn't there before the message is new: all of it counts.
       if (!lines && (path = this.findTranscript(id))) lines = new TranscriptLines(path);
       for (const r of lines?.read() ?? []) {
@@ -1138,10 +1148,16 @@ export class ClaudeAdapter implements Adapter {
         child.stdout!.on("data", (b) => { out += b.toString(); });
         child.stderr!.on("data", (b) => { out += b.toString(); });
         child.on("error", () => { clearTimeout(timer); resolve({ code: -1, out }); });
-        child.on("exit", (code) => { clearTimeout(timer); resolve({ code, out }); });
+        // Its exit can be seen before the line that says it started, and a start taken for refused is run again below. So
+        // it's all read first; only a start that said so isn't waited for further, as what it started may hold the pipe.
+        let code: number | null | undefined;
+        const named = () => { if (code !== undefined && STARTED.test(out)) { clearTimeout(timer); resolve({ code, out }); } };
+        child.stdout!.on("data", named);
+        child.on("exit", (c) => { code = c; named(); });
+        child.on("close", (c) => { clearTimeout(timer); resolve({ code: c, out }); });
       } catch { resolve({ code: -1, out }); }
     });
-    const short = /backgrounded · ([0-9a-f]{8})/.exec(ran.out)?.[1];
+    const short = STARTED.exec(ran.out)?.[1];
     const copy = /started a copy (?:of that conversation )?as ([0-9a-f]{8})/.exec(ran.out)?.[1];
     if (!short && ran.code !== null && ran.code !== 0) {
       this.opts.log(`claude: background start refused (${ran.out.trim().split("\n").at(-1)?.slice(0, 200) ?? `exit ${ran.code}`}); running it headless`);
@@ -1156,7 +1172,7 @@ export class ClaudeAdapter implements Adapter {
     // The supervisor starts the session's own process before its first record, so this waits twice as long.
     const deadline = Date.now() + 2 * (this.opts.acceptanceTimeoutMs ?? 15_000);
     let lines: TranscriptLines | null = previous?.path ? new TranscriptLines(previous.path, baseline) : null, path = previous?.path ?? null;
-    while (Date.now() < deadline) {
+    for (let looked = 0; looked < deadline;) { looked = Date.now(); // One look after the deadline: this process may have been frozen past it.
       if (!lines) {
         path = this.findTranscript(short);
         if (path) lines = new TranscriptLines(path);
@@ -1232,6 +1248,7 @@ export class ClaudeAdapter implements Adapter {
     if (pid) this.store.started(id, pid, procStart(pid, process.platform, this.images));
     else this.store.ended(id);
     let failed = false, exited = false;
+    const over = ended(child);
     child.on("error", () => { failed = true; exited = true; if (!this.closed) this.store.ended(id); });
     child.on("exit", () => { exited = true; if (!this.closed && pid) { this.store.ended(id, pid); this.schedule(); } });
     child.stdin?.on("error", () => {});
@@ -1242,14 +1259,15 @@ export class ClaudeAdapter implements Adapter {
     let transcript = transcriptPath ? new TranscriptLines(transcriptPath, baseline) : null, searched = 0;
     let init = false, replay = false, recorded = false;
     const deadline = Date.now() + (this.opts.acceptanceTimeoutMs ?? 15_000);
-    while (Date.now() < deadline) {
+    for (let looked = 0; looked < deadline;) { looked = Date.now(); // One look after the deadline: this process may have been frozen past it.
+      const last = over();
       for (const r of output.read()) {
         if (r.type === "system" && r.subtype === "init" && r.session_id === id) init = true;
         if (r.type === "user" && r.session_id === id && r.uuid === messageId && typedUser(r) === action.message) replay = true;
       }
       // Claude Code names the folder from the cwd as it sees it, which can differ from the one given (a Windows drive's
       // case, a resolved link): until the transcript is where expected, it's looked for by id every half second.
-      if ((!transcriptPath || (!previous?.path && !existsSync(transcriptPath))) && Date.now() - searched >= 500) {
+      if ((!transcriptPath || (!previous?.path && !existsSync(transcriptPath))) && (last || Date.now() - searched >= 500)) {
         searched = Date.now();
         const found = this.findTranscript(id);
         if (found && found !== transcriptPath) { transcriptPath = found; transcript = new TranscriptLines(found); }
@@ -1260,7 +1278,8 @@ export class ClaudeAdapter implements Adapter {
         finish(receipt); this.scan(); return receipt;
       }
       if (failed) return finish({ ok: false, error: NOT_INSTALLED });
-      // Even an exited process can have an asynchronous transcript flush in flight. Keep waiting for evidence.
+      // Claude Code writes its transcript itself, so once it has ended there's no more evidence to wait for.
+      if (last) break;
       await new Promise((resolve) => setTimeout(resolve, exited ? 40 : 25));
     }
     return finish(UNKNOWN);
@@ -1287,7 +1306,10 @@ export class ClaudeAdapter implements Adapter {
       try { unlinkSync(this.socketPath); } catch { /* bind below reports it */ }
     }
     const server = createServer((socket) => {
-      socket.setTimeout(500, () => socket.destroy()); let text = "", proved = false;
+      let text = "", proved = false;
+      // Unless something is waiting to be read: timers run first, had this process been frozen (a big scan, a slow disk).
+      socket.setTimeout(500);
+      socket.on("timeout", () => { const read = socket.bytesRead; setImmediate(() => { if (socket.bytesRead === read) socket.destroy(); }); });
       socket.on("error", () => {});
       socket.on("data", (chunk) => {
         if (text.includes("\n")) return;
