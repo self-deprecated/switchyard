@@ -101,8 +101,8 @@ function traced(t: TestContext) {
   syncBuiltinESMExports(); t.after(() => { fs.watch = real; syncBuiltinESMExports(); });
   return { lines, short, looks: (a: any) => {
     const refresh = a.refresh.bind(a), scan = a.scan.bind(a);
-    a.refresh = () => {
-      const from = log.length, did = refresh();
+    a.refresh = (only?: string) => {
+      const from = log.length, did = refresh(only);
       if (did) { say(`short look, read ${[...new Set(log.slice(from))].map(short).join(" ") || "nothing"}`); return did; }
       const folders = [...a.folders].filter(([f, at]: any) => statSync(f, { throwIfNoEntry: false })?.mtimeMs !== at).map(([f, at]: any) => `${short(f)} ${Number.isNaN(at) ? "changed as it was scanned" : "changed"}`);
       say(`full look, as ${!a.held ? "the last left nothing to compare with" : a.holders().held !== a.held ? "who has what open differs" : folders.length ? `folder ${folders.join(", ")}` : "a session's row or age differs"}`);
@@ -218,7 +218,7 @@ test("what no file event tells is seen at the next event of any session", async 
 
 test("what hooks hold, and what this process records itself, shows at the next look though no file changed", async (t) => {
   const x = await six(t, { policy: { actions: ["follow_up", "settle", "snooze", "archive"] } }), [one, two, three] = x.s as [Session, Session, Session], a = x.a;
-  const looks: Record<string, () => Promise<void>> = { "an event": async () => { await x.look(); }, "a list": async () => { x.heard.length = 0; await x.h.adapter.list(); } };
+  const looks: Record<string, () => Promise<void>> = { "an event": async () => { await x.look(); }, "a list": async () => { x.heard.length = 0; await x.h.adapter.list(); }, "its own report": async () => { x.heard.length = 0; await x.h.adapter.report(one.id); } };
   const item = (f: Session) => a.rows.get(f.id)?.item;
   x.h.registry(one.id, "waiting"); a.scan(); settle(x.h.config); a.scan();
   for (const [what, look] of Object.entries(looks)) {
@@ -341,10 +341,42 @@ test("a watch the system refuses, or one on something replaced, costs no more th
   assert.ok(listeners.has(folder)); assert.notEqual(listeners.get(folder), before, "what's there now is watched");
 });
 
-test("a read after the reads' cache is out has everything read, however many sessions are writing", async (t) => {
-  const x = await six(t, { adapter: { readCacheMs: 300 } });
-  await pause(100); reply(x.s[0]!, "More."); await x.look(); await pause(100);
-  x.reads.length = 0; await x.h.adapter.list(); assert.deepEqual([...new Set(x.reads)].sort(), x.all);
+test("a list after a second looks at everything, a report only at its own session, and neither reads what hasn't changed", async (t) => {
+  const x = await six(t, { adapter: { readCacheMs: 300 } }), [one, two, three] = x.s as [Session, Session, Session], a = x.h.adapter;
+  const stats: string[] = [], real = fs.statSync; t.mock.method(fs, "statSync", (path: string, o: any) => { if (path.endsWith(".jsonl")) stats.push(path); return (real as any)(path, o); });
+  syncBuiltinESMExports(); t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  const later = async () => { await pause(320); if (x.a.debounce) await until(() => !x.a.debounce); await pause(320); x.reads.length = x.heard.length = stats.length = 0; };
+  await later(); await a.list(); assert.deepEqual(x.reads, []); assert.deepEqual([...new Set(stats)].sort(), x.all, "each is looked at");
+  stats.length = 0; await a.list(); await a.report(one.id); assert.deepEqual(stats, [], "not again within the time a look is good for");
+  // Their events were lost.
+  await later(); reply(one, "Its own."); reply(two, "Another's.");
+  assert.equal((await a.report(one.id)).text, "Its own."); assert.deepEqual([...new Set(stats)], [one.path]); assert.deepEqual([...new Set(x.reads)], [one.path]);
+  assert.deepEqual(x.heard, [{ ids: [one.id], urgent: false }]);
+  await until(() => x.heard.length === 2); assert.deepEqual(x.heard[1], { ids: [two.id], urgent: false }, "the others are looked at right after");
+  await later(); reply(two, "Another's again."); await a.report(one.id); await a.list();
+  assert.deepEqual(x.heard, [{ ids: [two.id], urgent: false }], "a look at one is no look at the others");
+  await later(); reply(three, "Newest."); assert.equal((await a.replies(three.id))[0]!.text, "Newest."); assert.deepEqual([...new Set(x.reads)], [three.path]);
+  await later(); assert.equal((await a.firstAsk(two.id))?.text, "Synthetic request."); assert.deepEqual(x.reads, []); x.same();
+});
+
+test("a read of one session is right when only something beside its transcript says so", async (t) => {
+  const x = await six(t), [one, two, three] = x.s as [Session, Session, Session], a = x.h.adapter, hidden = /isn't visible/;
+  const quiet = async () => { settle(x.h.config); x.a.scan(); };
+  // Too old to be listed, then written to again.
+  const past = new Date(Date.now() - 40 * DAY); utimesSync(one.path, past, past); await assert.rejects(a.report(one.id), hidden); await quiet();
+  reply(one, "Back."); assert.equal((await a.report(one.id)).text, "Back."); x.same();
+  // A newer copy in another folder.
+  const folder = join(x.h.config, "projects", "-elsewhere"); mkdirSync(folder); await quiet();
+  const copy = join(folder, basename(two.path)); copyFileSync(two.path, copy); utimesSync(copy, new Date(Date.now() + 5000), new Date(Date.now() + 5000));
+  appendFileSync(copy, JSON.stringify({ type: "assistant", version: "2.1.310", cwd: x.h.cwd, uuid: "c", timestamp: new Date(x.h.clock.now).toISOString(), message: { content: [{ type: "text", text: "The copy." }], stop_reason: "end_turn" } }) + "\n");
+  utimesSync(copy, new Date(Date.now() + 5000), new Date(Date.now() + 5000)); assert.equal((await a.report(two.id)).text, "The copy."); x.same(); await quiet();
+  // Then the copy is too old to look at, until it's written to again.
+  utimesSync(copy, past, past); await quiet(); assert.notEqual((await a.report(two.id)).text, "The copy.");
+  utimesSync(copy, new Date(Date.now() + 9000), new Date(Date.now() + 9000)); assert.equal((await a.report(two.id)).text, "The copy."); x.same(); await quiet();
+  // Open now, and waiting; then its folder can't be seen, and the policy hides them all.
+  x.h.registry(three.id, "waiting"); assert.match((await a.report(three.id)).question!, /needs your input/); x.same(); await quiet();
+  reply(three, "Then its mark."); three.append({ type: "system", text: "## T3 Code orchestration" }); await assert.rejects(a.report(three.id), hidden); x.same(); await quiet();
+  x.h.policy.projects = []; await assert.rejects(a.report(two.id), hidden); await assert.rejects(a.replies(two.id), hidden); await assert.rejects(a.firstAsk(two.id), hidden); x.same();
 });
 
 test("a session that streams isn't written to the cache at each look, and all that was read is there at close", async (t) => {
@@ -438,8 +470,8 @@ test("after any changes, all of their events lost, a scan of everything changes 
     policy: () => { h.policy.projects = pick([[], [h.root], [cwds[1]!]]); }, off: () => { h.policy.claude = false; },
     trust: () => { const c = join(h.cwd, `trusted-${k}`); mkdirSync(join(c, ".git"), { recursive: true }); writeFileSync(join(h.config, ".claude.json"), JSON.stringify({ projects: { [c]: { hasTrustDialogAccepted: true } } })); },
   };
-  let short = 0, told = 0, stubs = 0;
-  const counted = () => { const { a, heard } = x, refresh = a.refresh.bind(a); a.refresh = () => { heard.length = 0; const did = refresh(); if (did) { short++; if (heard.length) told++; } return did; }; };
+  let short = 0, told = 0, stubs = 0, reads = 0, ones = 0, alone = 0;
+  const counted = () => { const { a, heard } = x, refresh = a.refresh.bind(a); a.refresh = (only?: string) => { heard.length = 0; const did = refresh(only); if (did && only) alone++; if (did && !only) { short++; if (heard.length) told++; } return did; }; };
   counted();
   for (; k < steps; k++) {
     const did = Array.from({ length: 1 + int(2) }, (): string => pick(Object.keys(changes)));
@@ -450,7 +482,19 @@ test("after any changes, all of their events lost, a scan of everything changes 
     if (a.debounce) { clearTimeout(a.debounce); a.debounce = null; }
     settle(h.config);
     const step = `step ${k}: ${did.join(", ")} (RESCAN_SEED=${seed})`;
-    a.update(); x.same(step);
+    // The next to look: an event of any session, a list, or a read of one session, listed or not.
+    const next = int(3);
+    if (next === 0) a.update();
+    else if (next === 1) await a.list();
+    else {
+      const id = rnd() < 0.7 && a.rows.size ? pick([...a.rows.keys()]) as string : pick(files).id, wasListed = a.rows.has(id);
+      const all = async () => JSON.stringify(await Promise.all([a.report(id), a.replies(id), a.firstAsk(id)].map((p: Promise<unknown>) => p.catch((e: Error) => e.message))), null, 1);
+      alone = 0; const got = await all(); if (alone && wasListed) ones++;
+      // As they are after a scan of everything; then the look a read leaves for the others.
+      a.scan(); a.opts.readCacheMs = Infinity; assert.equal(got, await all(), step); a.opts.readCacheMs = 0; reads++;
+      if (a.debounce) { clearTimeout(a.debounce); a.debounce = null; a.update(); }
+    }
+    x.same(step);
     // The next process has them from the cache, and lists what one without a cache does.
     if (k % 15 === 14) {
       changes["an agent's"]!(); settle(h.config); a.scan(); Object.assign(x, await restarted(h, a)); a = x.a; counted();
@@ -461,7 +505,8 @@ test("after any changes, all of their events lost, a scan of everything changes 
     }
     assert.ok(![...a.folders.values()].some(Number.isNaN), "nothing was read only for its folder having just changed");
   }
-  t.diagnostic(`${short} of ${steps} steps read only what changed, and ${told} of those told of it; ${stubs} stubs restored`);
+  t.diagnostic(`${short} of ${steps} steps read only what changed, and ${told} of those told of it; ${stubs} stubs restored; ${ones} of ${reads} reads looked at one session`);
   assert.ok(stubs > 0 || steps < 15, "some were restored as only ruled out");
+  assert.ok(ones >= steps / 20, "reads of one session looked only at it");
   assert.ok(told >= steps / 40, `the short look found changes (${told} of ${steps})`);
 });

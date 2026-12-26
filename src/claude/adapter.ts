@@ -40,7 +40,7 @@ export type Options = {
   days?: number;
   /** Tests and slow machines can adjust the bounded acceptance wait; never causes a resend. */
   acceptanceTimeoutMs?: number;
-  /** How old a scan reads may reuse (1 s); file events and the periodic rescan keep it current. Tests use 0. */
+  /** How old a look at everything reads may reuse (1 s; `fresh`). Tests use 0. */
   readCacheMs?: number;
   /**
    * Local override for isolated installations/tests; defaults to the standard runtime socket, or on Windows a pipe with a
@@ -376,13 +376,24 @@ export class ClaudeAdapter implements Adapter {
    * systems word them differently, leave names out, and lose some.
    */
   private update() {
-    try { if (this.refresh()) return; } catch { /* The full scan below reads it all again, and logs what still fails. */ }
-    this.safeScan();
+    if (!this.look()) this.safeScan();
   }
+  /** `refresh`, where one that fails leaves it to a full scan, which reads it all again and says what still fails. */
+  private look(only?: string): boolean { try { return this.refresh(only); } catch { return false; } }
+  /** When the last full scan began. */
   private scannedAt = 0;
-  /** Reads use the last scan when it's under a second old; file events and the periodic rescan keep it current. */
-  private fresh() {
-    if (this.scannedProjects !== this.opts.policy.projects || Date.now() - this.scannedAt >= (this.opts.readCacheMs ?? 1000)) this.scan();
+  /** When everything was last looked at, by a full scan or a short look that found the same as one would (`refresh`). */
+  private lookedAt = 0;
+  private stale(at: number) { return this.scannedProjects !== this.opts.policy.projects || Date.now() - at >= (this.opts.readCacheMs ?? 1000); }
+  /**
+   * Before a read: everything is looked at again once the last look is a second old, as file events can be lost. `id`: one
+   * listed session's read needs only that one looked at, and the others are right after, for whoever watches them.
+   */
+  private fresh(id?: string) {
+    if (!this.stale(this.lookedAt)) return;
+    const only = id !== undefined && this.rows.has(id) ? id : undefined;
+    // One that found more to do may have read some of it already, which only a full scan makes every row of.
+    if (!this.look(only)) this.scan(); else if (only !== undefined) this.schedule();
   }
   private safeScan() { if (!this.closed) { try { this.scan(); } catch { this.opts.log("claude: local scan failed; will retry"); } } }
 
@@ -441,7 +452,7 @@ export class ClaudeAdapter implements Adapter {
     if (this.closed) return;
     this.held = null;
     this.rejudge();
-    this.scannedAt = Date.now();
+    this.scannedAt = this.lookedAt = Date.now();
     const { live, held } = this.holders();
     const { paths, wanted, folders, old, cutoff, complete } = this.transcripts(live);
     for (const path of this.readers.keys()) if (!paths.has(path)) this.readers.delete(path);
@@ -479,9 +490,10 @@ export class ClaudeAdapter implements Adapter {
    * session writes many times a second. It looks at everything a full scan goes by, against what the last one saw or was
    * read since: each transcript's size and time, the old ones' too, each folder of them, who has what open, and for every
    * row its folder, snooze and age. False when more than what's in some listed sessions has changed: a full scan does it
-   * all then. Reads don't count this as a scan (`fresh`), so what they give is never older than before.
+   * all then. `only`: of transcripts and rows, just that listed session's, which is right as far as it goes.
    */
-  private refresh(): boolean {
+  private refresh(only?: string): boolean {
+    const began = Date.now();
     if (this.closed || !this.held || this.scannedProjects !== this.opts.policy.projects) return false;
     const { live, held } = this.holders();
     if (held !== this.held || this.now() < this.heldAt) return false;
@@ -489,9 +501,10 @@ export class ClaudeAdapter implements Adapter {
     for (const [folder, at] of this.folders) if (changedAt(folder) !== at) return false;
     const cutoff = this.cutoff(), oldest = new Date(cutoff).toISOString(), written = new Set<string>();
     const tooOld = this.tooOld(live, cutoff);
-    for (const path of this.old) if (!tooOld(statSync(path).mtimeMs, path)) return false;
-    for (const [path, reader] of this.readers) {
-      const st = statSync(path);
+    for (const path of this.old) if ((only === undefined || path.endsWith(`${only}.jsonl`)) && !tooOld(statSync(path).mtimeMs, path)) return false;
+    // A session that's open and has no transcript yet has one with no path.
+    for (const reader of only === undefined ? this.readers.values() : this.copies.get(only)!.filter((t) => t.path)) {
+      const { path } = reader, st = statSync(path);
       if (tooOld(st.mtimeMs, path)) return false;
       if (st.size !== reader.offset || st.mtime.toISOString() !== reader.mtime) { const id = basename(path, ".jsonl"); this.readOn(reader, id); written.add(id); }
     }
@@ -502,7 +515,7 @@ export class ClaudeAdapter implements Adapter {
       if (g === undefined) groups.set(cwd, g = visible(this.opts.policy, cwd) ? group(cwd) : null);
       return g;
     };
-    for (const [id, readers] of this.copies) {
+    for (const [id, readers] of only === undefined ? this.copies : [[only, this.copies.get(only)!] as const]) {
       const row = this.rows.get(id);
       // One not listed can be now: its folder is back, or can be seen.
       if (!row) { if (this.rowOf(id, readers, live, cutoff)) return false; continue; }
@@ -517,8 +530,11 @@ export class ClaudeAdapter implements Adapter {
     }
     // The cache is left to the next full scan, or `close`: a session that streams would have it written at every look.
     for (const [id, row] of next) this.rows.set(id, row);
-    this.refreshPlaces(); this.releaseAnswered();
-    if (!this.closing) this.watchPaths();
+    if (only === undefined) {
+      this.lookedAt = began; this.refreshPlaces();
+      if (!this.closing) this.watchPaths();
+    }
+    this.releaseAnswered();
     this.announce(next);
     return true;
   }
@@ -768,7 +784,7 @@ export class ClaudeAdapter implements Adapter {
       if (fresh.cwd !== cwd || fresh.t3 || fresh.sidechain || this.leftOut(fresh, id)) throw new Error("That session isn't visible to 10 & 2.");
       return { text: fresh.reply?.text ?? "", question: null };
     }
-    this.fresh(); const r = this.row(id), t = r.transcript, last = t.reply, held = this.asks.get(id);
+    this.fresh(id); const r = this.row(id), t = r.transcript, last = t.reply, held = this.asks.get(id);
     // A held command: what it would run and since when (Commands that wait). 10 & 2 never allows it itself.
     const gate = this.gates.get(id);
     if (gate) return gateReport(gate, { text: last?.text ?? "", progress: null, reply: last ? { runId: last.runId, messageId: last.messageId, at: last.at } : null });
@@ -785,14 +801,14 @@ export class ClaudeAdapter implements Adapter {
       ...(r.item.status === "running" && t.soFar ? { running: t.soFar, ...(t.runId ? { runningId: t.runId } : {}), ...(t.wroteAt ? { runningSince: t.wroteAt } : {}) } : {}) };
   }
   async replies(id: string): Promise<PastReply[]> {
-    this.fresh();
+    this.fresh(id);
     const { transcript } = this.row(id);
     // The older ones may still be only in the transcript. If it isn't as it was, the session is judged again too.
     if (!transcript.recall()) this.scan();
     return this.row(id).transcript.replies().map((r) => ({ ...r }));
   }
   /** Read from the transcript's start, so it's complete. */
-  async firstAsk(id: string): Promise<FirstAsk | null> { this.fresh(); const f = this.row(id).transcript.first; return f ? firstAsk(f.text, f.at, true) : null; }
+  async firstAsk(id: string): Promise<FirstAsk | null> { this.fresh(id); const f = this.row(id).transcript.first; return f ? firstAsk(f.text, f.at, true) : null; }
   async markRead(): Promise<"unsupported"> { return "unsupported"; }
   watch(onChange: (ids: string[], urgent: boolean) => void): () => void { this.listeners.add(onChange); return () => { this.listeners.delete(onChange); }; }
 
@@ -939,7 +955,7 @@ export class ClaudeAdapter implements Adapter {
   private async heldSoon(id: string): Promise<void> {
     if (!answers(this.opts.policy, "claude")) return;
     for (const end = Date.now() + HOOK_WAIT_MS; !this.asks.has(id) && !this.gates.has(id) && !this.closing && Date.now() < end; ) {
-      this.fresh();
+      if (this.stale(this.scannedAt)) this.scan();
       const t = this.rows.get(id)?.transcript;
       if (!t?.asking && !(t?.tool && !t.tool.done && ASKING.includes(t.tool.name))) return;
       await new Promise((r) => setTimeout(r, 100));

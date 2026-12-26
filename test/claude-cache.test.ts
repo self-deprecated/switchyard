@@ -6,7 +6,7 @@ import { spawn } from "node:child_process";
 import fs, { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { syncBuiltinESMExports } from "node:module";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { ClaudeAdapter } from "../src/claude/adapter.ts";
@@ -309,12 +309,18 @@ test("a cache that's corrupt, locked or can't be made is as if there were none",
 
 test("a host doesn't rewrite the cache on every scan while a session streams", async (t) => {
   const h = setup(t), f = h.transcript(); run(f, 1);
+  // Its folders as if nothing had been made in them lately: a full scan, which saves, looks at new ones again.
+  const old = new Date(Date.now() - 60_000);
+  for (const folder of [dirname(f.path), dirname(dirname(f.path))]) utimesSync(folder, old, old);
   const save = t.mock.method(Transcript.prototype, "save");
   await h.adapter.start();
   assert.equal(save.mock.callCount(), 1);
   for (let n = 2; n < 30; n++) { run(f, n); await h.adapter.list(); }
   assert.equal(save.mock.callCount(), 1, "little enough to parse again");
-  f.append({ type: "progress", fill: "x".repeat(1100 * 1024) }); await h.adapter.list();
+  // Reads and file events save nothing: the full scan every 30 s does. A crash before it has the next start parse again
+  // what was written since, a few ms of work.
+  f.append({ type: "progress", fill: "x".repeat(1100 * 1024) }); await h.adapter.list(); assert.equal(save.mock.callCount(), 1);
+  (h.adapter as any).scan();
   assert.equal(save.mock.callCount(), 2);
   run(f, 30); await h.adapter.list(); await h.adapter.close();
   assert.equal(save.mock.callCount(), 3, "and what's left as it closes");
