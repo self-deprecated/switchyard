@@ -1,6 +1,6 @@
 // Helpers every coding-agent adapter shares: where a folder's checkout is, what to call its project, and a place's
 // `folder`.
-import { appendFileSync, existsSync, readFileSync, statSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, statSync, type Stats } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import type { FirstAsk } from "./contract.ts";
 import { execFileCommand } from "./command.ts";
@@ -84,14 +84,20 @@ export function seenFolders(policy: Policy): (cwd: string) => { root: string | n
 /** When a folder last had something in it made, moved or deleted; undefined when it isn't there. */
 export const changedAt = (folder: string) => statSync(folder, { throwIfNoEntry: false })?.mtimeMs;
 /**
- * The same, to compare with later: taken before the folder is listed, so what's made meanwhile shows as a change. One
- * changed just now can change again within the same tick of the system's clock (16 ms on Windows; up to 2 s where only
- * whole seconds are kept, as on FAT and some shares) and look the same, so it counts as changed next time (NaN).
+ * A file's or folder's time, to compare with later. One changed just now can change again within the same tick of the
+ * system's clock (16 ms on Windows; up to 2 s where only whole seconds are kept, as on FAT and some shares) and look the
+ * same, so it counts as changed next time (NaN).
  */
-export function listedAt(folder: string): number | undefined {
-  const at = changedAt(folder);
-  return at !== undefined && Date.now() - at < (at % 1000 ? 100 : 2000) ? NaN : at;
-}
+const settledAt = (at: number) => Date.now() - at < (at % 1000 ? 100 : 2000) ? NaN : at;
+/** `changedAt`, to compare with later: taken before the folder is listed, so what's made meanwhile shows as a change. */
+export function listedAt(folder: string): number | undefined { const at = changedAt(folder); return at === undefined ? at : settledAt(at); }
+
+/** What's there, or undefined when it can't be looked at. */
+export function statOf(path: string): Stats | undefined { try { return statSync(path, { throwIfNoEntry: false }); } catch { return undefined; } }
+export type Stamp = (number | undefined)[];
+/** Files' sizes and times, taken before they're read, to tell later whether any has changed since (`unchanged`). */
+export const stampOf = (...files: (Stats | undefined)[]): Stamp => files.flatMap((st) => st ? [st.size, settledAt(st.mtimeMs)] : [undefined, undefined]);
+export const unchanged = (was: Stamp | undefined, now: Stamp) => !!was && was.every((v, n) => v === now[n]);
 
 /**
  * Where a new worktree of the project in `root` starts, given the policy's `worktreeBase`: null when the folder isn't in

@@ -41,6 +41,8 @@ export class CopilotSession {
   private workspaceStamp = "";
   private cached: Projection | null = null;
   mtimeMs = 0;
+  /** Whether the last read got all there was: not when the system refused a file for a moment, which the next one tries again. */
+  whole = false;
 
   constructor(dir: string) { this.dir = dir; this.lines = new JsonLines(join(dir, "events.jsonl")); }
 
@@ -53,18 +55,21 @@ export class CopilotSession {
   get createdAt(): string | null { return iso(this.workspace.created_at); }
 
   read(): void {
+    this.whole = false;
+    let size = 0;
     try {
       const st = statSync(join(this.dir, "workspace.yaml"));
       // Its size too: Linux takes a file's time from a coarse clock (a tick, 1-4 ms), so a rename Copilot writes within a
       // tick of the last read keeps the time it had (CI, 21 November).
       const stamp = `${st.mtimeMs}:${st.size}`;
       if (stamp !== this.workspaceStamp) { this.workspace = parseWorkspace(readFileSync(join(this.dir, "workspace.yaml"), "utf8")); this.workspaceStamp = stamp; }
-      this.mtimeMs = Math.max(st.mtimeMs, (() => { try { return statSync(this.lines.path).mtimeMs; } catch { return 0; } })());
+      this.mtimeMs = Math.max(st.mtimeMs, (() => { try { const e = statSync(this.lines.path); size = e.size; return e.mtimeMs; } catch { return 0; } })());
     } catch { return; }
     const { records, reset } = this.lines.read();
     if (reset) { this.events = []; this.calls.clear(); }
     if (records.length || reset) this.cached = null;
     for (const e of records) this.apply(e);
+    this.whole = this.lines.offset === size;
   }
 
   private apply(e: any) {

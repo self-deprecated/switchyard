@@ -34,6 +34,8 @@ export class GeminiSession {
   private messages = new Map<string, Kept>();
   private cached: { asks: string[]; projection: Projection } | null = null;
   mtime = "";
+  /** Whether the last read got all there was: not when the system refused a file for a moment, which the next one tries again. */
+  whole = false;
 
   constructor(path: string) { this.path = path; this.lines = path.endsWith(".jsonl") ? new JsonLines(path) : null; }
 
@@ -46,11 +48,14 @@ export class GeminiSession {
   get kind(): string { return typeof this.meta.kind === "string" ? this.meta.kind : "main"; }
 
   read(): void {
-    try { this.mtime = statSync(this.path).mtime.toISOString(); } catch { return; }
+    this.whole = false;
+    let size: number;
+    try { const st = statSync(this.path); size = st.size; this.mtime = st.mtime.toISOString(); } catch { return; }
     if (!this.lines) {
       // A whole JSON file, written at once: read again when it changes.
       try {
-        const o = JSON.parse(readFileSync(this.path, "utf8"));
+        const text = readFileSync(this.path, "utf8"); this.whole = true;
+        const o = JSON.parse(text);
         this.meta = {}; this.messages = new Map();
         this.setMeta(Object(o));
         for (const m of Array.isArray(o?.messages) ? o.messages : []) if (typeof m?.id === "string") this.messages.set(m.id, kept(m));
@@ -62,6 +67,7 @@ export class GeminiSession {
     if (reset) { this.meta = {}; this.messages = new Map(); }
     if (records.length || reset) this.cached = null;
     for (const r of records) this.apply(r);
+    this.whole = this.lines.offset === size;
   }
 
   private setMeta(r: any) { for (const k of META) if (k in r) this.meta[k] = r[k]; }

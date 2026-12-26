@@ -13,9 +13,10 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import type { RuntimeMode } from "../policy.ts";
-import type { Found, Source } from "../acp/adapter.ts";
+import type { Found, Source, Which } from "../acp/adapter.ts";
 import type { Settings } from "../acp/turn.ts";
 import { recentProcesses, type Listed } from "../acp/processes.ts";
+import { statOf, stampOf, unchanged, type Stamp } from "../work.ts";
 import { AntigravitySession } from "./session.ts";
 
 export const antigravityDir = (home = homedir()) => join(home, ".gemini", "antigravity-cli");
@@ -42,6 +43,8 @@ export class AntigravitySource implements Source {
   readonly worktrees = join(".antigravity", "worktrees");
   readonly dir: string;
   private readonly readers = new Map<string, AntigravitySession>();
+  /** What each conversation gave when `sessions` last read it, and its row and its transcript's size and time then. */
+  private readonly last = new Map<string, { row: string; stamp: Stamp; found: Found | null }>();
   private readonly procs: (match: (args: string[]) => boolean) => Listed;
   /** Left out of the last `open` only because processes couldn't be listed (`Source.unsure`). */
   unsure = new Set<string>();
@@ -93,16 +96,20 @@ export class AntigravitySource implements Source {
       question: s.pending(() => this.waiting(row.id)), userCount: s.userCount, says: (w, after) => session.says(w, after) };
   }
 
-  sessions(sinceMs: number, also: Set<string>, only?: string): Found[] {
+  sessions(sinceMs: number, also: Set<string>, { look, only }: Which = {}): Found[] {
     const rows = this.rows(), out: Found[] = [];
     for (const row of rows) {
       if (only && row.id !== only) continue;
-      if (time(row.changed) < sinceMs && !also.has(row.id) && !(uuid.test(row.id) && this.wal(row.id))) continue;
-      const found = this.read(row);
+      const held = uuid.test(row.id) && this.wal(row.id);
+      if (time(row.changed) < sinceMs && !also.has(row.id) && !held) continue;
+      const said = JSON.stringify(row), stamp = stampOf(statOf(join(this.logs(row.id), "transcript.jsonl"))), was = this.last.get(row.id);
+      // While it's open, what it waits on is in its own database, which is asked each time; and once more when it closes.
+      const same = look && !held && was?.row === said && !was.found?.question && unchanged(was.stamp, stamp), found = same ? was!.found : this.read(row);
+      if (!same && !only) { if (this.readers.get(row.id)?.whole) this.last.set(row.id, { row: said, stamp, found }); else this.last.delete(row.id); }
       if (found) out.push(found);
     }
     const known = new Set(rows.map((r) => r.id));
-    for (const id of this.readers.keys()) if (!known.has(id)) this.readers.delete(id);
+    for (const kept of [this.readers, this.last]) for (const id of kept.keys()) if (!known.has(id)) kept.delete(id);
     return out;
   }
   find(id: string, purpose?: "setup"): Found | null {
