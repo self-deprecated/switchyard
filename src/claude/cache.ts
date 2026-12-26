@@ -1,36 +1,22 @@
 import { DatabaseSync, type StatementSync } from "node:sqlite";
-import { chmodSync, closeSync, existsSync, fstatSync, openSync, readSync, rmSync, type BigIntStats } from "node:fs";
+import { chmodSync, closeSync, existsSync, fstatSync, openSync, rmSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { databasePath } from "../paths.ts";
 import { VERSION } from "../version.ts";
 import type { OwnChecks } from "../checks.ts";
-import { Transcript } from "./transcript.ts";
+import { fileOf, sampleOf, Transcript, type Seen } from "./transcript.ts";
 
 /** Raise it when what a row holds, or how a record is read, changes without a new package version. */
-const FORMAT = 2;
-/**
- * What's compared of what was parsed before a file that grew is read on from there: this many blocks, both ends and evenly
- * between, so 72 KB of a file of any size, and all of a smaller one.
- */
-const BLOCKS = 18, BLOCK = 4096;
+const FORMAT = 3;
 /** How far a session grows before it's saved again: what a start after a crash reads twice, a few ms of parsing each. */
 const SAVE_EVERY = 1024 * 1024;
 /** How long the cache is left alone after it couldn't be opened, read or written (locked, a full disk). */
 const RETRY_MS = 60_000;
 
-/** `file`: which file it is and which version of it (`fileOf`). `stub`: only why it isn't listed (`Transcript.save`). */
-type Kept = { file: string; parsed: number; sample: string; stub: boolean };
-type Body = Omit<Kept, "stub"> & { state: { stub: boolean; head: object | null } };
-
-/** A hash of the sampled blocks of the first `parsed` bytes. */
-function sampleOf(fd: number, parsed: number): string {
-  const hash = createHash("sha256"), all = parsed <= BLOCKS * BLOCK, b = Buffer.alloc(all ? parsed : BLOCK);
-  for (let i = 0; i < (all ? 1 : BLOCKS); i++) hash.update(b.subarray(0, readSync(fd, b, 0, b.length, Math.floor(i * (parsed - b.length) / (BLOCKS - 1)))));
-  return hash.digest("hex");
-}
-/** As bigints, since a Windows file id or a time in ns is past 2^53. */
-const fileOf = (s: BigIntStats) => [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join();
+/** `stub`: only why it isn't listed (`Transcript.save`). */
+type Kept = { file: string; to: number; stub: boolean };
+type Body = Seen & { state: { stub: boolean; head: object | null } };
 
 /**
  * What each transcript was parsed to, or why it isn't listed, kept between processes so the next one reads only what was
@@ -88,27 +74,28 @@ export class Cache {
 
   /**
    * The transcript as far as it was parsed before, to `read` on from, or null to parse it from its start. Its row counts
-   * only for the very same file, unchanged, or grown with every sampled block of what was parsed as it was, and only with
-   * every record it takes words from as it was.
+   * only for the very same file, unchanged, or grown with every sampled block of what was read as it was (an unfinished
+   * last line too: more may have been written over it, not after it), and only with every record it takes words from as it
+   * was.
    */
   load(path: string, log?: (s: string) => void, own: OwnChecks = {}): Transcript | null {
     this.kept.delete(path);
     const row = this.with((sql) => sql("SELECT seal, body FROM transcripts WHERE path=?").get(path)) as { seal: string; body: string } | null | undefined;
     if (!row || row.seal !== this.seal(path, own, row.body)) return null;
     try {
-      const { file, parsed, sample, state }: Body = JSON.parse(row.body);
+      const { file, to, sample, state }: Body = JSON.parse(row.body);
       const fd = openSync(path, "r");
       try {
         const now = fstatSync(fd, { bigint: true });
         if (fileOf(now) !== file) {
           const [dev, ino, size] = file.split(",");
-          if (String(now.dev) !== dev || String(now.ino) !== ino || now.size <= BigInt(size!) || sampleOf(fd, parsed) !== sample) return null;
+          if (String(now.dev) !== dev || String(now.ino) !== ino || now.size <= BigInt(size!) || sampleOf(fd, to) !== sample) return null;
         }
         // Grown past what decides whether it's listed: decided again, on exactly that much.
         if (!state.head && now.size >= this.head) return null;
         const transcript = Transcript.restore(path, state, fd, log, own);
-        transcript.file = now;
-        this.kept.set(path, { file, parsed, sample, stub: state.stub });
+        transcript.file = now; transcript.seen = { file: fileOf(now), to, sample };
+        this.kept.set(path, { file, to, stub: state.stub });
         return transcript;
       } finally { closeSync(fd); }
     } catch { return null; }
@@ -116,33 +103,25 @@ export class Cache {
 
   /**
    * Keeps what `t` was parsed to: when it's new here, has grown by `SAVE_EVERY`, or with `all`, has changed at all. `out`:
-   * whether it's one that isn't listed whoever has it open, of which only that is kept.
+   * whether it's one that isn't listed whoever has it open, of which only that is kept. One rewritten while this process
+   * read it (`seen`) isn't kept, so the next start is right; an older row of it is of use only if it's still true (`load`).
    */
   save(t: Transcript, out: () => boolean, all = false): void {
-    const kept = this.kept.get(t.path), { parsed } = t;
-    if (!t.file || (kept && !all && kept.stub === t.stub && Math.abs(parsed - kept.parsed) < SAVE_EVERY)) return;
-    const file = fileOf(t.file), stub = out();
-    if (kept && kept.file === file && kept.stub === stub) return;
+    const kept = this.kept.get(t.path), { seen } = t;
+    if (!seen || (kept && !all && kept.stub === t.stub && Math.abs(seen.to - kept.to) < SAVE_EVERY)) return;
+    const stub = out();
+    if (kept && kept.file === seen.file && kept.stub === stub) return;
     this.with((sql) => {
-      let fd: number;
-      try { fd = openSync(t.path, "r"); } catch { return; }
-      try {
-        // Rewritten under a reader that couldn't tell: not kept, so the next start, which reads it all, is right.
-        if (kept && (parsed < kept.parsed || sampleOf(fd, kept.parsed) !== kept.sample)) { sql("DELETE FROM transcripts WHERE path=?").run(t.path); return; }
-        if (t.offset >= this.head && !t.head) {
-          // It grew that long while this process read it. The next one judges it on that much, as if reading it anew.
-          const { cwd, t3, entrypoint } = t.start(this.head);
-          t.head = { cwd, t3, entrypoint };
-        }
-        // One left out on its first records is known by those; any other, only read to its end.
-        if (t.more && !(stub && t.head)) return;
-        const now: Kept = { file, parsed, sample: sampleOf(fd, parsed), stub };
-        // Written to since it was read, perhaps not only at its end: kept once it's been read again.
-        if (fileOf(fstatSync(fd, { bigint: true })) !== file) return;
-        const body = JSON.stringify({ file, parsed, sample: now.sample, state: t.save(stub) as Body["state"] } satisfies Body);
-        sql("INSERT OR REPLACE INTO transcripts VALUES(?,?,?)").run(t.path, this.seal(t.path, t.own, body), body);
-        this.kept.set(t.path, now);
-      } finally { closeSync(fd); }
+      if (t.offset >= this.head && !t.head) {
+        // It grew that long while this process read it. The next one judges it on that much, as if reading it anew.
+        const { cwd, t3, entrypoint } = t.start(this.head);
+        t.head = { cwd, t3, entrypoint };
+      }
+      // One left out on its first records is known by those; any other, only read to its end.
+      if (t.more && !(stub && t.head)) return;
+      const body = JSON.stringify({ ...seen, state: t.save(stub) as Body["state"] } satisfies Body);
+      sql("INSERT OR REPLACE INTO transcripts VALUES(?,?,?)").run(t.path, this.seal(t.path, t.own, body), body);
+      this.kept.set(t.path, { file: seen.file, to: seen.to, stub });
     });
   }
 
