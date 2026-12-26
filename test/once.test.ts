@@ -3,7 +3,7 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import child_process from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, utimesSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
@@ -14,6 +14,7 @@ import { AGENTS } from "../src/policy.ts";
 import { bucketOf, transcriptPaths } from "../src/cursor/paths.ts";
 import { FakeCodex } from "./fixtures/codex/fake-daemon.ts";
 import { NODE, removeDir, WINDOWS } from "./fixtures/platform.ts";
+import { system } from "./fixtures/system.ts";
 
 const FAKES = { claude: "claude/claude.mjs", gemini: "acp/agent.mjs", copilot: "acp/agent.mjs", agy: "acp/agent.mjs", "cursor-agent": "cursor/cursor.mjs" };
 const id = "abcdef12-0000-4000-8000-000000000000";
@@ -38,6 +39,8 @@ function home(t: TestContext, extra: Record<string, string> = {}) {
   put(join(gemini, "tmp", "project", "chats", `session-2026-11-21T10-00-${id.slice(0, 8)}.jsonl`), { sessionId: id, projectHash: "h", startTime: at(0), lastUpdated: at(1), kind: "main" },
     { id: "u1", timestamp: at(0), type: "user", content: [{ text: "Do it" }] }, { id: "g1", timestamp: at(1), type: "gemini", content: "Done." });
   writeFileSync(join(gemini, "tmp", "project", ".project_root"), cwd);
+  // Last written when it says: a Gemini begun since, another test's, can't have it open, wherever that runs.
+  utimesSync(join(gemini, "tmp", "project", "chats", `session-2026-11-21T10-00-${id.slice(0, 8)}.jsonl`), new Date(at(1)), new Date(at(1)));
   put(join(cursor, "chats", bucketOf(cwd), id, "meta.json"), { schemaVersion: 1, createdAtMs: Date.now() - 60_000, updatedAtMs: Date.now(), hasConversation: true, cwd });
   put(transcriptPaths(cursor, cwd, id)[0]!, { role: "user", message: { content: [{ type: "text", text: "Do it" }] } }, { role: "assistant", message: { content: [{ type: "text", text: "Done." }] } }, { type: "turn_ended", status: "success" });
 
@@ -123,6 +126,17 @@ test("a one-shot request starts no agent to list its models, and leaves no unuse
   assert.deepEqual(h.starts, []);
   assert.deepEqual(readFileSync(h.acpLog, "utf8").trim().split("\n").map((l) => JSON.parse(l).method).filter((m) => /^session\/(new|load|prompt)$/.test(m)), ["session/load", "session/prompt"]);
   assert.equal(existsSync(join(h.root, "state", "sessions", "gemini", "gemini", "models")), false);
+});
+
+test("a one-shot send to Gemini isn't held up by one of another folder that ends as it's listed", { skip: system?.platform !== "darwin" && "only macOS looks a process's folder up after listing it (systems.test.ts)" }, async (t) => {
+  const h = home(t); let ended = 0;
+  // One whose folder can't be told, and that's still there, could be in any.
+  system!.procs.set(960_000, { pid: 960_000, args: ["gemini"], cwd: null, startMs: Date.now() - 7200_000 });
+  assert.deepEqual(await h.ask("gemini", { action: "send", key: "k0", message: "And this" }), { ok: false, code: "refused", unknown: false }); system!.procs.clear();
+  // Another Gemini, begun before the session was last written, is there for ps and gone for lsof: each time one's listed.
+  const begin = () => { system!.procs.set(950_000 + ++ended, { pid: 950_000 + ended, args: ["gemini"], cwd: "/elsewhere", startMs: Date.now() - 7200_000 }); };
+  begin(); system!.onBegin = (name) => { if (name === "lsof") { system!.procs.clear(); } else if (name === "ps" && !system!.procs.size) begin(); }; t.after(() => { system!.onBegin = null; system!.procs.clear(); });
+  assert.deepEqual(await h.ask("gemini", { action: "send", key: "k1", message: "And this" }), { ok: true }); assert.ok(ended >= 2);
 });
 
 // FakeCodex exposes a Unix socket. On Windows the adapter needs an installed Codex proxy.
