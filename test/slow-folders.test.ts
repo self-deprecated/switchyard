@@ -42,6 +42,8 @@ async function home(t: TestContext, each: number, at: (n: number) => string, pro
   const root = realpathSync(mkdtempSync(join(tmpdir(), "slow-folders-"))), work = join(root, "work");
   mkdirSync(work);
   const db = new FakeDb(join(root, "opencode.db")), found: Found[] = [];
+  // One write to the disk for them all: this runs beside tests that a busy Windows computer already slows.
+  db.db.exec("BEGIN");
   put(join(root, "pi", "extensions", "10and2.ts")); writeFileSync(join(root, "pi", "extensions", "10and2.ts"), `${MARKER}\n`);
   for (let n = 0; n < each * AGENTS.length; n++) {
     const cwd = join(work, at(n)), id = randomUUID(); mkdirSync(cwd, { recursive: true });
@@ -62,6 +64,7 @@ async function home(t: TestContext, each: number, at: (n: number) => string, pro
     } else found.push({ id, cwd, title: null, createdAt: ago(n), started: true, question: null, mtimeMs: Date.parse(ago(n)),
       projection: { first: { text: "Go", at: ago(n) }, replies: [{ runId: "r", messageId: "m", text: "Done.", at: ago(n) }], progress: null, status: "completed", updatedAt: ago(n), lastRunAt: ago(n), wroteAt: ago(n), unanswered: false } } as unknown as Found);
   }
+  db.db.exec("COMMIT");
   const policy = { brain: "wss://brain.invalid/connector", projects: projects ?? [work], actions: ["follow_up", "start_work"], maxRuntimeMode: "full-access", steer: true, answer: true, limits: {}, settledDays: "all",
     ...Object.fromEntries(AGENTS.map((a) => [a, true])) } as unknown as Policy;
   const source = { agent: "gemini", name: "Gemini CLI", worktrees: join(".gemini", "worktrees"), sessions: () => found, open: () => new Set(), dirs: () => [], find: (id: string) => found.find((f) => f.id === id) ?? null, models: async () => [] } as unknown as Source;
@@ -77,29 +80,24 @@ async function home(t: TestContext, each: number, at: (n: number) => string, pro
 }
 
 test("100 sessions in one folder: a list or view looks there no more than for 5", async (t) => {
-  const count = async (each: number, projects?: "*") => {
-    const h = await home(t, each, () => "app", projects), folder = join(h.work, "app"), out: Record<string, number> = {};
+  const count = async (each: number) => {
+    const h = await home(t, each, () => "app"), folder = join(h.work, "app"), out: Record<string, number> = {};
     mkdirSync(join(folder, ".git"));
-    // Its icon is looked for once and kept (icon.ts).
-    h.scanAll(); assert.equal((await h.local.view()).items.length, each * AGENTS.length); assert.equal((await h.local.list()).length, each * AGENTS.length);
-    out.list = (await looks(folder, () => h.local.list())).length;
-    out.view = (await looks(folder, () => h.local.view())).length;
-    out.refusals = (await looks(folder, () => h.local.refusals())).length;
-    out.places = (await looks(folder, () => h.local.places())).length;
-    h.scanAll(); out["list and scan"] = (await looks(folder, () => h.local.list())).length;
-    h.scanAll(); out["view and scan"] = (await looks(folder, () => h.local.view())).length;
+    const all = async (how: string) => {
+      // Its icon is looked for once and kept (icon.ts).
+      h.scanAll(); assert.equal((await h.local.view()).items.length, each * AGENTS.length); assert.equal((await h.local.list()).length, each * AGENTS.length);
+      for (const [name, run] of [["list", () => h.local.list()], ["view", () => h.local.view()], ["refusals", () => h.local.refusals()], ["places", () => h.local.places()]] as const) out[`${name}, ${how}`] = (await looks(folder, run)).length;
+      for (const name of ["list", "view"] as const) { h.scanAll(); out[`${name} and scan, ${how}`] = (await looks(folder, () => h.local[name]())).length; }
+    };
+    await all("some projects"); h.policy.projects = "*"; await all("every project");
     // An organization's ceiling on projects has each row's folder checked as it's listed.
-    h.local.setCeiling({ projects: [folder] }); await h.local.list();
-    out["list under a ceiling"] = (await looks(folder, () => h.local.list())).length;
-    out["view under a ceiling"] = (await looks(folder, () => h.local.view())).length;
+    h.local.setCeiling({ projects: [folder] }); await all("a ceiling");
     return out;
   };
-  for (const projects of [undefined, "*"] as const) {
-    const few = await count(1, projects), many = await count(20, projects);
-    assert.deepEqual(many, few);
-    // Whether it can be seen, its .git, and for a view whether it's there: a few, by how each system resolves a path.
-    assert.ok(many.list! <= 10 && many.view! <= 12 && many.refusals! <= 5, JSON.stringify(many));
-  }
+  const few = await count(1), many = await count(20);
+  assert.deepEqual(many, few);
+  // Whether it can be seen, its .git, and for a view whether it's there: a few, by how each system resolves a path.
+  for (const how of ["some projects", "every project", "a ceiling"]) assert.ok(many[`list, ${how}`]! <= 10 && many[`view, ${how}`]! <= 12 && many[`refusals, ${how}`]! <= 5, JSON.stringify(many));
 });
 
 test("100 sessions in 100 folders: each is looked at once, and the checkout they're all in once, not 100 times", async (t) => {
