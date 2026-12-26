@@ -1,9 +1,11 @@
 // The connector runs on the T3 host, so it mints its own narrowly scoped session with T3's CLI
 // instead of a pairing flow. The token lives only in memory; the session is revoked on shutdown
 // and expires on its own if the connector dies.
-import { execFileCommand } from "../command.ts";
+import { spawnSync } from "node:child_process";
+import { execFileCommand, resolveCommand } from "../command.ts";
 
-export type T3Session = { token: string; sessionId: string; expiresAt: string };
+/** `kept`: an earlier call's (kept.ts), so T3 may have forgotten it since. */
+export type T3Session = { token: string; sessionId: string; expiresAt: string; kept?: boolean };
 
 /** Read the thread list, usage summaries and run thread commands (no provider management, file or terminal access). */
 export const CONNECTOR_SCOPES = ["orchestration:read", "orchestration:operate", "diagnostics:read"] as const;
@@ -32,4 +34,12 @@ export async function issueSession(opts: { cli: Cli; label: string; ttl: string;
 
 export async function revokeSession(cli: Cli, sessionId: string): Promise<void> {
   await t3(cli, ["auth", "session", "revoke", sessionId]);
+}
+
+/** `revokeSession` as the process ends, when only what's waited for on the spot still happens. */
+export function revokeSessionNow(cli: Cli, sessionId: string, timeout: number): void {
+  try {
+    const r = resolveCommand(cli[0]!, [...cli.slice(1), "auth", "session", "revoke", sessionId]);
+    spawnSync(r.file, r.args, { stdio: "ignore", windowsHide: true, timeout, ...(r.verbatim ? { windowsVerbatimArguments: true } : {}) });
+  } catch { /* its ttl ends it */ }
 }
