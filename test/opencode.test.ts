@@ -22,7 +22,7 @@ import { fromStorage, runSteps, withDb } from "../src/opencode/db.ts";
 import { Serve } from "../src/opencode/serve.ts";
 import type { Rule } from "../src/opencode/rules.ts";
 import type { Policy } from "../src/policy.ts";
-import type { Action, LaunchProfile } from "../src/contract.ts";
+import type { Action, LaunchProfile, WorkItem } from "../src/contract.ts";
 import { FakeDb } from "./fixtures/opencode/db.ts";
 import { fakeOpenCode, AGENTS } from "./fixtures/opencode/server.ts";
 import { fakeBun } from "./fixtures/opencode/bun.ts";
@@ -44,7 +44,7 @@ const freePort = () => new Promise<number>((done) => {
   const s = createServer(); s.listen(0, "127.0.0.1", () => { const { port } = s.address() as { port: number }; s.close(() => done(port)); });
 });
 
-function harness(t: TestContext, o: { v2?: boolean; policy?: Partial<Policy>; acceptanceTimeoutMs?: number; agentTimeoutMs?: number } = {}) {
+function harness(t: TestContext, o: { v2?: boolean; policy?: Partial<Policy>; acceptanceTimeoutMs?: number; agentTimeoutMs?: number; defaultCache?: boolean } = {}) {
   const root = mkdtempSync(join(tmpdir(), "driver-opencode-test-"));
   const data = join(root, "data"), live = join(root, "live"), state = join(root, "state"), cwd = join(root, "lap-timer");
   for (const d of [data, live, state, join(cwd, ".git")]) mkdirSync(d, { recursive: true });
@@ -58,7 +58,7 @@ function harness(t: TestContext, o: { v2?: boolean; policy?: Partial<Policy>; ac
   writeFileSync(serveConfig, JSON.stringify({ db: db.path, log: serveLog })); writeFileSync(serveLog, "");
   const old = process.env.FAKE_OPENCODE; process.env.FAKE_OPENCODE = serveConfig;
   const options = { policy, dataDir: data, configDir: join(root, "config"), liveDir: live, opencodeCommand: nodeCommand(o.v2 ? resolve(import.meta.dirname, "fixtures/opencode/fake-v2.ts") : FAKE_OPENCODE), db: join(root, "driver.db"), stateDir: state,
-    log: (m: string) => logs.push(m), readCacheMs: 0, scanProcesses: false, acceptanceTimeoutMs: o.acceptanceTimeoutMs ?? 1500, agentTimeoutMs: o.agentTimeoutMs };
+    log: (m: string) => logs.push(m), readCacheMs: o.defaultCache ? undefined : 0, scanProcesses: false, acceptanceTimeoutMs: o.acceptanceTimeoutMs ?? 1500, agentTimeoutMs: o.agentTimeoutMs };
   const adapter = new OpenCodeAdapter(options);
   const fakes: { close: () => Promise<void> }[] = [];
   /**
@@ -129,7 +129,7 @@ test("a change made before a new watch is live shows with no event, by one more 
   Object.defineProperty(process, "platform", { ...platform, value: "darwin" }); t.after(() => { Object.defineProperty(process, "platform", platform); });
   const { adapter, db, cwd, data } = harness(t), wal = db.path + "-wal", seen = new Set<string>();
   const once = (adapter as any).scanOnce; let scans = 0;
-  (adapter as any).scanOnce = async (ask: boolean) => { scans++; await once.call(adapter, ask); listeners.get(data)?.("change", "opencode.db-shm"); };
+  (adapter as any).scanOnce = async (...how: unknown[]) => { scans++; await once.call(adapter, ...how); listeners.get(data)?.("change", "opencode.db-shm"); };
   adapter.watch((ids) => { for (const id of ids) seen.add(id); });
   await adapter.start();
   assert.ok(listeners.has(wal) && listeners.has(data));
@@ -942,7 +942,7 @@ test("a `ps` that ended while this process was frozen past its timeout is still 
   process.env.PATH = `${bin}:${path}`;
   const found = processes();
   setTimeout(() => freeze(3200), 25);
-  assert.deepEqual((await found).map((p) => p.pid), [process.ppid]);
+  assert.deepEqual((await found)?.map((p) => p.pid), [process.ppid]);
 });
 
 /** Makes a fake OpenCode hang: what it's asked from now on is kept in `open`, unanswered, until `resume`; `lost` leaves those unanswered for good. */
@@ -1072,12 +1072,109 @@ test("a terminal on a port that answers nothing is asked for its health once, an
   t.after(async () => { process.env.PATH = path; await adapter.close(); await fake.close(); });
   await adapter.start();
   for (let i = 0; i < 5; i++) assert.equal((await adapter.list()).length, 1);
+  await until(() => held.open.length === 2);
   assert.deepEqual(held.open.map(([req]) => req.url), ["/global/health", "/global/health"], "once, and the question left open");
   assert.match((await adapter.check(follow(mine, "x"))) ?? "", /can't reach/);
   held.resume();
   await until(() => !adapter.refusals()[mine]);
   assert.deepEqual(await adapter.execute(follow(mine, "Go on"), "k"), { ok: true });
   assert.equal(fake.writes().length, 1);
+});
+
+/** Which sessions each scan reads the messages and parts of, from here on: "all", or their ids. */
+function countReads(t: TestContext) {
+  const all = StatementSync.prototype.all, reads: (string[] | "all")[] = [];
+  t.mock.method(StatementSync.prototype, "all", function (this: any, ...args: any[]) {
+    if (/AS p\s+FROM session s/.test(this.sourceSQL)) reads.push(args[2] ? "all" : JSON.parse(args[3]));
+    return (all as any).apply(this, args);
+  });
+  return reads;
+}
+
+test("a report reads its own session's rows and no other's, and sees any edit or deletion there", async (t) => {
+  const h = harness(t), at = Date.now() - 3600_000;
+  const ids = [1, 2, 3].map((n) => h.db.finished(h.cwd, `Ask ${n}`, `Reply ${n}`, { title: `S${n}`, at: at - n }));
+  await h.adapter.start();
+  assert.equal((await h.adapter.list()).length, 3);
+  const reads = countReads(t), id = ids[1]!;
+  assert.equal((await h.adapter.report(id)).text, "Reply 2");
+  // As a program can through OpenCode's server: an old part edited in place, moving no time of the session's.
+  h.db.db.prepare(`UPDATE part SET data = json_set(data, '$.text', 'Edited'), time_updated = ? WHERE session_id = ? AND data LIKE '%Reply 2%'`).run(Date.now(), id);
+  assert.equal((await h.adapter.report(id)).text, "Edited");
+  assert.equal((await h.adapter.replies(id))[0]!.text, "Edited");
+  h.db.db.prepare("DELETE FROM part WHERE session_id = ?").run(id); h.db.db.prepare("DELETE FROM message WHERE session_id = ?").run(id);
+  assert.equal(await h.adapter.firstAsk(id), null);
+  assert.ok(reads.length >= 4 && reads.every((l) => l !== "all" && l.length === 1 && l[0] === id), JSON.stringify(reads));
+  h.db.db.prepare("UPDATE session SET time_archived = 1 WHERE id = ?").run(id);
+  await assert.rejects(h.adapter.report(id), /isn't visible/);
+  assert.equal((await h.adapter.list()).length, 2);
+  assert.equal(reads.at(-1), "all", "a list reads them all");
+});
+
+test("while OpenCode writes, all sessions are read every 3 s and only those with new rows in between; whatever that leaves out is told within 3 s, and there it ends", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  const h = harness(t), adapter = h.adapter as any, old = Date.now() - 3 * 3600_000;
+  const [a, b, c] = [1, 2, 3].map((n) => h.db.finished(h.cwd, `Ask ${n}`, `Reply ${n}`, { title: `S${n}`, at: old - n * 1000 })) as [string, string, string];
+  t.mock.method(adapter, "watchPaths", () => {});
+  await h.adapter.start();
+  const told: string[] = [], reads = countReads(t);
+  h.adapter.watch((ids) => { told.push(...ids); });
+  const pass = async (ms: number) => { t.mock.timers.tick(ms); while (adapter.scanning) await adapter.scanning; };
+  /** A file event, looked into 250 ms later. */
+  const event = () => { adapter.schedule(); return pass(250); };
+  h.db.user(a, "More", { at: Date.now() });
+  await event(); assert.deepEqual([reads.splice(0), told.splice(0)], [[[a]], [a]]);
+  // Edited in place, or renamed: no new row, so nothing yet, though the one with new rows is still read each time.
+  h.db.db.prepare("UPDATE part SET data = json_set(data, '$.text', 'Edited'), time_updated = ? WHERE session_id = ? AND data LIKE '%Reply 2%'").run(Date.now(), b);
+  h.db.db.prepare("UPDATE session SET title = 'Renamed' WHERE id = ?").run(c);
+  await event(); await event(); assert.deepEqual([reads.splice(0), told.splice(0)], [[[a], [a]], []]);
+  await pass(2249); assert.equal(reads.length, 0);
+  await pass(1); assert.deepEqual([reads.splice(0), told.splice(0).sort()], [["all"], [b, c].sort()], "3 s after the last whole one");
+  await pass(29_000); assert.equal(reads.length, 0, "and there it ends");
+  // An event a while later reads them all itself. One a list has already seen to brings no more.
+  await event(); assert.deepEqual(reads.splice(0), ["all"]);
+  await event(); await pass(10); await h.adapter.list(); assert.equal(reads.splice(0).at(-1), "all");
+  await pass(10_000); assert.equal(reads.length, 0);
+  // Written to without a pause, 4 times a second for 21 s.
+  for (let i = 0; i < 84; i++) await event();
+  assert.equal(reads.filter((r) => r === "all").length, 7);
+  assert.ok(reads.length <= 84 + 7, "one read a look, and the whole ones that fell due");
+  // Who's running what has changed, or the newest row seen is gone (a restored database): it may be any session.
+  await pass(10_000); await event(); const fake = await h.tui(); fake.state.status = { [b]: { type: "busy" } };
+  reads.length = 0; await event(); assert.deepEqual(reads.splice(0), ["all"]);
+  h.db.db.prepare("DELETE FROM part WHERE rowid = (SELECT max(rowid) FROM part)").run();
+  await event(); assert.deepEqual(reads, ["all"]);
+});
+
+test("tables without row numbers, as another OpenCode could make them, are read whole each time", async (t) => {
+  const h = harness(t), id = h.db.finished(h.cwd);
+  const made = h.db.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'part'").get() as { sql: string };
+  h.db.db.exec(`ALTER TABLE part RENAME TO was; ${made.sql} WITHOUT ROWID; INSERT INTO part SELECT * FROM was; DROP TABLE was`);
+  await h.adapter.start();
+  const looks = countReads(t);
+  assert.equal((await h.adapter.list()).length, 1); assert.equal((await h.adapter.report(id)).text, "Added the lap counter.");
+  h.db.user(id, "Another"); await (h.adapter as any).look();
+  assert.equal((await h.adapter.list())[0]!.status, "idle");
+  assert.ok(looks.length >= 4 && looks.every((l) => l === "all"));
+});
+
+test("reads share a listing of processes for 10 s; a check before a send takes its own, a terminal closed since is gone at once, and a listing that fails isn't kept", { skip: WINDOWS && "no ps there" }, async (t) => {
+  const h = harness(t), bin = join(h.root, "bin"), calls = join(h.root, "calls"), path = process.env.PATH, id = h.db.finished(h.cwd);
+  const terminal = spawn(NODE, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" }); t.after(() => { terminal.kill("SIGKILL"); });
+  mkdirSync(bin); writeFileSync(calls, "");
+  const ps = (does: string) => { writeFileSync(join(bin, "ps"), `#!/bin/sh\necho x >> "${calls}"\n${does}\n`); chmodSync(join(bin, "ps"), 0o755); };
+  const count = () => readFileSync(calls, "utf8").length / 2, shown = `echo "${terminal.pid} opencode ${h.cwd}"`;
+  ps("exit 1"); process.env.PATH = `${bin}:${path}`;
+  const adapter = new OpenCodeAdapter({ ...h.options, scanProcesses: true });
+  t.after(async () => { process.env.PATH = path; await adapter.close(); });
+  await adapter.start(); await adapter.list(); assert.equal(count(), 2, "one that failed is asked again");
+  ps(shown);
+  for (let i = 0; i < 4; i++) { await adapter.list(); await adapter.report(id); }
+  assert.equal(count(), 3);
+  assert.match(adapter.refusals()[id]!.follow_up!, /can't reach/);
+  assert.match((await adapter.check(follow(id, "x"))) ?? "", /can't reach/); assert.equal(count(), 4);
+  terminal.kill("SIGKILL"); await new Promise((r) => terminal.once("exit", r));
+  await adapter.list(); assert.deepEqual(adapter.refusals(), {}); assert.equal(count(), 4);
 });
 
 test("OpenCode 2 starts and interrupts Driver's own turn, leaving other sessions alone", async (t) => {
@@ -1133,4 +1230,92 @@ test("receipts: only the turn's own parts are looked at, and only a check's outp
   const parts = sql.find((q) => /FROM message m|FROM part p/.test(q))!;
   const plan = (h.db.db.prepare(`EXPLAIN QUERY PLAN ${parts}`).all(id, last) as { detail: string }[]).map((r) => r.detail).join("; ");
   assert.match(plan, /p USING INDEX part_message_id_id_idx/, plan);
+});
+
+// What a terminal does is told as it changes, with the cache a host has (the tests above have none). Nothing here lists
+// or reads by itself, which would look again: only the adapter's own looks count. Without them the next is the 30 s
+// rescan, so the wait can be long enough for a slow machine.
+const TOLD_MS = 12_000;
+/** Makes `change` just as `wait` ms have passed since OpenCode was last asked, and waits until a listener finds `ok`. */
+async function tells(h: ReturnType<typeof harness>, id: string, what: string, wait: number, change: () => unknown, ok: (i: WorkItem) => boolean) {
+  await h.adapter.check({ kind: "settle", itemId: id }); // Asks it now; settles nothing.
+  await pause(wait);
+  let found = false;
+  const stop = h.adapter.watch(() => { void h.adapter.list().then((items) => { found ||= items.some((i) => i.id === id && ok(i)); }); });
+  await change();
+  try { await until(() => found, TOLD_MS); } catch { assert.fail(`${what}, ${wait} ms after OpenCode was asked, was never told`); } finally { stop(); }
+}
+const asks = (fake: { seen: { path: string }[] }) => fake.seen.filter((s) => s.path === "/session/status").length;
+const QUESTION = (id: string) => ({ id: `que_${id}`, sessionID: id, questions: [{ question: "Which?", header: "Which", options: [{ label: "A", description: "" }] }] });
+
+test("a turn's start, its end, an error, a question and a permission are told at once, however lately OpenCode was asked", async (t) => {
+  const h = harness(t, { defaultCache: true }), id = h.db.finished(h.cwd), fake = await h.tui();
+  await h.adapter.start(); await until(() => fake.streams.size === 1);
+  const busy = () => { fake.state.status = { [id]: { type: "busy" } }; fake.say("session.status"); };
+  const running = (i: WorkItem) => i.status === "running", done = (i: WorkItem) => i.status === "completed";
+  await tells(h, id, "a turn's start", 0, busy, running);
+  await tells(h, id, "its end", 300, () => { fake.state.status = {}; fake.say("session.idle"); }, done);
+  await tells(h, id, "a second turn's start", 600, busy, running);
+  await tells(h, id, "a question", 100, () => { fake.state.questions = [QUESTION(id)]; fake.say("question.asked"); }, (i) => i.questionKind === "input");
+  await tells(h, id, "its answer", 500, () => { fake.state.questions = []; fake.say("question.replied"); }, running);
+  await tells(h, id, "a permission", 200, () => { fake.state.permissions = [{ id: "per_1", sessionID: id, permission: "bash", patterns: ["ls"], metadata: {} }]; fake.say("permission.asked"); }, (i) => i.questionKind === "approval");
+  await tells(h, id, "an error", 400, () => { fake.state.permissions = []; fake.state.status = {}; fake.say("session.error"); }, done);
+});
+
+test("a terminal killed mid-turn is told at once, from its event stream's end", async (t) => {
+  const h = harness(t, { defaultCache: true }), id = h.db.finished(h.cwd), fake = await h.tui();
+  fake.state.status = { [id]: { type: "busy" } };
+  await h.adapter.start(); await until(() => fake.streams.size === 1);
+  assert.equal((await h.adapter.list())[0]!.status, "running");
+  await tells(h, id, "its end", 200, () => fake.close(), (i) => i.status === "completed");
+});
+
+test("a change that comes while OpenCode is being asked is told, not lost with the answer from before it", async (t) => {
+  const h = harness(t, { defaultCache: true }), id = h.db.finished(h.cwd), fake = await h.tui();
+  fake.state.status = { [id]: { type: "busy" } };
+  await h.adapter.start(); await until(() => fake.streams.size === 1);
+  await tells(h, id, "its end", 0, async () => {
+    let answer = () => {}; fake.state.hold = new Promise((r) => { answer = r; });
+    const before = asks(fake), check = h.adapter.check({ kind: "settle", itemId: id });
+    await until(() => asks(fake) > before);
+    fake.state.status = {}; fake.say("session.idle");
+    await pause(400); // The look it starts comes meanwhile, and waits for the one that's asking.
+    fake.state.hold = null; answer(); await check;
+  }, (i) => i.status === "completed");
+});
+
+test("news OpenCode sent no event of is told once its last answer is a second old, and then it's left alone", async (t) => {
+  const h = harness(t, { defaultCache: true }), id = h.db.finished(h.cwd), other = h.db.finished(h.cwd), fake = await h.tui();
+  await h.adapter.start(); await until(() => fake.streams.size === 1);
+  // A write in the database starts a look that goes by the answer from just before.
+  await tells(h, id, "a turn's start", 0, () => { fake.state.status = { [id]: { type: "busy" } }; h.db.user(other, "Hello"); }, (i) => i.status === "running");
+  const second = await h.tui(h.cwd, 1); second.state.status = { [other]: { type: "busy" } };
+  await until(() => second.streams.size === 1, TOLD_MS); // Its announcement did the same.
+  // What was still to be looked at is, and then nothing is asked: a look that led to the next would come within 2 s.
+  let n = asks(fake), since = Date.now();
+  await until(() => { if (asks(fake) !== n) { n = asks(fake); since = Date.now(); } return Date.now() - since > 2500; }, TOLD_MS);
+});
+
+test("a streaming reply has OpenCode asked at most once a second, and its end is still told", async (t) => {
+  const h = harness(t, { defaultCache: true }), id = h.db.finished(h.cwd), fake = await h.tui();
+  fake.state.status = { [id]: { type: "busy" } };
+  await h.adapter.start(); await until(() => fake.streams.size === 1);
+  await pause(1100);
+  const from = asks(fake), at = Date.now(), u = h.db.user(id, "Go on");
+  while (Date.now() - at < 3500) { h.db.assistant(id, u, { text: "More" }); fake.say("message.updated"); fake.say("message.part.updated"); await pause(20); }
+  const n = asks(fake) - from, most = Math.floor((Date.now() - at) / 1000) + 1;
+  assert.ok(n >= 1 && n <= most, `asked ${n} times, at most ${most}`);
+  await tells(h, id, "its end", 50, () => { h.db.assistant(id, u, { text: "Done" }); fake.state.status = {}; fake.say("session.idle"); }, (i) => i.status === "completed");
+});
+
+test("10 & 2's own server: a turn's start, a question and its end are told at once too", async (t) => {
+  const h = harness(t, { defaultCache: true }), id = h.db.finished(h.cwd);
+  await h.adapter.start();
+  assert.deepEqual(await h.adapter.execute(follow(id, "More"), "own-news"), { ok: true });
+  await h.adapter.check({ kind: "settle", itemId: id });
+  await until(() => h.serve.log().some((l) => l.path === "/global/event"));
+  const status = { [id]: { type: "busy" } };
+  await tells(h, id, "a turn's start", 0, () => h.serve.script({ status, say: "session.status" }), (i) => i.status === "running");
+  await tells(h, id, "a question", 300, () => h.serve.script({ status, questions: [QUESTION(id)], say: "question.asked" }), (i) => i.pendingQuestion);
+  await tells(h, id, "its end", 100, () => h.serve.script({ say: "session.idle" }), (i) => i.status === "completed");
 });
