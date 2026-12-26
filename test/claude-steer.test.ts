@@ -376,6 +376,13 @@ test("a background start Claude Code refuses before starting anything runs headl
   assert.ok(h.logs.some((l) => /background start refused \(Workspace not trusted\)/.test(l)));
 });
 
+test("a background start whose word comes after a failed exit isn't run again headless", async (t) => {
+  env(t, "FAKE_CLAUDE_BG", "1"); env(t, "FAKE_CLAUDE_BG_LATE", "1");
+  const h = harness(t), f = h.completed(undefined, h.cwd, "auto"); await h.adapter.start();
+  assert.deepEqual(await h.adapter.execute({ kind: "follow_up", itemId: f.id, message: "Only once" }, "bg-late"), { ok: true });
+  assert.equal(calls(h.config).length, 1);
+});
+
 test("a background start with no evidence of the words is unknown and never repeated", async (t) => {
   env(t, "FAKE_CLAUDE_BG", "1"); env(t, "FAKE_CLAUDE_NEVER_ECHO", "1");
   const h = harness(t, { acceptanceTimeoutMs: 100 }), f = h.completed(undefined, h.cwd, "auto"); await h.adapter.start();

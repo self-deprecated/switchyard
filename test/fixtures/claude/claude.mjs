@@ -4,6 +4,7 @@ import { mkdirSync, writeFileSync, appendFileSync, unlinkSync, existsSync, readF
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
+import { spawn } from "node:child_process";
 
 const args = process.argv.slice(2);
 // Claude Code's own name for a working folder's transcripts (kept apart from the connector's, which the tests check).
@@ -24,6 +25,12 @@ if (args.includes("--bg")) {
   mkdirSync(folder, { recursive: true });
   const message = args[args.indexOf("--") + 1];
   if (process.env.FAKE_CLAUDE_NEVER_ECHO !== "1") appendFileSync(join(folder, `${id}.jsonl`), JSON.stringify({ type: "user", sessionId: id, cwd: where, entrypoint: "cli", origin: { kind: "human" }, timestamp: new Date().toISOString(), version: "2.1.321", permissionMode: value("--permission-mode"), uuid: randomUUID(), message: { role: "user", content: message } }) + "\n");
+  if (process.env.FAKE_CLAUDE_BG_LATE === "1") {
+    // The line that says it started comes after its exit, which looks like a failure. Its writer is detached: Windows ends
+    // any other with this process.
+    spawn(process.execPath, ["-e", "setTimeout(() => console.log(process.argv[1]), 400)", `backgrounded · ${id.slice(0, 8)}`], { detached: true, windowsHide: true, stdio: ["ignore", "inherit", "ignore"] }).unref();
+    process.exit(1);
+  }
   console.log(`backgrounded · ${id.slice(0, 8)}${args.includes("--name") ? ` · ${value("--name")}` : ""}`);
   process.exit(0);
 }

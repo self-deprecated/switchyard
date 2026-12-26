@@ -107,6 +107,8 @@ const ASKING = ["AskUserQuestion", "ExitPlanMode"];
  * harness on a loaded machine, 3 December).
  */
 const HOOK_WAIT_MS = 5000;
+/** What `claude --bg` says once it has started a session: its short id. */
+const STARTED = /backgrounded · ([0-9a-f]{8})/;
 /** An answer to one question (a tap) the hook no longer holds: sent, it would be a message, and leave the question open. */
 const NOT_HELD = "It's asking in its terminal now, where 10 & 2 can't answer it. Answer it there.";
 /**
@@ -896,10 +898,16 @@ export class ClaudeAdapter implements Adapter {
         child.stdout!.on("data", (b) => { out += b.toString(); });
         child.stderr!.on("data", (b) => { out += b.toString(); });
         child.on("error", () => { clearTimeout(timer); resolve({ code: -1, out }); });
-        child.on("exit", (code) => { clearTimeout(timer); resolve({ code, out }); });
+        // Its exit can be seen before the line that says it started, and a start taken for refused is run again below. So
+        // it's all read first; only a start that said so isn't waited for further, as what it started may hold the pipe.
+        let code: number | null | undefined;
+        const named = () => { if (code !== undefined && STARTED.test(out)) { clearTimeout(timer); resolve({ code, out }); } };
+        child.stdout!.on("data", named);
+        child.on("exit", (c) => { code = c; named(); });
+        child.on("close", (c) => { clearTimeout(timer); resolve({ code: c, out }); });
       } catch { resolve({ code: -1, out }); }
     });
-    const short = /backgrounded · ([0-9a-f]{8})/.exec(ran.out)?.[1];
+    const short = STARTED.exec(ran.out)?.[1];
     const copy = /started a copy (?:of that conversation )?as ([0-9a-f]{8})/.exec(ran.out)?.[1];
     if (!short && ran.code !== null && ran.code !== 0) {
       this.opts.log(`claude: background start refused (${ran.out.trim().split("\n").at(-1)?.slice(0, 200) ?? `exit ${ran.code}`}); running it headless`);

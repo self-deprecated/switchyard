@@ -5,7 +5,7 @@
 //   models                           prints a model list
 //   -p … --resume <id>               reads the words on stdin, records them and "ACK <words>" as a finished turn
 // Every run's arguments (and the words) are appended to $FAKE_CURSOR_LOG as JSON lines. $FAKE_CURSOR_FAIL=1 exits 1
-// before writing anything; $FAKE_CURSOR_SLOW=<ms> waits that long before answering.
+// before writing anything, =said once it has printed the words, as Cursor does just before it sends them; $FAKE_CURSOR_SLOW=<ms> waits that long before answering.
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
@@ -32,6 +32,7 @@ if (args[0] === "create-chat") {
   for await (const chunk of process.stdin) words += chunk;
   const id = args[args.indexOf("--resume") + 1];
   log({ args, cwd, words });
+  if (process.env.FAKE_CURSOR_FAIL === "said") console.log(JSON.stringify({ type: "user", message: { role: "user", content: [{ type: "text", text: words }] }, session_id: id }));
   if (process.env.FAKE_CURSOR_FAIL) process.exit(1);
   const dir = chatDir(id);
   mkdirSync(dir, { recursive: true });
