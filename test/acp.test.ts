@@ -24,7 +24,7 @@ import { createServer } from "node:net";
 import { spawn, type ChildProcess } from "node:child_process";
 import type { Action, LaunchProfile } from "../src/contract.ts";
 import type { Policy } from "../src/policy.ts";
-import { answered, LATE_MS, NEVER_MS, unknown } from "./fixtures/ending.ts";
+import { answered, leaveBehind, NEVER_MS, unknown } from "./fixtures/ending.ts";
 import { NODE, nodeBin, nodeCommand, removeDir, SLOW, WINDOWS } from "./fixtures/platform.ts";
 
 const agentScript = resolve(import.meta.dirname, "fixtures", "acp", "agent.mjs");
@@ -361,7 +361,13 @@ function harness(t: TestContext, opts: Opts = {}) {
   const logs: string[] = [];
   const adapter = new AcpAdapter({ policy, source, db: join(root, "gemini.db"), stateDir: join(root, "state"), nodeBin, entryScript: opts.runner ?? runner, readCacheMs: 0,
     log: (s) => logs.push(s), acceptanceTimeoutMs: opts.acceptanceTimeoutMs ?? 8000 * SLOW });
-  t.after(async () => { await adapter.close(); for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k]; Object.assign(process.env, saved); removeDir(root); });
+  /** Whether a turn's runner is still going. It runs in the project, as its agent does, and goes on when the adapter closes. */
+  const running = () => (adapter as any).store.runs().length > 0;
+  t.after(async () => {
+    // Windows removes no folder a process runs in.
+    try { await until(() => !running(), 10_000); }
+    finally { await adapter.close(); for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k]; Object.assign(process.env, saved); removeDir(root); }
+  });
   /** A session the user had in a terminal, as Gemini writes it. */
   function session(text: string, reply: string, id = randomUUID()) {
     const chats = join(gemini, "tmp", "project", "chats");
@@ -373,7 +379,7 @@ function harness(t: TestContext, opts: Opts = {}) {
     return { id, path };
   }
   const requests = () => readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
-  return { adapter, cwd, root, session, requests, logs, procs };
+  return { adapter, cwd, root, session, requests, logs, procs, running };
 }
 const follow = (itemId: string, message: string): Action => ({ kind: "follow_up", itemId, message });
 const profile = (p: Partial<LaunchProfile> = {}): LaunchProfile => ({ name: "Build", workspace: "root", runtimeMode: "full-access", interactionMode: "default", ...p });
@@ -478,11 +484,22 @@ test("a Gemini that refuses the words and ends is answered then, not at the dead
 });
 
 test("words a Gemini writes after its runner has ended still count", { skip: WINDOWS && "Windows can't say what a process left behind" }, async (t) => {
-  const late = `setTimeout(() => fs.appendFileSync(process.env.LATE_FILE, JSON.stringify({ id: "late", timestamp: new Date().toISOString(), type: "user", content: [{ text }] }) + "\\n"), ${LATE_MS});`;
+  const late = leaveBehind("process.env.LATE_FILE", `JSON.stringify({ id: "late", timestamp: new Date().toISOString(), type: "user", content: [{ text }] }) + "\\n"`);
   const h = harness(t, { command: refusing(t, late), acceptanceTimeoutMs: NEVER_MS }), s = h.session("Ask", "Answer");
   process.env.LATE_FILE = s.path;
   await h.adapter.start();
   assert.deepEqual(await answered(h.adapter.execute(follow(s.id, "Late but taken"), "late")), { ok: true });
+});
+
+test("a turn's run ends only once its agent has, even one that doesn't end when its input closes", async (t) => {
+  const h = harness(t, { command: refusing(t, "fs.writeFileSync(process.env.AGENT_PID, String(process.pid)); setInterval(() => {}, 1000);"), acceptanceTimeoutMs: 2000 * SLOW }), s = h.session("Ask", "Answer");
+  const file = process.env.AGENT_PID = join(h.root, "agent.pid");
+  await h.adapter.start();
+  const sent = h.adapter.execute(follow(s.id, "Anyone there?"), "stays");
+  await until(() => existsSync(file)); await until(() => !h.running(), 10_000);
+  const pid = Number(readFileSync(file, "utf8")); t.after(() => { try { process.kill(pid, "SIGKILL"); } catch { /* gone, as it should be */ } });
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" }, "the agent has exited");
+  await sent;
 });
 
 test("only an agent known to write its own sessions is taken at its end", () => {

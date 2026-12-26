@@ -42,7 +42,10 @@ export function assertPrivate(path: string, mode = 0o600) {
 /** How much longer to wait for a process to start: Windows starts them several times slower, and scans each. */
 export const SLOW = WINDOWS ? 3 : 1;
 
-/** Removes a test's folder, retrying while a process that just ended still holds a file in it (Windows). */
+/**
+ * Removes a test's folder, retrying while a process that just ended still holds a file in it (Windows). One that still runs
+ * in the folder has to be waited for first: Node 22 doesn't try again to remove a folder that's in use itself.
+ */
 export const removeDir = (dir: string) => rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 
 /** A fake command, as the adapters take one: run by Node (NODE), since Windows can't start a script by itself. */

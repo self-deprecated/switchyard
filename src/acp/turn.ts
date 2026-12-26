@@ -42,7 +42,10 @@ export function changes(turn: Turn, current: { mode: string | null; options: Rec
   return out;
 }
 
-/** Reads the turn from `input`, runs it, and resolves with the exit code. */
+/**
+ * Reads the turn from `input`, runs it, and resolves with the exit code once the agent has exited: the connector takes this
+ * process's end for the run's, after which the session may be sent to again, or its folder removed.
+ */
 export async function runAcpTurn(input: NodeJS.ReadableStream = process.stdin, out: (line: string) => void = (l) => { try { process.stdout.write(l + "\n"); } catch { /* the connector stopped listening */ } }): Promise<number> {
   process.stdout.on("error", () => {});
   let text = "";
@@ -63,7 +66,7 @@ export async function runAcpTurn(input: NodeJS.ReadableStream = process.stdin, o
     if (currentSession) {
       try { client.notify("session/cancel", { sessionId: currentSession }); } catch { /* closing */ }
     }
-    killTimer = setTimeout(() => client.stop(), 1500);
+    killTimer = setTimeout(() => void client.stop(), 1500);
     killTimer.unref();
   };
   process.once("SIGTERM", onStop);
@@ -95,14 +98,14 @@ export async function runAcpTurn(input: NodeJS.ReadableStream = process.stdin, o
     clearTimeout(killTimer);
     process.off("SIGTERM", onStop);
     process.off("SIGINT", onStop);
-    client.stop();
+    await client.stop();
     return 0;
   } catch (e) {
     clearTimeout(killTimer);
     process.off("SIGTERM", onStop);
     process.off("SIGINT", onStop);
     out(JSON.stringify({ error: (e as Error).message }));
-    client.stop();
+    await client.stop();
     return 1;
   }
 }

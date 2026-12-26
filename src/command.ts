@@ -184,10 +184,10 @@ export function spawnCommand(command: string, args: string[], options: SpawnOpti
 const ENDED_MS = process.platform === "win32" ? 3000 : 1000;
 /**
  * Whether a detached run has ended and nothing it started can still write: asked before each look at the run's files,
- * and once it says so that look is the last one needed. A run that ended may leave the agent behind (its runner was
- * killed, or doesn't wait for it to close). Detached, it leads a process group, so on Linux and macOS that group must be
- * empty too; one that can't be asked, or isn't reaped, counts as running. Windows has no such group, so there only a run
- * that can't have left its agent is taken as ended: the agent itself, or a `runner` that ended with 0 (killed, it's 1).
+ * and once it says so that look is the last one needed. A run whose runner was killed may leave the agent behind.
+ * Detached, it leads a process group, so on Linux and macOS that group must be empty too; one that can't be asked, or
+ * isn't reaped, counts as running. Windows has no such group, so there only a run that can't have left its agent is taken
+ * as ended: the agent itself, or a `runner` that ended with 0 (killed, it's 1).
  */
 export function ended(child: ChildProcess, runner = false): () => boolean {
   let code: number | null | undefined, since: number | null = null;
