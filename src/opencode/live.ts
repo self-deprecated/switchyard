@@ -54,7 +54,8 @@ export function call(ep: Endpoint, method: string, path: string, opts: { body?: 
   const target = ep.socket ? { socketPath: ep.socket } : { host: new URL(ep.url!).hostname, port: Number(new URL(ep.url!).port) };
   return new Promise((resolvePromise, reject) => {
     let connected = false;
-    const req = httpRequest({ ...target, method, path, headers }, (res) => {
+    // A connection of its own: OpenCode may be closing one kept since the last call, and what goes out on it is lost.
+    const req = httpRequest({ ...target, method, path, headers, agent: false }, (res) => {
       let out = ""; res.setEncoding("utf8");
       res.on("data", (c) => { if (out.length < 8 * 1024 * 1024) out += c; });
       res.on("end", () => { let body: any = out; try { body = out ? JSON.parse(out) : null; } catch { /* text */ } resolvePromise({ status: res.statusCode ?? 0, body }); });
@@ -166,7 +167,7 @@ export function events(ep: Endpoint, path: string, onEvent: (type: string, props
   const target = ep.socket ? { socketPath: ep.socket } : { host: new URL(ep.url!).hostname, port: Number(new URL(ep.url!).port) };
   let closed = false;
   const done = () => { if (!closed) { closed = true; onClose(); } };
-  const req = httpRequest({ ...target, method: "GET", path, headers }, (res: IncomingMessage) => {
+  const req = httpRequest({ ...target, method: "GET", path, headers, agent: false }, (res: IncomingMessage) => {
     if (res.statusCode !== 200) { res.resume(); done(); return; }
     let buf = ""; res.setEncoding("utf8");
     res.on("data", (c: string) => {
