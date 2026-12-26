@@ -662,7 +662,8 @@ export class OpenCodeAdapter implements Adapter {
   private async arrived(ep: Endpoint, id: string, dir: string, words: string, known: Set<string>): Promise<boolean> {
     const deadline = Date.now() + (this.opts.acceptanceTimeoutMs ?? 15_000);
     let asked = 0;
-    while (Date.now() < deadline && !this.closed) {
+    for (let looked = 0; looked < deadline && !this.closed;) {
+      looked = Date.now(); // One look after the deadline: this process may have been frozen past it.
       try { if (withDb(this.dbPath, (db) => newUserMessages(db, id, known)).some((m) => m.text === words)) return true; } catch { /* locked: next time */ }
       // The process's own view too, once a second, should the database be slow to show it.
       if (Date.now() - asked > 1000) {
