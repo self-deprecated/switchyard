@@ -61,7 +61,8 @@ Keys must be unique per agent and contain 1–128 letters, digits, underscores o
 For persistent, trusted hosts, `createAdapters` exposes the full adapter interface.
 It includes operations beyond the three standalone actions. The host owns the policy,
 ledger, hook setup and lifecycle. Call `start()`, close `adapter` and finally close
-the ledger. The full interface preserves historical unprefixed T3 IDs.
+the ledger. `start()` does not wait for a closed T3 Code: its threads show up when it opens,
+told to `adapter.watch`, and until then `adapter.allLoaded` is false. The full interface preserves historical unprefixed T3 IDs.
 Subpath exports are for connector integration and can change between minor versions.
 
 ## Compatibility
