@@ -683,7 +683,7 @@ export class PiAdapter implements Adapter {
     child.unref();
     const deadline = Date.now() + (this.opts.acceptanceTimeoutMs ?? 15_000);
     let lines: Lines | null = sessionPath ? new Lines(sessionPath, baseline) : null;
-    while (Date.now() < deadline) {
+    for (let looked = 0; looked < deadline;) { looked = Date.now(); // One look after the deadline: this process may have been frozen past it.
       if (!lines) { const path = this.findSession(id, cwd); if (path) lines = new Lines(path); }
       for (const r of lines?.read() ?? []) {
         if (r?.type === "message" && r.message?.role === "user" && textOf(r.message.content).trim() === action.message.trim()) {

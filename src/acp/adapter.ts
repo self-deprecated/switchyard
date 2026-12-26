@@ -577,7 +577,7 @@ export class AcpAdapter implements Adapter {
     child.stdout!.on("error", () => {});
     child.unref(); (child.stdout as any)?.unref?.();
     const deadline = Date.now() + (this.opts.acceptanceTimeoutMs ?? 30_000);
-    while (Date.now() < deadline) {
+    for (let looked = 0; looked < deadline;) { looked = Date.now(); // One look after the deadline: this process may have been frozen past it.
       const f = sessionId ? this.source.find(sessionId) : null;
       if (f?.says(promptText(action.message), starting ? 0 : before)) return finish(starting ? { ok: true, itemId: sessionId! } : { ok: true });
       if (failed || code === NOT_STARTED) return finish({ ok: false, error: `${name} couldn't be started. Check that it's installed on this machine.` });

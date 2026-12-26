@@ -480,7 +480,7 @@ export class CursorAdapter implements Adapter {
     const deadline = Date.now() + (this.opts.acceptanceTimeoutMs ?? 30_000);
     // As the chat keeps them: a long prompt is cut there.
     const words = action.message.trim().slice(0, PROMPT_CHARS).trim();
-    while (Date.now() < deadline) {
+    for (let looked = 0; looked < deadline;) { looked = Date.now(); // One look after the deadline: this process may have been frozen past it.
       let chat = this.chats.get(id);
       if (!chat) { const dir = join(this.chatsDir, bucketOf(cwd), id); chat = new CursorChat(id, dir); this.chats.set(id, chat); }
       chat.read(this.dataDir);

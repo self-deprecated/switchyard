@@ -90,6 +90,21 @@ test("no echo and no new user record returns durable unknown, even after restart
   assert.equal(calls(h.config).length, 1);
 });
 
+test("a record written while this process was frozen past the deadline still counts", async (t) => {
+  env(t, "FAKE_CLAUDE_BEFORE_ACCEPT_MS", "200");
+  const h = harness(t), f = h.completed(); await h.adapter.start();
+  const nap = (ms: number) => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); };
+  // Frozen from when Claude runs until its record is there and the deadline is past.
+  const timer = setInterval(() => {
+    if (!existsSync(join(h.config, "calls.jsonl"))) return;
+    clearInterval(timer);
+    for (let n = 0; n < 500 && !readFileSync(f.path, "utf8").includes("While frozen"); n++) nap(20);
+    nap(h.options.acceptanceTimeoutMs + 100);
+  }, 5);
+  t.after(() => clearInterval(timer));
+  assert.deepEqual(await h.adapter.execute({ kind: "follow_up", itemId: f.id, message: "While frozen" }, "frozen"), { ok: true });
+});
+
 test("a reused key with changed words is rejected before any spawn", async (t) => {
   const h = harness(t), f = h.completed(); await h.adapter.start();
   await h.adapter.execute({ kind: "follow_up", itemId: f.id, message: "One" }, "same");
