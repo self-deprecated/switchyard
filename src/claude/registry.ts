@@ -11,7 +11,7 @@ export function versionAtLeast(v: unknown, minimum: string): boolean {
   for (let i = 0; i < 3; i++) if (parts[i] !== floor[i]) return parts[i]! > floor[i]!;
   return true;
 }
-const newerVersions = new Set<string>();
+export const newerVersions = new Set<string>();
 export function knownVersion(v: unknown, log: (s: string) => void = console.warn): boolean {
   if (!versionAtLeast(v, "2.1.280")) return false;
   if (v !== "2.1.310" && versionAtLeast(v, "2.1.310") && !newerVersions.has(v as string)) {
