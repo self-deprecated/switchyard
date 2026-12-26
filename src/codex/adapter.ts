@@ -132,10 +132,12 @@ const NO_ANSWERS = "Codex is asking a question, and this computer doesn't let 10
 const NOT_CONNECTED = "Codex isn't connected right now.";
 const NO_SUCH_MODEL = "Codex doesn't offer that model now.";
 /**
- * The most threads' turns read at once. Codex's daemon answers calls side by side (measured on 0.180.0, small and
- * 30 MB sessions): 8 at once take a fifth to a seventh of the time of one by one. 16 cost its CPU more than they gain.
+ * The most threads' turns read at once. Codex's daemon answers calls side by side (measured on 0.180.0), but gains by it
+ * only as the session's history is kept. New sessions (paginated): 4 at once take about half the time of one by one for
+ * up to twice the daemon's CPU, and 8 are no quicker for three times it. Older ones (legacy): 4 take about a fifth of the
+ * time and 8 less still, for no more CPU.
  */
-const TURNS_AT_ONCE = 8;
+const TURNS_AT_ONCE = 4;
 /** An answer slower than this has the reads go one by one again: a daemon that's behind mustn't hold up a send too. */
 const QUICK_MS = 250;
 /** How long one read of a thread's turns may take on its own. */
@@ -514,8 +516,10 @@ export class CodexAdapter implements Adapter {
     if (!rpc || !this.opts.policy.codex) return;
     const cutoff = (this.now() - (this.opts.days ?? 14) * 86_400_000) / 1000;
     const seen = new Map<string, Thread>();
+    const alone = this.opts.only ? await this.askAlone(rpc, this.opts.only, cutoff) : null;
+    if (alone) seen.set(alone.id, alone);
     let cursor: string | null = null;
-    for (let page = 0; page < 20; page++) {
+    for (let page = 0; page < 20 && !alone; page++) {
       // Every provider (the default is only the configured one's), interactive sources only (not `codex exec` runs).
       // The first read lets Codex check its index against its session files (slower); later ones read the index only.
       const r: any = await rpc.request("thread/list", { limit: 100, sortKey: "updated_at", sortDirection: "desc", modelProviders: [], archived: false, cursor, useStateDbOnly: this.loaded },
@@ -525,7 +529,8 @@ export class CodexAdapter implements Adapter {
       const last = (r?.data ?? []).at(-1) as Thread | undefined;
       if (!cursor || !last || last.updatedAt < cutoff) break;
     }
-    // Loaded threads count however old: something has them open.
+    // Loaded threads count however old: something has them open. With one thread asked for alone, its subagents at work are
+    // among them, as ever: the list has none (no interactive thread is a subagent, nor has a parent).
     const loaded: string[] = ((await rpc.request("thread/loaded/list", {}))?.data ?? []).filter((id: unknown) => typeof id === "string");
     for (const id of loaded) {
       if (seen.has(id)) continue;
@@ -543,6 +548,31 @@ export class CodexAdapter implements Adapter {
     this.loaded = true;
     this.recompute(first);
     for (const row of this.rows.values()) if ((!this.opts.only || row.thread.id === this.opts.only) && this.waitingFlag(row.thread)) void this.watchQuestion(row.thread.id);
+  }
+  /**
+   * A one-shot call's thread without the list, which has Codex go through a hundred session files a page: its row in
+   * Codex's index (from 0.180.0), if that lists it and its session file bears it out, since only the list has Codex put
+   * right an index that's behind its files. Null for anything else, a Codex that doesn't know the filter too: the list then
+   * says what it always did.
+   */
+  private async askAlone(rpc: CodexRpc, id: string, cutoff: number): Promise<Thread | null> {
+    let t: Thread & { path?: string | null } | undefined;
+    try {
+      const r: any = await rpc.request("thread/list", { limit: 1, sortKey: "updated_at", sortDirection: "desc", modelProviders: [], archived: false, includedThreadIds: [id], useStateDbOnly: true });
+      t = r?.data?.[0];
+    } catch (e) {
+      if (rpc.closed) throw e;
+      return null;
+    }
+    if (t?.id !== id || !this.listed(t) || !t.path) return null;
+    const head = headOf(t.path, 256 * 1024), file = metaOf(head);
+    // The list leaves out one with nothing said in it, though the index may still have it.
+    if (!/"type":"(?:user_message|UserMessage)"/.test(head)) return null;
+    if (file?.id !== id || file.cwd !== t.cwd || file.source !== t.source || (file.originator ?? null) !== (t.originator ?? null) || (file.thread_source ?? null) !== (t.threadSource ?? null)) return null;
+    // An open one is listed however old, and Codex is writing it. Any other's file was last written when the index says, or
+    // something has changed it since (Codex's own are within a second).
+    if (t.status.type !== "notLoaded") return t;
+    try { return t.updatedAt >= cutoff && Math.abs(statSync(t.path).mtimeMs / 1000 - t.updatedAt) < 5 ? t : null; } catch { return null; }
   }
   /** Listed threads whose turns aren't read as they are now: each looked at only when it's next, as it may change meanwhile. */
   private *unread(): Generator<string> {
@@ -1326,6 +1356,18 @@ export class CodexAdapter implements Adapter {
   }
 }
 
+/** A session file's first `most` bytes; empty when it can't be read. */
+function headOf(path: string, most: number): string {
+  try {
+    const fd = openSync(path, "r");
+    try { const b = Buffer.alloc(most); return b.subarray(0, readSync(fd, b, 0, b.length, 0)).toString("utf8"); }
+    finally { closeSync(fd); }
+  } catch { return ""; }
+}
+/** What a session file's first line says of it; null when that isn't whole in its head. */
+function metaOf(head: string): any {
+  try { return JSON.parse(head.split("\n", 1)[0]!)?.payload ?? null; } catch { return null; }
+}
 /** Codex's home: $CODEX_HOME, else ~/.codex. */
 export const defaultCodexHome = (env: NodeJS.ProcessEnv = process.env): string => resolve(env.CODEX_HOME || join(homedir(), ".codex"));
 /**
@@ -1342,12 +1384,8 @@ export function countSessions(home = defaultCodexHome(), days = 14, now = Date.n
     let files: string[];
     try { files = readdirSync(dir).filter((f) => f.startsWith("rollout-") && f.endsWith(".jsonl")); } catch { continue; }
     for (const f of files) {
-      let meta: any = null;
-      try {
-        const fd = openSync(join(dir, f), "r");
-        try { const b = Buffer.alloc(64 * 1024); const len = readSync(fd, b, 0, b.length, 0); meta = JSON.parse(b.subarray(0, len).toString("utf8").split("\n")[0]!)?.payload; }
-        finally { closeSync(fd); }
-      } catch { /* unreadable or a long first line: counted */ }
+      // Unreadable, or a long first line: counted.
+      const meta = metaOf(headOf(join(dir, f), 64 * 1024));
       if (/^t3\b/i.test(meta?.originator ?? "") || meta?.source === "exec" || (typeof meta?.cwd === "string" && t3Cwd(meta.cwd))) continue;
       n++;
     }
