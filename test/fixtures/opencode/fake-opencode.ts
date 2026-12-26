@@ -4,6 +4,8 @@
 // questions, permissions, say}: a new `say` is an event it tells); each request and its start (with OPENCODE_PERMISSION and the mark 10 & 2 gave it) are
 // appended to `log`, with only whether the password was given and right. With `busyMs`, the first one started answers
 // nothing for that long once it's listening, as OpenCode installing what its plugins need on its first look.
+// With `quits`, each start prints the next of them and exits with 1, as OpenCode does when it can't start, until none is left.
+// With `silent`, it starts and never listens.
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { fakeOpenCode } from "./server.ts";
 
@@ -27,6 +29,9 @@ let said: string | undefined;
 sync(); setInterval(sync, 25);
 fake.seen.push = (...items) => { for (const i of items) appendFileSync(c.log, JSON.stringify({ ...i, auth: i.auth !== null && i.auth === fake.state.auth }) + "\n"); return Array.prototype.push.apply(fake.seen, items); };
 appendFileSync(c.log, JSON.stringify({ start: true, pid: process.pid, permission: process.env.OPENCODE_PERMISSION ?? null, password: !!password, user: process.env.OPENCODE_SERVER_USERNAME ?? null, mark: process.env.TENANDTWO_OPENCODE_SERVE ?? null }) + "\n");
+const quit = c.quits?.[readFileSync(c.log, "utf8").split("\n").filter((l) => l.startsWith('{"start"')).length - 1];
+if (quit) { console.error(quit); process.exit(1); }
+if (c.silent) await new Promise(() => {});
 await fake.listen(port);
 console.log(`opencode server listening on http://127.0.0.1:${port}`);
 if (c.busyMs && !existsSync(`${c.log}.busy`)) {

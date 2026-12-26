@@ -280,6 +280,77 @@ test("a session nothing has open is continued in 10 & 2's own OpenCode server, s
   await until(() => !existsSync(join(h.state, "serve.json")));
 });
 
+// What a real 1.19.6 prints, exiting with 1, when something holds its database's lock as it starts.
+const DB_LOCKED = "\u001b[91m\u001b[1mError: \u001b[0mUnexpected error\n\ndatabase is locked";
+// And when something else has its port.
+const PORT_TAKEN = "\u001b[91m\u001b[1mError: \u001b[0mUnexpected error\n\nServeError";
+
+test("an OpenCode that finds its database locked, or its port taken, as it starts is started again; two sends share that, and each goes once", async (t) => {
+  const h = harness(t);
+  const a = h.db.finished(h.cwd), b = h.db.finished(h.cwd, "Other", "Done", { title: "Other" });
+  h.serve.script({ quits: [DB_LOCKED, PORT_TAKEN] });
+  await h.adapter.start();
+  assert.deepEqual(await Promise.all([h.adapter.execute(follow(a, "One"), "k1"), h.adapter.execute(follow(b, "Two"), "k2")]), [{ ok: true }, { ok: true }]);
+  const log = h.serve.log(), starts = log.filter((l) => l.start);
+  assert.equal(starts.length, 3);
+  assert.deepEqual(starts.map((s) => alive(s.pid)), [false, false, true], "one server is left");
+  assert.deepEqual(log.filter((l) => l.path?.endsWith("/prompt_async")).map((p) => p.body.parts[0].text).sort(), ["One", "Two"]);
+  assert.deepEqual(h.logs.filter((l) => l.includes("starting it again")), ["its database was locked", "its port was taken"].map((why) => `opencode: ${why} as the background OpenCode server started; starting it again`));
+});
+
+test("an OpenCode that can't start is reported with why: a lock that stays after three starts, anything else after one, quoting none of its settings", async (t) => {
+  const h = harness(t);
+  const id = h.db.finished(h.cwd);
+  await h.adapter.start();
+  const starts = async (quits: string[], key: string) => {
+    const before = h.serve.log().length;
+    h.serve.script({ quits: [...Array(before).fill(""), ...quits] });
+    assert.deepEqual(await h.adapter.execute(follow(id, "Go on"), key), { ok: false, error: "10 & 2 couldn't start OpenCode on this computer." });
+    return h.serve.log().length - before;
+  };
+  assert.equal(await starts(Array(9).fill(DB_LOCKED), "k1"), 3);
+  assert.equal(h.logs.at(-1), "opencode: OpenCode couldn't start (its database was locked)");
+  assert.equal(await starts(Array(9).fill('Error: Config file at /p/opencode.json is not valid JSON(C): \n--- JSONC Input ---\n{ "apiKey": "sk-made-up", oops'), "k2"), 1);
+  assert.equal(h.logs.at(-1), "opencode: OpenCode couldn't start (exited 1, its settings have a mistake; what it said is in serve.log)");
+  assert.equal(await starts(Array(9).fill("Something new, with sk-made-up"), "k3"), 1);
+  assert.equal(h.logs.at(-1), "opencode: OpenCode couldn't start (exited 1; what it said is in serve.log)");
+  assert.ok(!h.logs.some((l) => l.includes("sk-made-up")));
+  assert.ok(h.serve.log().every((l) => l.start), "nothing was sent");
+});
+
+test("a start of 10 & 2's own server that's stopped, as it comes up or before its next try, doesn't come back", async (t) => {
+  const h = harness(t);
+  const logs: string[] = [], serve = new Serve({ command: nodeCommand(FAKE_OPENCODE), stateDir: h.state, log: (m) => logs.push(m), permission: null });
+  const started = () => h.serve.log().filter((l) => l.start);
+  h.serve.script({ silent: true });
+  const coming = assert.rejects(serve.ensure(), /stopped/);
+  await until(() => started().length === 1);
+  await serve.stop(); await coming;
+  await until(() => !alive(started()[0].pid));
+  h.serve.script({ quits: ["", DB_LOCKED] });
+  const waiting = assert.rejects(serve.ensure(), /stopped/);
+  await until(() => logs.some((l) => l.includes("starting it again")));
+  await serve.stop(); await waiting;
+  await pause(400);
+  assert.equal(started().length, 2, "not started again");
+  assert.equal(serve.running, false); assert.equal(existsSync(join(h.state, "serve.json")), false);
+});
+
+test("a server that hangs is replaced once: a call that waited for it longer doesn't stop the next one", { skip: WINDOWS && "a hung server isn't stopped there" }, async (t) => {
+  const h = harness(t);
+  const opts = { command: nodeCommand(FAKE_OPENCODE), stateDir: h.state, log: () => {}, permission: null };
+  const { pid: hung } = await new Serve(opts).ensure();
+  // Suspended, it keeps every call to it waiting, also once it's told to end.
+  process.kill(hung, "SIGSTOP"); t.after(() => { try { process.kill(hung, "SIGKILL"); } catch { /* gone */ } });
+  const serve = new Serve(opts); // Another connector, to which it isn't one just started.
+  const first = serve.ensure();
+  await pause(700);
+  const [one, two] = await Promise.all([first, serve.ensure()]);
+  assert.notEqual(one.pid, hung);
+  assert.equal(two.pid, one.pid); assert.equal(serve.pid, one.pid);
+  assert.equal(h.serve.log().filter((l) => l.start).length, 2);
+});
+
 test("10 & 2's own server outlives a connector that stops mid-turn, and the next connector picks it up instead of starting another", async (t) => {
   const h = harness(t);
   const a = h.db.finished(h.cwd), b = h.db.finished(h.cwd, "Other", "Done", { title: "Other" });
