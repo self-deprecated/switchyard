@@ -401,6 +401,7 @@ export class OpenCodeAdapter implements Adapter {
     // the open log directly too. The folder still tells us when SQLite creates a new one.
     const wal = this.dbPath + "-wal";
     if (process.platform === "darwin") wanted.set(wal, () => true);
+    let added = false;
     for (const [path, w] of this.watchers) if (!wanted.has(path)) { w.close(); this.watchers.delete(path); }
     for (const [path, relevant] of wanted) {
       if (this.watchers.has(path)) continue;
@@ -414,9 +415,15 @@ export class OpenCodeAdapter implements Adapter {
           else if (relevant(name ? String(name) : null)) this.schedule();
         });
         w.on("error", detach);
-        this.watchers.set(path, w);
+        this.watchers.set(path, w); added = true;
       } catch { /* Not there yet: the periodic rescan finds it. */ }
     }
+    if (!added) return;
+    // On macOS a watch is live only a moment after it's made: a file's from the loop's next poll, a folder's once a thread
+    // has begun one stream for them all again. What changed after this scan read the database but before that is told by
+    // neither, so one more scan follows, no sooner than that takes, whatever was already due: this one has seen to it.
+    if (this.debounce) clearTimeout(this.debounce);
+    this.debounce = null; this.schedule();
   }
   /** Each reachable process's event stream: a change there (busy, idle, a question) rescans at once. */
   private follow(live: Live) {
