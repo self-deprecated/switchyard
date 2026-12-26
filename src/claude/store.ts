@@ -1,11 +1,19 @@
 import { DatabaseSync } from "node:sqlite";
 import { mkdirSync, chmodSync } from "node:fs";
 import { dirname } from "node:path";
-import type { Receipt } from "../contract.ts";
+import type { Action, Receipt } from "../contract.ts";
 import { databasePath } from "../paths.ts";
 
 /** What Driver keeps for a Claude session itself, since Claude has no such state. */
 export type OverlayKind = "settle" | "snooze" | "archive" | "unsettle" | "unsnooze";
+export type OverlayAction = Extract<Action, { kind: OverlayKind }>;
+/**
+ * Whether an action only writes 10 & 2's own record of a session, and so sends nothing to its agent. Those are checked by a
+ * look at that session; any other kind, one added later too, has everything read before it goes.
+ */
+export function isOverlay(action: Action): action is OverlayAction {
+  switch (action.kind) { case "settle": case "snooze": case "archive": case "unsettle": case "unsnooze": return true; default: return false; }
+}
 export type Overlay = { settledAt: string | null; snoozedAt: string | null; snoozedUntil: string | null; archived: number };
 /** A session nothing was kept for. */
 export const NO_OVERLAY: Overlay = { settledAt: null, snoozedAt: null, snoozedUntil: null, archived: 0 };
@@ -55,6 +63,17 @@ export class Store {
       return receipt;
     } catch (e) { this.db.exec("ROLLBACK"); throw e; }
   }
+  /**
+   * `completeOverlay`, for an adapter whose rows were made from these records at `version`. `version` then: what they're
+   * made from once this one session's row is made again. It's the one given, and so out of date, if anything else was
+   * written since that: the next look then makes every row again.
+   */
+  overlaid(version: string, key: string, hash: string, action: OverlayAction, now: number): { receipt: Receipt | null; version: string } {
+    const others = (v: string) => v.split(":")[0], known = version === this.version();
+    const receipt = this.completeOverlay(key, hash, action.itemId, action.kind, new Date(now).toISOString(), action.kind === "snooze" ? action.until : undefined);
+    const after = this.version();
+    return { receipt, version: known && others(after) === others(version) ? after : version };
+  }
   finish(key: string, receipt: Receipt): Receipt {
     this.db.prepare("UPDATE claude_operations SET receipt=? WHERE key=?").run(JSON.stringify(receipt), key);
     return receipt;
@@ -77,7 +96,7 @@ export class Store {
     if (kind === "unsettle") this.db.prepare("UPDATE claude_overlay SET settledAt=NULL WHERE sessionId=?").run(id);
     if (kind === "unsnooze") this.db.prepare("UPDATE claude_overlay SET snoozedAt=NULL,snoozedUntil=NULL WHERE sessionId=?").run(id);
   }
-  /** Differs once anything is written here, by this process or another. */
-  version(): string { return JSON.stringify([this.db.prepare("PRAGMA data_version").get(), this.db.prepare("SELECT total_changes()").get()]); }
+  /** Differs once anything is written here: `<by others>:<by this process>`. */
+  version(): string { const v = this.db.prepare("SELECT data_version AS others, total_changes() AS own FROM pragma_data_version").get() as { others: number; own: number }; return `${v.others}:${v.own}`; }
   close() { this.db.close(); }
 }
