@@ -9,8 +9,8 @@ export function appName(env = process.env): string {
   const config = managed(env);
   return config ? `${APP}-${config.namespace ?? "business"}` : APP;
 }
-/** 10 & 2 for Mac (mac/): the menu bar app that carries this connector and its own Node, so nothing is installed from npm. */
-export const MAC_APP = "10 & 2 for Mac";
+/** 10 & 2 Connect (mac/): the menu bar app that carries this connector and its own Node, so nothing is installed from npm. */
+export const MAC_APP = "10 & 2 Connect";
 /** Its bundle ID (mac/project.yml), so System Settings' Login Items shows the connector under the app's name and icon. */
 export const MAC_APP_ID = "ai.selfdeprecated.driver.mac";
 /** Whether `script` is the copy inside that app: it's laid out there as an installed package, in the app's Resources. */
