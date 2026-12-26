@@ -1,6 +1,6 @@
 {
   "name": "@self-deprecated/switchyard",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Discover local coding agent sessions, read their reports and deliver policy-checked follow-ups.",
   "license": "MIT",
   "author": "Self-Deprecated ApS",
