@@ -1,7 +1,7 @@
 // Throwaway: what the command does while another holds its ledger, many times over.
 import { spawn } from "node:child_process"; import { mkdtempSync, readFileSync, writeFileSync } from "node:fs"; import { tmpdir } from "node:os"; import { join, resolve } from "node:path"; import { Ledger } from "./src/ledger.ts";
 const root = mkdtempSync(join(tmpdir(), "diag-")), state = join(root, "state"), good = join(root, "good.json"); writeFileSync(good, '{"agents":{"pi":true}}');
-const src = readFileSync("src/cli.ts", "utf8"), at = "  console.error(e instanceof RequestError", end = "  process.exit(1);\n});";
+const src = readFileSync("src/cli.ts", "utf8").replaceAll("\r\n", "\n"), at = "  console.error(e instanceof RequestError", end = "  process.exit(1);\n});";
 if (!src.includes(at) || !src.includes(end)) throw new Error("cli.ts changed");
 // The same, but it ends only once its words are written.
 writeFileSync("src/cli-after.ts", src.replace(at, "  const said = (e instanceof RequestError").replace(end, "  process.stderr.write(said + \"\\n\", () => process.exit(1));\n});"));
