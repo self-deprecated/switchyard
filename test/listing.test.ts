@@ -253,6 +253,15 @@ for (const agent of ["gemini", "claude"] as const) {
     assert.equal(stopped(), before); assert.equal(w.lists.most, 1);
   });
 
+  test(`${agent}: a run of 10 & 2's own that begins as a listing is due shows once that's made, and nothing is sent to its session meanwhile`, async (t) => {
+    const w = await WORLDS[agent](t), [one, two] = w.ids as [string, string], real = Date.now; let ahead = 0; t.mock.method(Date, "now", () => real() + ahead);
+    // Known to no listing: the last one was made before, and this one begins before it too.
+    if (agent === "claude") { w.open(two); await through(w, w.adapter.list()); } ahead += 11_000; const listing = w.a.ready() as Promise<unknown> | undefined; await settle(); assert.equal(w.lists.under, 1);
+    const { store } = w.a, pid = w.run?.(one) ?? process.pid; assert.ok(store.begin("r", "h", one)); store.started(one, pid, w.run ? "win32:claude.exe" : null);
+    const read = w.adapter.list(), sent = w.adapter.execute(follow(one), "k"); await settle(); assert.equal(w.a.rows.get(one).item.status, "completed", "no look yet");
+    assert.match(JSON.stringify(await through(w, sent)), /already running/); await through(w, read); await listing; assert.deepEqual(w.sent, []); assert.equal(store.run(one).pid, pid); assert.equal(w.a.rows.get(one).item.status, "running");
+  });
+
   test(`${agent}: listings, events, typing, sends, policies and closes in any order never let a send out that shouldn't go`, async (t) => {
     const w = await WORLDS[agent](t); let seed = Number(process.env.LISTING_SEED ?? 7), key = 0, broke = "";
     const rnd = (n: number) => { seed = (seed * 1103515245 + 12345) % 2147483648; return Math.floor(seed / 65536) % n; }, pick = <T>(of: T[]) => of[rnd(of.length)]!;

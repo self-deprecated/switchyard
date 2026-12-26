@@ -8,7 +8,7 @@ import { randomUUID } from "node:crypto";
 import { PiSession } from "../src/pi/session.ts";
 import { MARKER } from "../src/pi/extension.ts";
 import { harness, until } from "./fixtures/pi/helpers.ts";
-import { acts, ago, away, counting, countsScans, DAY, early, follows, git, lost, meanwhile, observed, QUIET, quiet, refused, seeded, settle, settledAtOnce, shown, silent, stillAt, ticking, traced, watches } from "./fixtures/rescan.ts";
+import { acts, ago, away, counting, countsScans, DAY, early, follows, git, lost, meanwhile, observed, ours, QUIET, quiet, refused, seeded, settle, settledAtOnce, shown, silent, stillAt, ticking, traced, watches } from "./fixtures/rescan.ts";
 
 /** Every session file read, by path. */
 const log: string[] = [];
@@ -103,39 +103,39 @@ test("a turn that ends, and a question, are told 20 ms after an open Pi says so,
   await h.live(one.id, "idle", { sessionFile: one.path }); await h.adapter.start(); const a = h.adapter as any; clearInterval(a.rescan); a.scan();
   const x = observed(a, shape), n = counting(a), heard = () => x.heard.splice(0), item = (f: Session) => a.rows.get(f.id).item, none = () => { n.full = n.whole = n.one = 0; }, told = (f: Session, urgent = false) => [{ ids: [f.id], urgent }];
   const says = (change: any) => { edit(registry(h, one.id), change); quiet.listeners.get(join(h.agent, "10and2"))!("rename", `${one.id}.json`); }, wrote = (f: Session) => quiet.listeners.get(dirname(f.path))!("change", basename(f.path));
-  ticking(t, a, (pass) => {
+  await ticking(t, a, async (pass) => {
     // Its start isn't told early: its words may still be on their way.
-    none(); says({ status: "busy" }); one.user("Go."); wrote(one); pass(249); assert.deepEqual(heard(), []); pass(1); assert.deepEqual(heard(), told(one)); assert.equal(item(one).status, "running"); pass(300); heard(); none();
+    none(); says({ status: "busy" }); one.user("Go."); wrote(one); await pass(249); assert.deepEqual(heard(), []); await pass(1); assert.deepEqual(heard(), told(one)); assert.equal(item(one).status, "running"); await pass(300); heard(); none();
     // Its end is, by a look at that session; the look at everything, still due, comes when it was, with nothing more to tell.
-    one.assistant("Done."); wrote(one); says({ status: "idle" }); pass(19); assert.deepEqual(heard(), []); pass(1); assert.deepEqual(heard(), told(one)); assert.equal(item(one).status, "completed"); assert.deepEqual(n, { full: 0, whole: 0, one: 1 });
-    pass(229); assert.equal(n.whole, 0); pass(1); assert.deepEqual(n, { full: 0, whole: 1, one: 1 }); assert.deepEqual(heard(), []); x.same(); pass(300);
+    one.assistant("Done."); wrote(one); says({ status: "idle" }); await pass(19); assert.deepEqual(heard(), []); await pass(1); assert.deepEqual(heard(), told(one)); assert.equal(item(one).status, "completed"); assert.deepEqual(n, { full: 0, whole: 0, one: 1 });
+    await pass(229); assert.equal(n.whole, 0); await pass(1); assert.deepEqual(n, { full: 0, whole: 1, one: 1 }); assert.deepEqual(heard(), []); x.same(); await pass(300);
     // Whichever is written first, half of it is never told, nor shown.
-    says({ status: "busy" }); one.user("Again."); wrote(one); pass(300); heard(); says({ status: "idle" }); pass(100); assert.deepEqual(heard(), []); assert.equal(item(one).status, "running"); one.assistant("Late."); wrote(one); pass(149); assert.deepEqual(heard(), []); pass(1); assert.deepEqual(heard(), told(one)); assert.equal(item(one).status, "completed"); x.same(); pass(300);
+    says({ status: "busy" }); one.user("Again."); wrote(one); await pass(300); heard(); says({ status: "idle" }); await pass(100); assert.deepEqual(heard(), []); assert.equal(item(one).status, "running"); one.assistant("Late."); wrote(one); await pass(149); assert.deepEqual(heard(), []); await pass(1); assert.deepEqual(heard(), told(one)); assert.equal(item(one).status, "completed"); x.same(); await pass(300);
     // What was read for it and not told costs the look at everything no full scan.
-    says({ status: "busy" }); one.user("More."); wrote(one); pass(300); heard(); none(); one.assistant("Soon.", "toolUse"); wrote(one); says({ status: "idle" }); pass(249); assert.deepEqual(heard(), []); pass(1); assert.deepEqual(n, { full: 0, whole: 1, one: 1 }); x.same(); one.assistant("Now."); wrote(one); pass(300);
+    says({ status: "busy" }); one.user("More."); wrote(one); await pass(300); heard(); none(); one.assistant("Soon.", "toolUse"); wrote(one); says({ status: "idle" }); await pass(249); assert.deepEqual(heard(), []); await pass(1); assert.deepEqual(n, { full: 0, whole: 1, one: 1 }); x.same(); one.assistant("Now."); wrote(one); await pass(300);
     // A question, which the extension writes and then says is showing.
-    says({ status: "busy" }); pass(300); heard(); says({ questions: [{ questionId: "q1", title: "Which?", options: [] }] }); says({ status: "waiting", prompt: { kind: "select", title: "Which?" } }); pass(20); assert.deepEqual(heard(), told(one, true)); assert.equal(item(one).questionId, "q1"); pass(300); assert.deepEqual(heard(), []); x.same();
+    says({ status: "busy" }); await pass(300); heard(); says({ questions: [{ questionId: "q1", title: "Which?", options: [] }] }); says({ status: "waiting", prompt: { kind: "select", title: "Which?" } }); await pass(20); assert.deepEqual(heard(), told(one, true)); assert.equal(item(one).questionId, "q1"); await pass(300); assert.deepEqual(heard(), []); x.same();
     // Closed: its state is nobody's to say.
-    rmSync(registry(h, one.id)); quiet.listeners.get(join(h.agent, "10and2"))!("rename", `${one.id}.json`); pass(249); assert.deepEqual(heard(), []); pass(1); assert.deepEqual(heard(), told(one)); x.same(); pass(300);
+    rmSync(registry(h, one.id)); quiet.listeners.get(join(h.agent, "10and2"))!("rename", `${one.id}.json`); await pass(249); assert.deepEqual(heard(), []); await pass(1); assert.deepEqual(heard(), told(one)); x.same(); await pass(300);
     // Driver's own run of another: at its end. If something else was written to the records meanwhile, or it ended with no
     // reply, that's left to the look at everything.
-    const run = (f: Session) => { assert.ok(a.store.begin(`k-${f.id}`, "h", f.id)); a.store.started(f.id, process.pid, null); f.user("Yours."); wrote(f); pass(300); heard(); none(); assert.equal(item(f).status, "running"); };
-    run(two); two.assistant("Mine."); const held = watches(a); a.over(two.id, process.pid); pass(20); assert.equal(held(), 1, "its process is asked about no more"); assert.deepEqual(heard(), told(two)); assert.equal(item(two).status, "completed"); assert.deepEqual(n, { full: 0, whole: 0, one: 1 }); pass(300); assert.deepEqual(heard(), []); x.same();
-    run(three); const beside = h.reopen() as any; beside.store.apply(four.id, "settle", new Date(h.clock.now + 60_000).toISOString()); three.assistant("Mine."); a.over(three.id, process.pid); pass(249); assert.deepEqual(heard(), []); pass(1); assert.deepEqual(heard(), [{ ids: [three.id, four.id].sort(), urgent: false }]); x.same();
-    run(four); a.over(four.id, process.pid); pass(249); assert.deepEqual(heard(), []); assert.equal(item(four).status, "running"); pass(1); assert.deepEqual(heard(), told(four)); assert.equal(item(four).status, "idle"); x.same();
+    const run = async (f: Session) => { assert.ok(a.store.begin(`k-${f.id}`, "h", f.id)); a.store.started(f.id, process.pid, null); f.user("Yours."); wrote(f); await pass(300); heard(); none(); assert.equal(item(f).status, "running"); };
+    await run(two); two.assistant("Mine."); const held = watches(a); a.over(two.id, process.pid); await pass(20); assert.equal(held(), 1, "its process is asked about no more"); assert.deepEqual(heard(), told(two)); assert.equal(item(two).status, "completed"); assert.deepEqual(n, { full: 0, whole: 0, one: 1 }); await pass(300); assert.deepEqual(heard(), []); x.same();
+    await run(three); const beside = h.reopen() as any; beside.store.apply(four.id, "settle", new Date(h.clock.now + 60_000).toISOString()); three.assistant("Mine."); a.over(three.id, process.pid); await pass(249); assert.deepEqual(heard(), []); await pass(1); assert.deepEqual(heard(), [{ ids: [three.id, four.id].sort(), urgent: false }]); x.same();
+    await run(four); a.over(four.id, process.pid); await pass(249); assert.deepEqual(heard(), []); assert.equal(item(four).status, "running"); await pass(1); assert.deepEqual(heard(), told(four)); assert.equal(item(four).status, "idle"); x.same();
   });
 });
 
 test("a session that streams is looked at no more often than before, and the look after a new watch keeps its time", async (t) => {
   const quiet = silent(t), h = harness(t), one = h.completed(); settle(join(h.agent, "sessions")); await h.live(one.id, "busy", { sessionFile: one.path }); await h.adapter.start();
   const a = h.adapter as any; clearInterval(a.rescan); a.scan(); const x = observed(a, shape), n = counting(a);
-  ticking(t, a, (pass) => {
-    for (let ms = 0; ms < 10_000; ms += 100) { one.assistant(`Word ${ms}.`, "toolUse"); quiet.listeners.get(dirname(one.path))!("change", basename(one.path)); pass(100); }
+  await ticking(t, a, async (pass) => {
+    for (let ms = 0; ms < 10_000; ms += 100) { one.assistant(`Word ${ms}.`, "toolUse"); quiet.listeners.get(dirname(one.path))!("change", basename(one.path)); await pass(100); }
     // Every 250 ms from the first event since the last look: each 300 ms here.
-    assert.deepEqual([n.full, n.one], [0, 0]); assert.ok(n.whole >= 33 && n.whole <= 34, `${n.whole} looks`); pass(300); assert.equal(a.debounce, null); x.same();
+    assert.deepEqual([n.full, n.one], [0, 0]); assert.ok(n.whole >= 33 && n.whole <= 34, `${n.whole} looks`); await pass(300); assert.equal(a.debounce, null); x.same();
     // A new watch is live only a moment after it's made: the look that waits for that isn't brought forward.
     const folder = join(h.cwd, "inner"); mkdirSync(folder); const made = h.completed(undefined, folder); a.look(); assert.ok(a.watchers.has(dirname(made.path))); edit(registry(h, one.id), { status: "idle" }); quiet.listeners.get(join(h.agent, "10and2"))!("rename", `${one.id}.json`);
-    const { whole } = n; pass(249); assert.equal(n.whole, whole); pass(1); assert.equal(n.whole, whole + 1);
+    const { whole } = n; await pass(249); assert.equal(n.whole, whole); await pass(1); assert.equal(n.whole, whole + 1);
   });
 });
 
@@ -253,13 +253,14 @@ test("after any changes, all of their events lost, a look leaves nothing for a s
   // Whether a file was written over in place as another's (`again`), which Pi never does and only a look at every file tells
   // (adapter.ts `refresh`). Until that look, which sees each file's size and time and so misses none, no session is acted on.
   let inPlace = false; const seen = () => { const look = x.a.look.bind(x.a); x.a.look = () => { look(); inPlace = false; }; }; seen();
+  const runs = ours(beside.store, there);
   await lost(t, x, r, {
     // Its turn ends, and it's looked at early; or its state is another's doing, or half written.
-    ...Object.fromEntries([1, 2, 3, 4, 5, 6].map((i) => [`ends, early ${i}`, () => {
+    ...Object.fromEntries([1, 2, 3, 4, 5, 6].map((i) => [`ends, early ${i}`, async () => {
       const f = r.pick(x.s.slice(0, 3)); if (!existsSync(f.path) || inPlace) return;
       if (!x.a.rows.get(f.id)?.live || !existsSync(registry(h, f.id))) { entry(f, { status: "busy", cwd: h.cwd, sessionFile: f.path }); x.a.scan(); }
       if (r.rnd() < 0.7) { f.assistant(`ended ${++k}`); now(f); } if (r.rnd() < 0.8) edit(registry(h, f.id), { status: r.pick(["idle", "idle", "busy"]), questions: r.pick([[], [], [{ questionId: `q${k}`, title: "Which?", options: [] }]]) });
-      if (early(x.a, f.id, x.heard, `early (RESCAN_SEED=${r.seed})`)) sooner++;
+      if (await early(x.a, f.id, x.heard, `early (RESCAN_SEED=${r.seed})`)) sooner++;
     }])),
     ...Object.fromEntries(QUIET.map((kind) => [kind, async () => { if (inPlace) return; const id = x.a.rows.size && r.rnd() < 0.8 ? r.pick([...x.a.rows.keys()] as string[]) : there().id; await acts(x.a, quiet(kind, id, h.clock.now) as any, `act-${++k}`, x.heard, r.rnd, `${kind} (RESCAN_SEED=${r.seed})`); }])),
     ...Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`write ${i}`, write])),
@@ -275,9 +276,9 @@ test("after any changes, all of their events lost, a look leaves nothing for a s
     old: () => ago(there().path, 40 * DAY), touch: () => ago(there().path, DAY), later: () => { h.clock.now += 2000; }, "much later": () => { h.clock.now += DAY; },
     open: () => entry(r.pick(x.s.slice(0, 3)), { status: r.pick(["idle", "busy", "waiting"]), questions: r.pick([[], [{ questionId: "q", title: "Which?", options: [] }]]) }), dead: () => entry(r.pick(x.s.slice(0, 3)), { pid: 2 ** 22 + 12345 }), close: () => rmSync(registry(h, r.pick([...servers])), { force: true }),
     records: () => beside.store.apply(there().id, r.pick(["settle", "snooze", "unsettle", "unsnooze"]), at(), new Date(h.clock.now + 3000).toISOString()), archive: () => beside.store.apply(there().id, "archive", at()),
-    run: () => { try { beside.store.begin(`run-${++k}`, "h", there().id); } catch { /* running already */ } }, ran: () => { for (const run of beside.store.runs()) beside.store.ended(run.sessionId); },
+    run: () => { try { beside.store.begin(`run-${++k}`, "h", there().id); } catch { /* running already */ } }, ran: () => { for (const run of beside.store.runs()) if (!runs.mine(run.sessionId)) beside.store.ended(run.sessionId); },
     away: () => { const c = r.pick(cwds.slice(1)); away(c, hidden); }, git: () => git(r.pick([...cwds, h.root])), projects: () => { policy.projects = r.pick([[], [h.root], [cwds[1]!]]); }, off: () => { policy.pi = false; },
     registered: () => { policy.registeredProjects = r.pick([[], [cwds[1]!], [cwds[2]!]]); }, extension: () => { const p = join(h.agent, "extensions", "10and2.ts"); if (existsSync(p)) rmSync(p); else writeFileSync(p, `${MARKER}\n`); },
-  }, () => { policy.projects = projects; policy.pi = true; while (x.a.rows.size < 5) { files.push(h.completed()); now(files.at(-1)!); x.a.scan(); } });
+  }, () => { policy.projects = projects; policy.pi = true; while (x.a.rows.size < 5) { files.push(h.completed()); now(files.at(-1)!); x.a.scan(); } }, runs);
   t.diagnostic(`${sooner} told early`);
 });
