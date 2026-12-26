@@ -270,8 +270,8 @@ export type Report = {
   /** Which reply `text` is, when the system says. */
   reply?: ReplyRef | null;
   /**
-   * When the replies before it finished, newest first (a few), when the system says: what counts how many the user
-   * hasn't heard without fetching them (`replies`).
+   * When the replies before it finished, newest first (at most nine), when the system says: what counts how many the user
+   * hasn't heard without fetching them. Each is the `at` that `replies` gives for that reply. Empty: there are none.
    */
   earlier?: string[];
   /**

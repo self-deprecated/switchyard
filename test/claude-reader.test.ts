@@ -8,6 +8,7 @@ import { Transcript, projectFolder, t3Cwd } from "../src/claude/transcript.ts";
 import { holderState, pidState, procStart, registrySnapshot, knownVersion, parsePsStart, darwinIdentity, parseTasklist, processImages, parseDarwinPs, listing } from "../src/claude/registry.ts";
 import { harness, until, pause } from "./fixtures/claude/helpers.ts";
 import { assertPrivate } from "./fixtures/platform.ts";
+import { countsEarlier } from "./fixtures/earlier.ts";
 
 test("registry validates process identity and refuses stale PID reuse", (t) => {
   const h = harness(t), id = randomUUID();
@@ -284,6 +285,19 @@ test("busy, idle completed and live-only registry sessions map independently", a
   assert.equal((await h.adapter.list())[0]?.status, "running");
   h.registry(f.id, "idle"); assert.equal((await h.adapter.list())[0]?.status, "completed");
   const id = randomUUID(); h.registry(id, "waiting"); assert.equal((await h.adapter.list()).find((w) => w.id === id)?.pendingQuestion, true);
+});
+
+test("a report says when the replies before its own finished, nine at most, each as `replies` has it", async (t) => {
+  const h = harness(t), f = h.completed(), ask = (n: number) => {
+    h.clock.now += 61_234;
+    f.append({ type: "user", uuid: `p${n}`, promptId: `run${n}`, message: { content: `Prompt ${n}` } });
+    f.append({ type: "assistant", uuid: `a${n}`, message: { content: [{ type: "text", text: `Reply ${n}` }], stop_reason: "end_turn" } });
+  };
+  await h.adapter.start(); await countsEarlier(h.adapter, f.id, 0);
+  ask(2); ask(3); await countsEarlier(h.adapter, f.id, 2);
+  // After a restart too, before the older replies' words are read again.
+  const again = h.reopen(); await again.start(); await countsEarlier(again, f.id, 2);
+  for (let n = 4; n < 14; n++) ask(n); await countsEarlier(again, f.id, 9);
 });
 
 test("reply refs use the finishing assistant timestamp, one final reply per turn, newest first", async (t) => {

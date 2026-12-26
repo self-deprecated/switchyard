@@ -20,7 +20,7 @@ import { NO_OVERLAY, Store } from "../claude/store.ts";
 import { t3Cwd } from "../claude/transcript.ts";
 import { titleFrom } from "../t3/adapter.ts";
 import type { ThreadDocContext } from "../documents.ts";
-import { addWorktree, firstAsk, folderOf, gitRoot, group, lastActive } from "../work.ts";
+import { addWorktree, EARLIER_MAX, earlierThan, firstAsk, folderOf, gitRoot, group, lastActive } from "../work.ts";
 import { ANSWERED, choicesOf, goAhead, promptRefusal } from "../util.ts";
 import { digestOf, newest, type Write } from "../typed.ts";
 import { VERSION } from "../version.ts";
@@ -76,6 +76,8 @@ type Thread = {
 };
 type Item = { type: string; id: string; text?: string; phase?: string | null; clientId?: string | null; content?: { type: string; text?: string }[]; startedAtMs?: number | null };
 type Turn = { id: string; status: "completed" | "interrupted" | "failed" | "inProgress"; items: Item[]; startedAt: number | null; completedAt: number | null };
+/** A thread's newest turns, and whether it has older ones. */
+type Recent = { turns: Turn[]; more: boolean };
 /**
  * A message whose turn starts this soon after the turn before it ended was queued while that ran (Tab in Codex's
  * terminal), not typed after its reply: Codex dates the turn's end in whole seconds and the message as it's taken
@@ -611,22 +613,27 @@ export class CodexAdapter implements Adapter {
       await Promise.race(reading);
     }
   }
-  private turnSummaries(rpc: CodexRpc, id: string, timeoutMs = TURNS_MS) {
-    return rpc.request<any>("thread/turns/list", { threadId: id, limit: 3, sortDirection: "desc", itemsView: "summary" }, timeoutMs);
+  private turnSummaries(rpc: CodexRpc, id: string, timeoutMs = TURNS_MS, limit = 3) {
+    return rpc.request<any>("thread/turns/list", { threadId: id, limit, sortDirection: "desc", itemsView: "summary" }, timeoutMs);
   }
-  /** The newest turns of a thread, kept for its status, reply and last run. A thread with no turns yet has none. */
-  private async readTurns(id: string, timeoutMs?: number) {
+  /**
+   * The newest turns of a thread, three of them kept for its status, reply and last run. A thread with no turns yet has
+   * none. Gives all it read (`limit`), and whether there are `more`; nothing when Codex didn't say.
+   */
+  private async readTurns(id: string, timeoutMs?: number, limit?: number): Promise<Recent | undefined> {
     const rpc = this.rpc, t = this.threads.get(id);
     if (!rpc || !t) return;
-    let turns: Turn[] = [];
+    let turns: Turn[] = [], read: Recent | undefined;
     try {
-      const r = await this.turnSummaries(rpc, id, timeoutMs);
+      const r = await this.turnSummaries(rpc, id, timeoutMs, limit);
       turns = r?.data ?? [];
+      read = { turns, more: !!r?.nextCursor };
     } catch (e) {
       if (e instanceof ConnectionError) throw e;
       // "not materialized yet": nothing said in it so far.
     }
-    this.turns.set(id, { at: t.updatedAt, status: t.status.type, turns });
+    this.turns.set(id, { at: t.updatedAt, status: t.status.type, turns: turns.slice(0, 3) });
+    return read;
   }
   /** Turns read again soon for threads a notification touched; several notifications share one read. */
   private touch(id: string) {
@@ -861,7 +868,9 @@ export class CodexAdapter implements Adapter {
       this.row(id);
       return { text: this.lastReply(fresh.data)?.item.text ?? "", question: null };
     }
-    try { await this.readTurns(id); this.recompute(); } catch { /* the last read stands */ }
+    let recent: Recent | undefined;
+    // Ten, for `earlier`: about as quick as three (measured on 0.180.0).
+    try { recent = await this.readTurns(id, undefined, EARLIER_MAX + 1); this.recompute(); } catch { /* the last read stands */ }
     const row = this.row(id), last = this.lastReply(row.turns), held = this.held.get(id);
     const running = row.turns[0]?.status === "inProgress" ? row.turns[0] : null;
     const ownProgress = row.item.status === "running" || row.item.status === "waiting"
@@ -894,8 +903,9 @@ export class CodexAdapter implements Adapter {
     const said = going ? going.items.findLastIndex((i) => i.type === "userMessage") : -1;
     const soFar = going ? this.tested.receipts(id, going.id, turnSteps(going.items, this.opts.policy.checks), turnSteps(going.items.slice(0, said + 1), this.opts.policy.checks).length) : undefined;
     const wrote = said >= 0 && typeof going!.items[said].startedAtMs === "number" ? new Date(going!.items[said].startedAtMs!).toISOString() : iso(running?.startedAt);
-    return { text: last?.item.text ?? "", progress, question, choices,
-      reply: last ? { runId: last.turn.id, messageId: last.item.id, at: iso(last.turn.completedAt ?? last.turn.startedAt) ?? row.item.updatedAt } : null,
+    const reply = last ? { runId: last.turn.id, messageId: last.item.id, at: iso(last.turn.completedAt ?? last.turn.startedAt) ?? row.item.updatedAt } : null;
+    return { text: last?.item.text ?? "", progress, question, choices, reply,
+      ...(reply && recent ? earlierThan(reply.at, this.pastReplies(recent.turns), recent.more) : {}),
       ...(checks ? { checks } : last && !kept && !read ? { checksUnread: true as const } : {}), ...(soFar ? { running: soFar, runningId: going!.id, ...(wrote ? { runningSince: wrote } : {}) } : {}) };
   }
   /**
@@ -914,8 +924,12 @@ export class CodexAdapter implements Adapter {
       if (e instanceof ConnectionError) throw new Error(NOT_CONNECTED);
       return { data: [] };
     });
+    return this.pastReplies(r?.data ?? []);
+  }
+  /** Each finished turn's reply, newest first. */
+  private pastReplies(turns: Turn[]): PastReply[] {
     const out: PastReply[] = [];
-    for (const turn of (r?.data ?? []) as Turn[]) {
+    for (const turn of turns) {
       const one = this.lastReply([turn]);
       if (!one) continue;
       const prompt = turn.items.find((i) => i.type === "userMessage")?.content?.filter((c) => c.type === "text").map((c) => c.text ?? "").join("\n").trim() || null;

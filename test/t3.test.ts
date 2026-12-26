@@ -19,6 +19,7 @@ import { worktreeStart } from "../src/work.ts";
 import type { LaunchProfile, Receipt } from "../src/contract.ts";
 import { ConnectionError, RpcClient, RpcError } from "../src/t3/rpc.ts";
 import { NODE, nodeCommand, removeDir, WINDOWS } from "./fixtures/platform.ts";
+import { countsEarlier } from "./fixtures/earlier.ts";
 
 const thread = (id: string, over: Partial<ShellThread> = {}): ShellThread => ({
   id, projectId: "p1", title: `Thread ${id}`, status: "completed", updatedAt: "2026-10-16T08:00:00Z", ...over,
@@ -382,6 +383,7 @@ test("T3Adapter: a run longer than the projection's window still has the replies
       { runId: "r2", messageId: "a2", at: r2.completedAt, text: "Four drafts are made.", prompt: "Make them." },
       { runId: "r1", messageId: "a1", at: r1.completedAt, text: "Here's the plan.", prompt: "Plan the ads." },
     ]);
+    await countsEarlier(adapter, "ads", 1);
     assert.equal((await adapter.report("ads")).text, "Four drafts are made.");
     assert.deepEqual(t3.threadReads, ["ads"], "read whole once, and kept while the same run goes");
 

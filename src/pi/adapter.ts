@@ -10,7 +10,7 @@ import type { Action, ActionKind, Adapter, FirstAsk, PastReply, Place, Receipt, 
 import { allows, answers, registeredPlaces, steers, visible, withinCeiling } from "../policy.ts";
 import type { Policy, ProjectCheck } from "../policy.ts";
 import type { ThreadDocContext } from "../documents.ts";
-import { addWorktree, changedAt, finished, firstAsk, folderOf, gitRoot, isThere, lastActive, listedAt, seenFolders, Soon, whenEnded, type Held } from "../work.ts";
+import { addWorktree, changedAt, earlierThan, finished, firstAsk, folderOf, gitRoot, isThere, lastActive, listedAt, seenFolders, Soon, whenEnded, type Held } from "../work.ts";
 import { isOverlay, Store } from "../claude/store.ts";
 import { pidState, procStart } from "../claude/registry.ts";
 import { answersFor } from "../claude/adapter.ts";
@@ -525,7 +525,7 @@ export class PiAdapter implements Adapter {
     // Pi asks one question at a time, each with its own id: a tap answers the one asked now.
     return { text: last?.text ?? "", progress: r.item.status === "running" ? p?.progress ?? null : null, question,
       choices: r.item.pendingQuestion && q ? choicesOf([q]) : null,
-      reply: last ? { runId: last.runId, messageId: last.messageId, at: last.at } : null };
+      reply: last ? { runId: last.runId, messageId: last.messageId, at: last.at } : null, ...earlierThan(last?.at, p?.times ?? []) };
   }
   async replies(id: string): Promise<PastReply[]> {
     this.fresh();

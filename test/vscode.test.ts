@@ -14,6 +14,7 @@ import { identity, parseEntry, userDataDirs } from "../src/vscode/host.ts";
 import { CopilotSource } from "../src/copilot/source.ts";
 import type { Policy } from "../src/policy.ts";
 import { removeDir, SLOW } from "./fixtures/platform.ts";
+import { countsEarlier } from "./fixtures/earlier.ts";
 
 const at = (s: number) => new Date(Date.now() - 600_000 + s * 1000).toISOString();
 const user = (text: string) => ({ text, origin: { kind: "user" }, model: { id: "m-old" } });
@@ -113,6 +114,22 @@ test("only Copilot's own sessions in visible projects are listed, and a finished
   assert.deepEqual(await h.adapter.execute(follow("And the docs?"), "k1"), { ok: true });
   assert.equal(h.sent.length, 1, "the same key is never sent twice");
   assert.equal((await h.adapter.execute(follow("Other"), "k1")).ok, false);
+});
+
+test("a report says when the replies before its own finished, nine at most, each as `replies` has it", async (t) => {
+  const state: any = { turns: [turn("1", "Ask", "Reply", 0)] }, h = await harness(t, { state }), a = h.adapter;
+  await countsEarlier(a, "s1", 0);
+  h.drop(); state.turns = [1, 2, 3].map((n) => turn(`${n}`, "Ask", "Reply", n * 10));
+  await until("the window's chat again", async () => (await a.replies("s1").catch(() => [])).length === 3);
+  await countsEarlier(a, "s1", 2);
+  h.drop(); state.turns = Array.from({ length: 13 }, (_, n) => turn(`${n}`, "Ask", "Reply", n * 10));
+  await until("the window's chat again", async () => (await a.replies("s1").catch(() => [])).length === 13);
+  await countsEarlier(a, "s1", 9);
+});
+
+test("a chat whose older turns the window hasn't loaded isn't said to have none", async (t) => {
+  const h = await harness(t, { state: { turns: [turn("9", "Ask", "Reply", 90)], turnsNextCursor: "older" } });
+  assert.equal("earlier" in await h.adapter.report("s1"), false);
 });
 
 test("a running turn is steered and stopped; VS Code's no is said, and its silence is never a yes", async (t) => {

@@ -15,7 +15,7 @@ import { allows, answers, ceilingFor, ceilingRefusal, registeredPlaces, steers, 
 import { talk, type Question } from "../pi/bridge.ts";
 import { answersFor } from "../claude/adapter.ts";
 import type { ThreadDocContext } from "../documents.ts";
-import { addWorktree, finished, firstAsk, folderOf, gitRoot, isThere, lastActive, seenFolders, Soon, whenEnded, type Held } from "../work.ts";
+import { addWorktree, earlierThan, finished, firstAsk, folderOf, gitRoot, isThere, lastActive, seenFolders, Soon, whenEnded, type Held } from "../work.ts";
 import { isOverlay, Store } from "../claude/store.ts";
 import { pidListing, pidState, procStart, runsAsked } from "../claude/registry.ts";
 import { Waits, type Lister, type Proof, type Rests } from "../listing.ts";
@@ -462,7 +462,7 @@ export class AcpAdapter implements Adapter {
     await this.fresh();
     const r = this.row(id), p = r.found.projection, last = p.replies[0] ?? null;
     return { text: last?.text ?? "", progress: r.item.status === "running" ? p.progress : null, question: r.item.pendingQuestion ? (r.live?.questions[0] ? questionText(r.live.questions[0]) : r.found.question) : null,
-      reply: last ? { runId: last.runId, messageId: last.messageId, at: last.at } : null };
+      reply: last ? { runId: last.runId, messageId: last.messageId, at: last.at } : null, ...earlierThan(last?.at, p.replies) };
   }
   async replies(id: string): Promise<PastReply[]> { await this.fresh(); return this.row(id).found.projection.replies.map((r) => ({ ...r })); }
   async firstAsk(id: string): Promise<FirstAsk | null> { await this.fresh(); const f = this.row(id).found.projection.first; return f ? firstAsk(f.text, f.at, true) : null; }

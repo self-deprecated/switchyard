@@ -19,6 +19,7 @@ import { NODE, removeDir, SLOW } from "./fixtures/platform.ts";
 import { CodexRpc } from "../src/codex/rpc.ts";
 import { Local } from "../src/local.ts";
 import { ANSWERED } from "../src/util.ts";
+import { countsEarlier } from "./fixtures/earlier.ts";
 
 const pause = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 async function until(test: () => boolean | Promise<boolean>, ms = 3000) {
@@ -255,6 +256,32 @@ test("a report is the last finished reply, with progress while a turn runs; repl
   turn.items.push({ type: "agentMessage", id: "m-progress", text: "Looking at the tests", phase: "commentary" });
   await until(async () => (await adapter.report(id)).progress === "Looking at the tests");
   assert.equal((await adapter.report(id)).text, "Second answer", "a running turn's notes are progress, not the reply");
+});
+
+test("a report says when the replies before its own finished, nine at most, each as `replies` has it", async (t) => {
+  const turns = (fake: FakeCodex, n: number) => Array.from({ length: n }, (_, i) => fake.turnOf(`Ask ${i}`, `Reply ${i}`, 1_800_000_000 + i * 60)), ids: Record<string, string> = {};
+  const { fake, adapter } = await setup(t, { before: (fake, cwd) => {
+    const add = (name: string, turns: ReturnType<FakeCodex["turnOf"]>[]) => { ids[name] = fake.thread(cwd, { status: { type: "idle" }, turns }).id; };
+    add("one", turns(fake, 1)); add("three", turns(fake, 3)); add("many", turns(fake, 13));
+    // One stopped before it said anything, one that has only its start, and one with no time at all (older Codex).
+    add("gaps", [...turns(fake, 2), fake.turnOf("Stop", null, 1_800_000_200, "interrupted"), { ...fake.turnOf("Start", "Started.", 1_800_000_300), completedAt: null }, fake.turnOf("Last", "Done.", 1_800_000_400)]);
+    add("untimed", [{ ...fake.turnOf("Old", "Old.", 1_800_000_000), startedAt: null, completedAt: null }, fake.turnOf("New", "New.", 1_800_000_100)]);
+  } });
+  await countsEarlier(adapter, ids.one!, 0); await countsEarlier(adapter, ids.three!, 2); await countsEarlier(adapter, ids.many!, 9); await countsEarlier(adapter, ids.gaps!, 3);
+  assert.equal("earlier" in await adapter.report(ids.untimed!), false, "a reply with no time isn't said to be none");
+  // A turn that goes on isn't a reply yet: the latest stays, and so do those before it.
+  fake.begin(ids.three!, "Go on"); await until(async () => (await adapter.list()).find((i) => i.id === ids.three)!.status === "running");
+  await countsEarlier(adapter, ids.three!, 2);
+});
+
+test("a thread with older turns than were read, or whose turns can't be read, isn't said to have no earlier replies", async (t) => {
+  let id = "";
+  const { fake, adapter } = await setup(t, { before: (fake, cwd) => { id = fake.thread(cwd, { status: { type: "idle" }, turns: [fake.turnOf("First ask", "First answer", 1_800_000_000 - 100), fake.turnOf("Second ask", "Second answer", 1_800_000_000)] }).id; } });
+  const handle = (fake as any).handle.bind(fake), only = (result: (r: any) => any) => { fake.handlers["thread/turns/list"] = (p) => result(handle(undefined, "thread/turns/list", p)); };
+  only((r) => ({ data: r.data.slice(0, 1), nextCursor: "older" }));
+  const part = await adapter.report(id); assert.equal(part.text, "Second answer"); assert.equal("earlier" in part, false);
+  only(() => { throw Object.assign(new Error("internal error"), { code: -32603 }); });
+  assert.equal("earlier" in await adapter.report(id), false);
 });
 
 test("a thread's start is Codex's createdAt (seconds), and its first ask is read from its oldest turn", async (t) => {

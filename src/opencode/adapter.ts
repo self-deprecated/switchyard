@@ -14,7 +14,7 @@ import { Store, type Overlay } from "../claude/store.ts";
 import { Tested } from "../checks.ts";
 import { t3Cwd } from "../claude/transcript.ts";
 import type { ThreadDocContext } from "../documents.ts";
-import { addWorktree, firstAsk, folderOf, gitRoot, group, isThere, lastActive } from "../work.ts";
+import { addWorktree, earlierThan, firstAsk, folderOf, gitRoot, group, isThere, lastActive } from "../work.ts";
 import { ANSWERED, choicesOf, promptRefusal } from "../util.ts";
 import { childAncestors, dbPathFor, iso, isRunSession, lastRows, messages, newUserMessages, nothingKept, projectRoots, questionsOf, runSteps, sessions, userMessageIds, view, withDb, writtenAfter } from "./db.ts";
 import type { Asked, Kept, Last, SessionRow, View } from "./db.ts";
@@ -637,7 +637,7 @@ export class OpenCodeAdapter implements Adapter {
       ? r.v.progress ?? (r.subagents.length ? subagentProgress(r.subagents) : null)
       : null;
     return { text: r.v.reply?.text ?? "", progress, question, choices: p?.kind === "question" ? choicesOf(p.questions) : null,
-      reply: r.v.reply ? { runId: r.v.reply.runId, messageId: r.v.reply.messageId, at: r.v.reply.at } : null,
+      reply: r.v.reply ? { runId: r.v.reply.runId, messageId: r.v.reply.messageId, at: r.v.reply.at } : null, ...earlierThan(r.v.reply?.at, r.v.replies),
       ...(checks ? { checks } : unread ? { checksUnread: true as const } : {}), ...(running ? { running, ...(r.v.going ? { runningId: r.v.going } : {}), ...(r.v.wroteAt ? { runningSince: r.v.wroteAt } : {}) } : {}) };
   }
   async replies(id: string): Promise<PastReply[]> { await this.fresh(id); return this.row(id).v.replies.map((r) => ({ ...r })); }

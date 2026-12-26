@@ -16,6 +16,7 @@ import { chatSettings, parseModels, runArgs } from "../src/cursor/cli.ts";
 import type { Policy, RuntimeMode } from "../src/policy.ts";
 import type { Action, LaunchProfile } from "../src/contract.ts";
 import { nodeCommand, removeDir, SLOW, WINDOWS } from "./fixtures/platform.ts";
+import { countsEarlier } from "./fixtures/earlier.ts";
 
 const fake = resolve(import.meta.dirname, "fixtures", "cursor", "cursor.mjs");
 const build: LaunchProfile = { name: "Build", runtimeMode: "full-access", workspace: "root", interactionMode: "default" };
@@ -122,6 +123,15 @@ test("every finished turn's reply is kept, newest first, with the words that sta
   assert.equal(replies[1]!.at, "2026-11-21T11:38:00.000Z", "an older reply has its turn's own time");
   const item = (await h.adapter.list())[0]!;
   assert.equal(item.status, "idle", "an unfinished turn nothing has open is idle");
+});
+
+test("a report says when the replies before its own finished, nine at most, each as `replies` has it", async (t) => {
+  const h = harness(t), turns = (n: number) => Array.from({ length: n }, (_, i) => [user(`Ask ${i}`, `Saturday, Nov 21, 2026, 12:${10 + i} PM (UTC+1)`), assistant(`Reply ${i}`), ended()]).flat();
+  const one = h.chat(turns(1)), three = h.chat(turns(3)), many = h.chat(turns(13));
+  // An older Cursor doesn't say when a message was sent; and one still being answered.
+  const untimed = h.chat([user("One", ""), assistant("First"), ended(), user("Two", ""), assistant("Second"), ended(), user("Three", ""), assistant("Working")]);
+  await h.adapter.start();
+  await countsEarlier(h.adapter, one.id, 0); await countsEarlier(h.adapter, three.id, 2); await countsEarlier(h.adapter, many.id, 9); await countsEarlier(h.adapter, untimed.id, 1);
 });
 
 test("a chat a process has open is listed as running, and a follow-up to it is refused in words", async (t) => {

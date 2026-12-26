@@ -4,7 +4,7 @@
 // puts its leaf when it opens the session. Messages: `{type:"message",message:{role,content,stopReason?}}`.
 import { openSync, closeSync, readSync, fstatSync, type BigIntStats } from "node:fs";
 import type { ItemStatus, PastReply } from "../contract.ts";
-import { limited } from "../work.ts";
+import { EARLIER_MAX, limited } from "../work.ts";
 import { Tail } from "../util.ts";
 import { digest, joins, recordAt, seenOf, type Reader, type Ref, type Seen, type State } from "../cache.ts";
 import { digestOf, newest, type Write } from "../typed.ts";
@@ -49,12 +49,16 @@ const saidIn = (e: any): { stop: string | null; text: string } => {
 
 /** What the entries of a branch come to so far, one after another (`step`): all that the ones after them go by. */
 type Reply = { runId: string | null; id: string; at: string; text: string; prompt: string | null; from: Where };
-type Fold = Omit<Projection, "progress" | "replies"> & {
+type Fold = Omit<Projection, "progress" | "replies" | "times"> & {
   progress: { text: string; from: Where } | null; prompt: { id: string; text: string } | null; replies: Map<string, Reply>;
+  /** When the replies that `restore` left in the file finished, by their key in `replies`. */
+  older: Map<string, string>;
 };
-const START: Fold = { status: "idle", unanswered: false, updatedAt: null, lastRunAt: null, wroteAt: null, progress: null, prompt: null, writes: [], replies: new Map() };
+const START: Fold = { status: "idle", unanswered: false, updatedAt: null, lastRunAt: null, wroteAt: null, progress: null, prompt: null, writes: [], replies: new Map(), older: new Map() };
 /** The newest reply; of two at the same time, the one whose run came first. */
 const newestOf = (f: Fold): Reply | undefined => [...f.replies.values()].reduce<Reply | undefined>((a, b) => a && a.at.localeCompare(b.at) >= 0 ? a : b, undefined);
+/** Every reply's key and time, newest first. */
+const timesOf = (f: Fold): [string, string][] => [...[...f.replies].map(([key, r]): [string, string] => [key, r.at]), ...f.older].sort(([, a], [, b]) => b.localeCompare(a));
 
 export type Projection = {
   status: ItemStatus;
@@ -65,6 +69,8 @@ export type Projection = {
   wroteAt: string | null;
   progress: string | null;
   replies: PastReply[];
+  /** When the latest reply and those before it finished, newest first: known after a restart too, unlike the older `replies`. */
+  times: { at: string }[];
   /**
    * What a person typed (`WorkItem.typed`, typed.ts): the user's messages on the active branch after its first, which Pi
    * doesn't say a person typed (a session a script started looks the same), so it's never counted. Not known to be at
@@ -205,7 +211,7 @@ export class PiSession implements Reader {
 
   /** What the active branch comes to, from `base` on when there is one. */
   private fold(): Fold {
-    const from = this.base?.fold ?? START, f: Fold = { ...from, writes: [...from.writes], replies: new Map(from.replies) };
+    const from = this.base?.fold ?? START, f: Fold = { ...from, writes: [...from.writes], replies: new Map(from.replies), older: new Map(from.older) };
     for (const node of this.base ? this.nodes.values() : this.branch()) this.step(f, node);
     f.writes = newest(f.writes);
     return f;
@@ -228,6 +234,7 @@ export class PiSession implements Reader {
           const runId = f.prompt?.id ?? null, before = this.base && newestOf(f);
           // A clock that went back: which reply is the newest now can be one `base` doesn't have.
           if (before && before.at.localeCompare(node.at) >= 0) this.lost = true;
+          f.older.delete(runId ?? node.id);
           f.replies.set(runId ?? node.id, { runId, id: node.id, at: node.at, text: node.text, prompt: f.prompt?.text ?? null, from: node.from });
         }
       } else f.status = "idle";
@@ -242,8 +249,8 @@ export class PiSession implements Reader {
     let f = this.fold();
     if (this.lost) { this.whole(); f = this.fold(); }
     this.folded = f;
-    const { prompt: _prompt, progress, replies, ...rest } = f;
-    return this.cached = { ...rest, progress: progress?.text ?? null, replies: [...replies.values()].sort((a, b) => b.at.localeCompare(a.at)).map(({ runId, id, at, text, prompt }) => ({ runId, messageId: id, at, text, prompt })) };
+    const { prompt: _prompt, progress, replies, older: _older, ...rest } = f;
+    return this.cached = { ...rest, times: timesOf(f).slice(0, EARLIER_MAX + 1).map(([, at]) => ({ at })), progress: progress?.text ?? null, replies: [...replies.values()].sort((a, b) => b.at.localeCompare(a.at)).map(({ runId, id, at, text, prompt }) => ({ runId, messageId: id, at, text, prompt })) };
   }
 
   /** Whether the file was longer than what's been read of it when last looked at (true when it never was). */
@@ -264,7 +271,7 @@ export class PiSession implements Reader {
     const header = { stub, id, cwd, createdAt, version, invalid, lines, dropping, offset };
     if (stub) return header;
     void this.projection;
-    const { prompt, progress, replies, ...run } = this.folded, reply = newestOf({ ...START, replies }), ids = [...(this.base?.ids ? [this.base.ids] : []), ...this.nodes.keys()];
+    const { prompt, progress, replies, older: _older, ...run } = this.folded, reply = newestOf({ ...START, replies }), ids = [...(this.base?.ids ? [this.base.ids] : []), ...this.nodes.keys()];
     if ([...this.nodes.keys()].some((id) => id.includes("\n"))) return null;
     let fd: number;
     try { fd = openSync(this.path, "r"); } catch { return null; }
@@ -278,6 +285,7 @@ export class PiSession implements Reader {
     try {
       return { ...header, last: this.last, ids: ids.join("\n"), run, prompt: prompt?.id ?? null, name: this.name !== null && this.named ? ref(this.named, nameIn, this.name) : null,
         first: first && { at: first.at, from: ref(first.from, firstIn, first.text) }, progress: progress && ref(progress.from, (e) => saidIn(e).text.slice(0, NOTE_CHARS), progress.text),
+        older: timesOf(this.folded).filter(([key]) => key !== (reply?.runId ?? reply?.id)).slice(0, EARLIER_MAX),
         reply: reply && { runId: reply.runId, id: reply.id, at: reply.at, from: ref(reply.from, (e) => saidIn(e).text, reply.text) } };
     } catch { return null; } finally { closeSync(fd); }
   }
@@ -296,7 +304,7 @@ export class PiSession implements Reader {
     const { runId, id: messageId, at } = state.reply ?? {};
     t.last = state.last;
     t.base = { ids: state.ids, fold: { ...state.run, prompt: state.prompt === null ? null : { id: state.prompt, text: "" }, progress: progress && { text: progress.words, from: progress.from },
-      replies: new Map(said ? [[runId ?? messageId, { runId, id: messageId, at, text: said.words, prompt: null, from: said.from }]] : []) } };
+      replies: new Map(said ? [[runId ?? messageId, { runId, id: messageId, at, text: said.words, prompt: null, from: said.from }]] : []), older: new Map(state.older) } };
     return t;
   }
 }

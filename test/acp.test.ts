@@ -26,6 +26,7 @@ import type { Action, LaunchProfile } from "../src/contract.ts";
 import type { Policy } from "../src/policy.ts";
 import { answered, LATE_MS, NEVER_MS, unknown } from "./fixtures/ending.ts";
 import { NODE, nodeBin, nodeCommand, removeDir, SLOW, WINDOWS } from "./fixtures/platform.ts";
+import { countsEarlier } from "./fixtures/earlier.ts";
 
 const agentScript = resolve(import.meta.dirname, "fixtures", "acp", "agent.mjs");
 const runner = resolve(import.meta.dirname, "fixtures", "acp", "turn.ts");
@@ -190,6 +191,25 @@ test("a Copilot session a terminal holds is open, even just after 10 & 2's own r
   assert.equal((await adapter.report(id, "setup")).text, "Hello.");
   unlinkSync(join(dir, "events.jsonl"));
   await assert.rejects(adapter.report(id, "setup"), { message: "That session couldn't be read." });
+});
+
+test("Copilot: a report says when the replies before its own finished, nine at most, each as `replies` has it", async (t) => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "copilot-earlier-"))), cwd = join(home, "project"), now = Date.now();
+  mkdirSync(join(cwd, ".git"), { recursive: true });
+  const make = (turns: number) => {
+    const id = randomUUID(), dir = join(home, "session-state", id), at = (n: number) => new Date(now - 600_000 + n * 1234).toISOString();
+    mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, "workspace.yaml"), `id: ${id}\ncwd: ${JSON.stringify(cwd)}\n`);
+    writeFileSync(join(dir, "events.jsonl"), lines(...Array.from({ length: turns }, (_, n) => [{ type: "user.message", data: { content: `Ask ${n}` }, id: `u${n}`, timestamp: at(n * 2) },
+      { type: "assistant.message", data: { content: `Reply ${n}`, toolRequests: [] }, id: `a${n}`, timestamp: at(n * 2 + 1) }]).flat()));
+    return id;
+  };
+  const one = make(1), three = make(3), many = make(13);
+  const policy: Policy = { brain: "wss://brain.invalid/connector", projects: [cwd], actions: [], maxRuntimeMode: "approval-required",
+    claude: false, t3: false, codex: false, opencode: false, pi: false, copilot: true, steer: true, answer: true, limits: {}, worktreeBase: "HEAD" };
+  const adapter = new AcpAdapter({ policy, source: new CopilotSource({ dir: home, command: nodeCommand(agentScript) }), db: join(home, "c.db"), stateDir: join(home, "state"), log: () => {}, readCacheMs: 0 });
+  t.after(async () => { await adapter.close(); removeDir(home); });
+  await adapter.start();
+  await countsEarlier(adapter, one, 0); await countsEarlier(adapter, three, 2); await countsEarlier(adapter, many, 9);
 });
 
 test("a launch's mode and approvals: exact for new work, kept where the ceiling allows and lowered where it doesn't", () => {
@@ -384,6 +404,16 @@ test("a setup read checks the current Gemini session, even just after a scan", a
   assert.equal((await h.adapter.report(s.id, "setup")).text, "Canary");
   unlinkSync(s.path);
   await assert.rejects(h.adapter.report(s.id, "setup"), { message: "That session couldn't be read." });
+});
+
+test("Gemini: a report says when the replies before its own finished, nine at most, each as `replies` has it", async (t) => {
+  const h = harness(t), one = h.session("Ask", "Reply"), more = h.session("Ask", "Reply"), at = (n: number) => new Date(Date.now() - 30_000 + n * 123).toISOString();
+  const ask = (n: number) => appendFileSync(more.path, lines({ id: `u${n}`, timestamp: at(n * 2), type: "user", content: [{ text: `Ask ${n}` }] }, { id: `g${n}`, timestamp: at(n * 2 + 1), type: "gemini", content: `Reply ${n}` }));
+  ask(1); ask(2);
+  await h.adapter.start();
+  await countsEarlier(h.adapter, one.id, 0); await countsEarlier(h.adapter, more.id, 2);
+  for (let n = 3; n < 13; n++) ask(n);
+  await countsEarlier(h.adapter, more.id, 9);
 });
 
 test("Gemini through ACP: listed and read; a closed session continued; new work started on a chosen model; tidy kept here", async (t) => {
