@@ -160,10 +160,10 @@ test("what no session's file tells is seen at the next look", async (t) => {
   edit(registry(x.h, id), { sessionFile: null }); told("its file is let go", [id]); rmSync(registry(x.h, id)); told("and closed", [id]);
   // Written to within the same tick as it was last read, so only its size is another.
   utimesSync(three.path, second, second); x.look(); three.user("At once."); three.assistant("Same tick."); utimesSync(three.path, second, second); told("the same time", [three.id]);
-  // One open in a folder that can't be seen has only its header read, and shows once it can be.
+  // One open in a folder that can't be seen has only its header read, once (the cache has it then), and shows once it can be.
   const hidden = join(x.h.root, "hidden"), inner = join(x.h.cwd, "inner"); mkdirSync(hidden); mkdirSync(inner);
   const unseen = x.h.completed(undefined, inner); away(inner, hidden); await x.h.live(unseen.id, "idle", { sessionFile: unseen.path, cwd: inner }); x.look(); x.same();
-  x.did.full = 0; assert.deepEqual(x.look(), { reads: [unseen.path], heard: [] }); assert.equal(x.did.full, 0);
+  x.did.full = 0; assert.deepEqual(x.look(), { reads: [], heard: [] }); assert.equal(x.did.full, 0);
   away(inner, hidden); told("in sight", [unseen.id]); rmSync(registry(x.h, unseen.id)); x.look(); x.same();
   // The extension, a snooze that ended, and another process's records.
   rmSync(join(x.h.agent, "extensions", "10and2.ts")); x.look(); assert.equal(Object.keys(x.h.adapter.refusals()).length, 6); x.same(); writeFileSync(join(x.h.agent, "extensions", "10and2.ts"), `${MARKER}\n`);
