@@ -25,8 +25,8 @@ export type WorkItem = {
   /** Separate from the project. Null means known ungrouped. Absent when unavailable or disabled. */
   threadGroup?: ThreadGroup | null;
   /**
-   * On a computer that isn't the brain's own, `group` says which ("expo, on Quartz"): the project alone ("expo") and
-   * the computer as it's said ("Quartz"). Unset otherwise: the group is the project.
+   * On a computer that isn't the brain's own, `group` says which ("expo, on Studio"): the project alone ("expo") and
+   * the computer as it's said ("Studio"). Unset otherwise: the group is the project.
    */
   project?: string;
   machine?: string;
@@ -399,7 +399,7 @@ export const targetOf = (a: Action) => (a.kind === "start_work" ? a.placeId : a.
 
 /**
  * The computer holding a thread, as a host that spans computers that can drop knows it (the cloud's links): its name as
- * it's said ("Quartz"), when it was last heard from (a frame, a ping, its link opening or closing), and whether its link
+ * it's said ("Studio"), when it was last heard from (a frame, a ping, its link opening or closing), and whether its link
  * is up now (heard from within the link's staleness, 75 s). docs/launch/engine.md §11 item 7.
  */
 export type Link = { machine: string; heardAt: number; linked: boolean };
@@ -518,7 +518,7 @@ export type SignalLink = {
 
 /**
  * A computer that can be handed sends and starts for later (stage 4b), as the adapter spanning it knows it: its name as
- * it's said ("Quartz"), what its ids carry before their own ("Quartz|", none for the brain's own machine on Lattice),
+ * it's said ("Studio"), what its ids carry before their own ("Studio|", none for the brain's own machine),
  * whether its 10and2 lists `set_schedules` (`tool`: false for one too old), what its policy lets them do (`rules`: null
  * from a connector without them), the most a launch may run with there, what it holds as last seen, and whether its
  * link is up with its handshake done. `allows`: the computer's own saved word on an action (its tool list, its ceiling,
@@ -553,7 +553,7 @@ export interface Adapter {
   isLocal?(itemId: string): boolean;
   connectionStatus?(): { name: string; connected: boolean; threads?: ListedThreads }[];
   /**
-   * The computer holding `itemId` and whether it's reporting (`Link`), or null when this adapter can't tell (Lattice's
+   * The computer holding `itemId` and whether it's reporting (`Link`), or null when this adapter can't tell (the brain's
    * own threads): `list()` keeps a silent computer's last view, so its threads read as they were then.
    */
   link?(itemId: string): Link | null;

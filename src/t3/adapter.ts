@@ -209,7 +209,7 @@ const instanceOf = (model: unknown): string | null => {
  * Whether T3 lets new threads in a project run on a provider instance, by T3's own rule (contracts'
  * `resolveProjectProviderInstanceEnabled`): the project's switch for it, else the instance's own, else on only for the
  * built-in `codex` and `claudeAgent`. T3 refuses a launch on one that's off ("Provider instance … is disabled for
- * project …"): on 20 November a voice start in Lattice's "No project" was refused three times, on the `codex` instance
+ * project …"): a voice start in "No project" was refused three times, on the `codex` instance
  * its latest thread used, which T3's settings had switched off.
  */
 export function instanceOn(settings: T3Settings, projectId: string, instanceId: string): boolean {
@@ -543,7 +543,7 @@ export function newThreadModel(projectId: string, project: Project | undefined, 
 }
 
 /**
- * The end of a checkout's path, as a place's `folder` ("mono/nix" of /home/jmo/Development/mono/nix): enough to tell two
+ * The end of a checkout's path, as a place's `folder` ("mono/nix" of /home/me/code/mono/nix): enough to tell two
  * projects of one name apart and to say it ("mono nix"), never the whole path. claude/adapter.ts has the same.
  */
 export const folderOf = (root: string) => root.replace(/[/\\]+$/, "").split(/[/\\]/).filter((s) => s && !/^[A-Za-z]:$/.test(s)).slice(-2).join("/");
@@ -729,7 +729,7 @@ type Question = { id: string; options?: { label: string; value?: string }[]; all
 const plain = (s: string) => s.replace(/\([^)]*\)/g, " ").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 
 /**
- * A follow-up as the answer to every question a thread asked at once: the option it names ("Prism", for "Prism
+ * A follow-up as the answer to every question a thread asked at once: the option it names ("Laptop", for "Laptop
  * (Recommended)"), or else the message itself, which the agent reads in full each time. A question that takes only
  * its options and isn't given one is the user's to answer.
  */

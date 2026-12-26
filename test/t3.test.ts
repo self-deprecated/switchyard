@@ -63,14 +63,14 @@ test("actions map to exactly the four allowed thread commands", () => {
 });
 
 test("a follow-up answers a question with the option it names, or else in its own words", () => {
-  const host = { id: "host", options: [{ label: "Prism (Recommended)" }, { label: "Quartz", value: "quartz-mini" }] };
-  assert.deepEqual(answersFor([host], "Prism."), { host: "Prism (Recommended)" });
-  assert.deepEqual(answersFor([host], "quartz"), { host: "quartz-mini" });
-  assert.deepEqual(answersFor([host], "Neither, use Lattice."), { host: "Neither, use Lattice." });
+  const host = { id: "host", options: [{ label: "Laptop (Recommended)" }, { label: "Studio", value: "studio-mini" }] };
+  assert.deepEqual(answersFor([host], "Laptop."), { host: "Laptop (Recommended)" });
+  assert.deepEqual(answersFor([host], "studio"), { host: "studio-mini" });
+  assert.deepEqual(answersFor([host], "Neither, use Tower."), { host: "Neither, use Tower." });
   // Asked several at once: each gets the whole message, which the agent reads in full.
-  assert.deepEqual(answersFor([host, { id: "why" }], "Prism, it's free"), { host: "Prism, it's free", why: "Prism, it's free" });
-  assert.match((answersFor([{ ...host, allowCustomAnswer: false }], "Lattice") as { error: string }).error, /Prism \(Recommended\) \/ Quartz/);
-  assert.ok("error" in answersFor([], "Prism"), "a question that can't be found isn't answered blind");
+  assert.deepEqual(answersFor([host, { id: "why" }], "Laptop, it's free"), { host: "Laptop, it's free", why: "Laptop, it's free" });
+  assert.match((answersFor([{ ...host, allowCustomAnswer: false }], "Tower") as { error: string }).error, /Laptop \(Recommended\) \/ Studio/);
+  assert.ok("error" in answersFor([], "Laptop"), "a question that can't be found isn't answered blind");
 });
 
 /**
@@ -211,7 +211,7 @@ test("T3Adapter: lists from the shell, ignores thread-less snapshots, reports ch
             { role: "assistant", text: "Should I commit it?", streaming: false },
             { role: "assistant", text: "partial", streaming: true },
           ],
-          turnItems: [{ type: "user_input_request", requestId: "r1", questions: [{ id: "q1", question: "Which host?", options: [{ label: "Prism" }, { label: "Quartz" }] }] }],
+          turnItems: [{ type: "user_input_request", requestId: "r1", questions: [{ id: "q1", question: "Which host?", options: [{ label: "Laptop" }, { label: "Studio" }] }] }],
         });
       } else if (f.tag === "orchestration.dispatchCommand") {
         commands.push(f.payload);
@@ -243,7 +243,7 @@ test("T3Adapter: lists from the shell, ignores thread-less snapshots, reports ch
 
     const rep = await adapter.report("a");
     assert.equal(rep.text, "Should I commit it?");
-    assert.equal(rep.question, "Which host? Options: Prism / Quartz.");
+    assert.equal(rep.question, "Which host? Options: Laptop / Studio.");
     assert.equal(rep.progress, null);
     assert.equal(rep.reply, null, "a message without an id or a time can't be told apart, so it isn't a reply to track");
     const kid = { text: "Done: it builds.", progress: "Next I'll run the tests.", question: null, choices: null, reply: { runId: "r1", messageId: "m1", at: "2026-10-16T07:30:00Z" }, earlier: ["2026-10-16T07:10:00Z"] };
@@ -258,10 +258,10 @@ test("T3Adapter: lists from the shell, ignores thread-less snapshots, reports ch
     assert.deepEqual(await adapter.execute({ kind: "settle", itemId: "a" }, "P-1:a"), { ok: true });
     assert.deepEqual(await adapter.markRead("a", "2026-10-16T08:05:00Z", "driver-visit:m1"), { ok: true });
     // "a" is asking which host: a follow-up answers it rather than queueing behind it. "kid" asks nothing.
-    assert.deepEqual(await adapter.execute({ kind: "follow_up", itemId: "a", message: "Quartz" }, "P-2:a"), { ok: true });
+    assert.deepEqual(await adapter.execute({ kind: "follow_up", itemId: "a", message: "Studio" }, "P-2:a"), { ok: true });
     assert.deepEqual(await adapter.execute({ kind: "follow_up", itemId: "kid", message: "Go on." }, "P-3:kid"), { ok: true });
-    assert.deepEqual(commands.slice(2).map((c) => [c.type, c.answers]), [["runtime-request.respond", { q1: "Quartz" }], ["message.dispatch", undefined]]);
-    assert.deepEqual(commands[2], { type: "runtime-request.respond", commandId: "P-2:a", threadId: "a", requestId: "r1", answers: { q1: "Quartz" } });
+    assert.deepEqual(commands.slice(2).map((c) => [c.type, c.answers]), [["runtime-request.respond", { q1: "Studio" }], ["message.dispatch", undefined]]);
+    assert.deepEqual(commands[2], { type: "runtime-request.respond", commandId: "P-2:a", threadId: "a", requestId: "r1", answers: { q1: "Studio" } });
     // An approval isn't Driver's to give: a follow-up says where to answer it, and sends nothing.
     push({ kind: "thread.updated", location: "active", thread: thread("a", { status: "running", pendingRuntimeRequest: { id: "r2", kind: "command_execution_approval" } }) });
     await new Promise((r) => setTimeout(r, 100));
@@ -691,7 +691,7 @@ test("20 November: a new thread starts on T3's default model, never on a provide
     providerInstances: { codex: { driver: "codex", enabled: false }, "claude-proxy": { driver: "claudeAgent" }, "codex-proxy": { driver: "codex" } },
     projectSettingsOverrides: {},
   };
-  // As it was on Lattice: no project default (its own field no longer counts once folded), the newest thread on `codex`.
+  // As it was on one computer: no project default (its own field no longer counts once folded), the newest thread on `codex`.
   assert.deepEqual(newThreadModel("p1", project, threads, machine), opus, "the machine's default, passed on as T3 gave it");
   assert.deepEqual(newThreadModel("p1", project, threads, null), project.defaultModelSelection, "without T3's settings, the project's own");
   assert.deepEqual(newThreadModel("p1", undefined, threads, null), threads[0].modelSelection, "and failing that, its newest thread's, as before");
@@ -1079,7 +1079,7 @@ test("T3 Code keeps to its own narrowing in the policy (agents.t3): answering, s
 });
 
 test("folderOf: the end of a checkout's path, never all of it", () => {
-  assert.equal(folderOf("/home/jmo/Development/mono/nix/"), "mono/nix");
+  assert.equal(folderOf("/home/me/code/mono/nix/"), "mono/nix");
   assert.equal(folderOf("/srv"), "srv");
   assert.equal(folderOf("C:\\work\\api"), "work/api");
   assert.equal(folderOf("D:\\work"), "work", "never the drive");
@@ -2085,7 +2085,7 @@ test("T3Adapter: usage reads token summaries and live provider + hub quota limit
                   {
                     id: "hub-1",
                     kind: "cliproxy",
-                    label: "Lattice Hub",
+                    label: "Tower Hub",
                     checkedAt: "2026-12-09T22:00:00.000Z",
                     accounts: [
                       {
@@ -2129,7 +2129,7 @@ test("T3Adapter: usage reads token summaries and live provider + hub quota limit
           ],
           sources: [
             {
-              fingerprint: { hostId: "lattice", provider: "claude", resolvedHomePath: "/home/alice/.claude", volumeId: "dev:123", physicalSourceId: "phys-1" },
+              fingerprint: { hostId: "tower", provider: "claude", resolvedHomePath: "/home/alice/.claude", volumeId: "dev:123", physicalSourceId: "phys-1" },
               status: "ok",
               scannedFiles: 5,
               skippedFiles: 0,
@@ -2170,7 +2170,7 @@ test("T3Adapter: usage reads token summaries and live provider + hub quota limit
     assert.equal(claude.resetCredits?.availableCount, 1);
     assert.match(claude.accountKey ?? "", /^[0-9a-f]{16}$/);
 
-    const hub = snap.limits!.find((a) => a.source === "Lattice Hub")!;
+    const hub = snap.limits!.find((a) => a.source === "Tower Hub")!;
     assert.equal(hub.provider, "Codex");
     assert.equal(hub.plan, "Pro");
     assert.equal(hub.windows[0]!.usedPercent, 25);

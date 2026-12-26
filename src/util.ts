@@ -13,7 +13,7 @@ export const choicesOf = (questions: { options: string[] }[]): string[] | null =
   questions.length === 1 && questions[0]!.options.length >= 2 ? [...questions[0]!.options] : null;
 
 /**
- * An email as `10and2 status` shows it, mostly hidden (Jordan, 25 November): the name's first two characters (one when
+ * An email as `10and2 status` shows it, mostly hidden: the name's first two characters (one when
  * it has only two), always three stars so its length isn't given away, and the whole domain: `jo***@gmail.com`.
  */
 export const maskedEmail = (email: string): string => {

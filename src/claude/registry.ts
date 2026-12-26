@@ -24,7 +24,7 @@ export function knownVersion(v: unknown, log: (s: string) => void = console.warn
 
 /**
  * Darwin ps's `lstart`, an English date with second precision, read as UTC: `ps` runs here with TZ=UTC, and Claude Code
- * writes its registry's `procStart` the same way whatever the session's TZ (measured on 2.1.325, Quartz).
+ * writes its registry's `procStart` the same way whatever the session's TZ (measured on 2.1.325, macOS).
  */
 export function parsePsStart(text: string): number | null {
   const value = text.trim();

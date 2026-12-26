@@ -2,7 +2,7 @@
 // it. The login service's Node is that program, not the Terminal that set it up, and so is everything it starts: a
 // headless or background Claude, Codex's daemon (where a Codex terminal's own turns then run too), a Pi turn, OpenCode's
 // server. Without the user's OK, reading a folder there doesn't fail: it waits for an answer to a prompt on the Mac's
-// screen, so work there would hang silently (measured on Quartz, macOS 27.2, 21 November). The folder itself can still
+// screen, so work there would hang silently (measured on macOS 27.2). The folder itself can still
 // be looked up (stat, realpath), so the policy sees it.
 import { execFile } from "node:child_process";
 import { homedir } from "node:os";

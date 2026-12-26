@@ -664,7 +664,7 @@ export class ClaudeAdapter implements Adapter {
     if (!this.opts.policy.claude || !cwd || !check(this.opts.policy, cwd) || holders.some((l) => !check(this.opts.policy, l.cwd))) return null;
     if (t.t3 || t.sidechain || t3Cwd(cwd) || holders.some((l) => t3Cwd(l.cwd))) return null;
     // Only the user's own sessions (a terminal, an IDE, the desktop app) and the ones Driver started. Headless `-p`
-    // runs and apps on the Agent SDK (T3 among them) are other programs' work: on Lattice they were 96 of 105.
+    // runs and apps on the Agent SDK (T3 among them) are other programs' work: on one computer they were 96 of 105.
     const entrypoint = t.entrypoint ?? holders.find((l) => l.entrypoint)?.entrypoint ?? null;
     if (entrypoint?.startsWith("sdk-") && !this.store.startedByDriver(id)) return null;
     const overlay = this.store.overlay(id);
