@@ -114,7 +114,7 @@ export class CursorChat {
       }
       if (rewritten) { this.offset = 0; this.tail = Buffer.alloc(0); this.edge = Buffer.alloc(0); this.lines = []; this.first = null; this.cached = null; }
       this.inode = st.ino;
-      const buffer = Buffer.alloc(64 * 1024);
+      const buffer = Buffer.alloc(this.offset < size ? 64 * 1024 : 0);
       while (this.offset < size) {
         const n = readSync(fd, buffer, 0, Math.min(buffer.length, size - this.offset), this.offset);
         if (!n) break;

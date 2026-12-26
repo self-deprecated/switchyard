@@ -172,6 +172,36 @@ for (const [name, open] of each) test(`${name}: a file cut short or replaced for
   assert.deepEqual(r.seen.map((x) => x.n), [2, 3, 4]);
 });
 
+for (const [name, open] of each) test(`${name}: with nothing new no buffer is made, and an unfinished line waits for its end`, (t) => {
+  const path = join(folder(t), "s.jsonl"), half = line(2, 100);
+  writeFileSync(path, line(1, 1) + half.slice(0, 60));
+  const r = open(path);
+  r.read();
+  const made = t.mock.method(Buffer, "alloc");
+  for (let i = 0; i < 3; i++) r.read();
+  assert.deepEqual(made.mock.calls.map((c) => c.arguments[0]).filter((size) => size >= 64 * 1024), []);
+  t.mock.restoreAll();
+  assert.deepEqual(r.seen.map((x) => x.n), [1]);
+  appendFileSync(path, half.slice(60));
+  r.read();
+  assert.deepEqual(r.seen.map((x) => x.n), [1, 2]);
+});
+
+test("acp: a file cut short says so once, whatever is left of it", (t) => {
+  const path = join(folder(t), "s.jsonl"), one = line(1, 1);
+  writeFileSync(path, one + line(2, 1));
+  const r = new JsonLines(path), read = () => { const { records, reset } = r.read(); return [records.map((x) => x.n), reset]; };
+  assert.deepEqual(read(), [[1, 2], false]);
+  truncateSync(path, one.length);
+  assert.deepEqual(read(), [[1], true]);
+  assert.deepEqual(read(), [[], false]);
+  truncateSync(path, 0);
+  assert.deepEqual(read(), [[], true], "nothing left");
+  assert.deepEqual(read(), [[], false]);
+  appendFileSync(path, line(3, 1));
+  assert.deepEqual(read(), [[3], false]);
+});
+
 test("an unfinished line is a copy, in few pieces however it arrives", (t) => {
   const tail = new Tail(), shared = Buffer.from("abc");
   tail.add(shared);
