@@ -16,7 +16,7 @@ import { Store } from "../claude/store.ts";
 import { pidState, procStart, sessionId } from "../claude/registry.ts";
 import { spawnCommand } from "../command.ts";
 import type { ThreadDocContext } from "../documents.ts";
-import { addWorktree, firstAsk, folderOf, gitRoot, isThere, lastActive, seenFolders, type Stamp } from "../work.ts";
+import { addWorktree, firstAsk, folderOf, gitRoot, isThere, lastActive, seenFolders, whenEnded, type Held, type Stamp } from "../work.ts";
 import { CursorChat, PROMPT_CHARS } from "./chat.ts";
 import { bucketOf, cursorConfigDir, cursorDataDir } from "./paths.ts";
 import { openChats } from "./open.ts";
@@ -236,6 +236,7 @@ export class CursorAdapter implements Adapter {
     }
     for (const id of this.keys.keys()) if (!next.has(id)) { changed.push(id); this.keys.delete(id); }
     if (!this.closing) this.watchPaths(wanted);
+    this.watchHeld();
     if (changed.length) for (const listener of this.listeners) listener(changed, false);
   }
   /** A chat of the editor's: open there by nature, and reached only while its hook waits. */
@@ -318,7 +319,14 @@ export class CursorAdapter implements Adapter {
     return r.chat.first ? firstAsk(r.chat.first, new Date(r.chat.meta!.createdAtMs).toISOString(), true) : null;
   }
   async markRead(): Promise<"unsupported"> { return "unsupported"; }
-  watch(onChange: (ids: string[], urgent: boolean) => void): () => void { this.listeners.add(onChange); return () => { this.listeners.delete(onChange); }; }
+  watch(onChange: (ids: string[], urgent: boolean) => void): () => void {
+    this.listeners.add(onChange); this.watchHeld();
+    return () => { this.listeners.delete(onChange); this.watchHeld(); };
+  }
+  /** The same as Claude's, for Driver's own runs: which process has another chat open can't be told (open.ts). */
+  private watchHeld() {
+    whenEnded(this.schedule, this.closing || !this.listeners.size ? [] : this.store.runs().flatMap((r): Held[] => r.pid ? [[r.pid, r.procStart]] : []));
+  }
 
   async check(action: Action): Promise<string | null> { return this.preflight(action); }
   private preflight(action: Action): string | null {
@@ -498,6 +506,7 @@ export class CursorAdapter implements Adapter {
     this.closing = true;
     this.shutdown = (async () => {
       if (this.rescan) clearInterval(this.rescan);
+      this.watchHeld();
       if (this.debounce) clearTimeout(this.debounce);
       if (this.modelsTimer) clearInterval(this.modelsTimer);
       for (const watcher of this.watchers.values()) watcher.close(); this.watchers.clear();

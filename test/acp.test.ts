@@ -300,7 +300,7 @@ test("Gemini and Antigravity share one listing, made in the background, one at a
 
 test("processes are listed at most once in a while, and not at all when there's no Gemini session to tell open", () => {
   let clock = 0, lists = 0;
-  const procs: Proc[] = [{ pid: 7, args: ["gemini"], cwd: "/p", startMs: 0 }];
+  const procs: Proc[] = [{ pid: process.pid, args: ["gemini"], cwd: "/p", startMs: 0 }];
   const recent = recentProcesses(() => { lists++; return procs; }, 10_000, () => clock);
   assert.equal(recent(isGemini).procs, procs); assert.equal(recent(isGemini).procs, procs);
   assert.equal(lists, 1, "a burst of scans lists once");

@@ -256,6 +256,9 @@ export function windowsSandbox(configToml: string): boolean {
   return configToml.split("\n").some((line) => !/^\s*#/.test(line) && (mode.test(line) || legacy.test(line)));
 }
 
+/** A daemon that's away for this many tries, a second apart (5 minutes), is then looked for every 10 s (as T3 Code is). */
+const MISSING_TRIES = 300;
+
 export class CodexAdapter implements Adapter {
   readonly name = "codex";
   /** It reads its threads' test runs (`Report.checks`, docs/launch/engine.md §11 stage 3.10). */
@@ -271,6 +274,8 @@ export class CodexAdapter implements Adapter {
   private loaded = false;
   private closed = false;
   private retryMs = 1000;
+  /** Tries in a row that found no daemon here. */
+  private missing = 0;
   private retryTimer: NodeJS.Timeout | null = null;
   private refreshTimer: NodeJS.Timeout | null = null;
   /** When the last start of Codex's daemon ended: the next waits a minute from then. */
@@ -349,12 +354,21 @@ export class CodexAdapter implements Adapter {
       const missing = ["ENOENT", "ECONNREFUSED"].includes((e as NodeJS.ErrnoException)?.code ?? "")
         || (this.proxy && !(e instanceof RpcError) && !(e instanceof ConnectionError));
       if (missing && await this.startDaemon()) return this.attempt();
-      this.opts.log(`codex: can't reach Codex (${missing ? "its daemon isn't running" : (e as Error).message}); retrying in ${this.retryMs / 1000}s`);
+      // Looking for the socket again is nearly free: every second, so it's fresh as soon as the daemon is back, and less often
+      // once it's away for longer than a restart. Said once, not each time. Anything else keeps backing off, such as a
+      // socket file nothing answers behind (Windows), where each try starts Codex's proxy.
+      if (missing && (!this.proxy || (e as NodeJS.ErrnoException).code === "ENOENT")) {
+        if (!this.missing) this.opts.log("codex: can't reach Codex (its daemon isn't running); retrying every second, then every 10");
+        this.retryMs = ++this.missing < MISSING_TRIES ? 1000 : 10_000;
+      } else {
+        this.missing = 0;
+        this.opts.log(`codex: can't reach Codex (${missing ? "its daemon isn't running" : (e as Error).message}); retrying in ${this.retryMs / 1000}s`);
+      }
       this.retry();
       return;
     }
     if (this.closed) { rpc.close(); return; }
-    this.rpc = rpc; this.retryMs = 1000;
+    this.rpc = rpc; this.retryMs = 1000; this.missing = 0;
     this.held.clear(); this.subscribed.clear();
     this.opts.log(`codex: connected (${(rpc.init.userAgent ?? "unknown version").split(" ")[0]})`);
     rpc.onClose((err) => {

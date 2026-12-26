@@ -3,6 +3,7 @@
 import { appendFileSync, existsSync, readFileSync, statSync, type Stats } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import type { FirstAsk } from "./contract.ts";
+import { pidState } from "./claude/registry.ts";
 import { execFileCommand } from "./command.ts";
 import { viewCheck, type Policy, type ProjectCheck } from "./policy.ts";
 
@@ -87,6 +88,31 @@ export function seenFolders(policy: Policy): (cwd: string) => { root: string | n
     if (f === undefined) known.set(cwd, f = check(policy, cwd) ? { root: gitRoot(cwd, check), group: group(cwd, check) } : null);
     return f;
   };
+}
+
+/** A process, and when it started (`procStart`), or null where that isn't known. */
+export type Held = [pid: number, start: string | null];
+/** What each adapter has open, by its function that looks again. */
+const held = new Map<() => void, Held[]>();
+let heldTimer: NodeJS.Timeout | null = null;
+/**
+ * Has `look` called within a second of one of `procs` ending: an agent that's killed, or crashes, changes no file to say
+ * so. It replaces what `look` had before; none stops it. One timer does for every adapter, and there's none while nothing
+ * is open. It never starts a program (`tasklist`, `ps`): a signal 0 says whether a pid runs, and on Linux /proc whether
+ * it's still the same process. Elsewhere a pid given out again within the second is left to the periodic scan.
+ */
+export function whenEnded(look: () => void, procs: Held[]): void {
+  if (procs.length) held.set(look, procs); else held.delete(look);
+  if (held.size) { heldTimer ??= setInterval(checkHeld, 1000).unref(); return; }
+  if (heldTimer) clearInterval(heldTimer);
+  heldTimer = null;
+}
+function checkHeld() {
+  for (const [look, procs] of [...held]) {
+    const left = procs.filter(([pid, start]) => pidState(pid, process.platform === "linux" ? start : null, "linux") !== "dead");
+    // Each end is told once: what's open then is for the look to say.
+    if (left.length < procs.length) { whenEnded(look, left); look(); }
+  }
 }
 
 /** When a folder last had something in it made, moved or deleted; undefined when it isn't there. */
