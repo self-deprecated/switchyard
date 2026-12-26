@@ -17,7 +17,7 @@ import { Store } from "./store.ts";
 import { Cache } from "./cache.ts";
 import { parseAhead, WORTH } from "./ahead.ts";
 import type { ThreadDocContext } from "../documents.ts";
-import { firstAsk, folderOf, gitRoot, group, lastActive, worktreeStart } from "../work.ts";
+import { firstAsk, folderOf, gitRoot, group, lastActive, whenEnded, worktreeStart, type Held } from "../work.ts";
 import { ANSWERED, choicesOf, goAhead, promptRefusal } from "../util.ts";
 /** Kept here too, where the tests and Codex found it before it moved (util.ts). */
 export { goAhead };
@@ -508,6 +508,7 @@ export class ClaudeAdapter implements Adapter {
       !this.loaded, complete);
     const gone = [...this.keys.keys()].filter((id) => !next.has(id));
     if (!this.closing) this.watchPaths();
+    this.watchHeld();
     this.announce(next, gone);
   }
   /**
@@ -843,7 +844,18 @@ export class ClaudeAdapter implements Adapter {
   /** Read from the transcript's start, so it's complete. */
   async firstAsk(id: string): Promise<FirstAsk | null> { this.fresh(id); const f = this.row(id).transcript.first; return f ? firstAsk(f.text, f.at, true) : null; }
   async markRead(): Promise<"unsupported"> { return "unsupported"; }
-  watch(onChange: (ids: string[], urgent: boolean) => void): () => void { this.listeners.add(onChange); return () => { this.listeners.delete(onChange); }; }
+  watch(onChange: (ids: string[], urgent: boolean) => void): () => void {
+    this.listeners.add(onChange); this.watchHeld();
+    return () => { this.listeners.delete(onChange); this.watchHeld(); };
+  }
+  /**
+   * Has it looked at soon when a process that has a session open, or a run of Driver's, ends (`whenEnded`). Only for a
+   * listener: reads look for themselves, and one-off calls have none.
+   */
+  private watchHeld() {
+    whenEnded(this.schedule, this.closing || !this.listeners.size ? [] : [...[...this.rows.values()].flatMap((r) => r.live.map((l): Held => [l.pid, l.procStart])),
+      ...this.store.runs().flatMap((r): Held[] => r.pid ? [[r.pid, r.procStart]] : [])]);
+  }
 
   async check(action: Action): Promise<string | null> {
     return this.preflight(action);
@@ -1409,6 +1421,7 @@ export class ClaudeAdapter implements Adapter {
   }
   private async stop(): Promise<void> {
     if (this.rescan) clearInterval(this.rescan);
+    this.watchHeld();
     if (this.modelsTimer) clearTimeout(this.modelsTimer);
     this.stopping.abort();
     if (this.debounce) clearTimeout(this.debounce);

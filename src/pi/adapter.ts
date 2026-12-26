@@ -10,7 +10,7 @@ import type { Action, ActionKind, Adapter, FirstAsk, PastReply, Place, Receipt, 
 import { allows, answers, registeredPlaces, steers, visible, withinCeiling } from "../policy.ts";
 import type { Policy } from "../policy.ts";
 import type { ThreadDocContext } from "../documents.ts";
-import { addWorktree, changedAt, firstAsk, folderOf, gitRoot, group, lastActive, listedAt, seenFolders } from "../work.ts";
+import { addWorktree, changedAt, firstAsk, folderOf, gitRoot, group, lastActive, listedAt, seenFolders, whenEnded, type Held } from "../work.ts";
 import { Store } from "../claude/store.ts";
 import { pidState, procStart } from "../claude/registry.ts";
 import { answersFor } from "../claude/adapter.ts";
@@ -382,6 +382,7 @@ export class PiAdapter implements Adapter {
     }
     for (const id of gone) { changed.push(id); this.keys.delete(id); this.questions.delete(id); }
     if (!this.closing) this.watchPaths(this.wanted);
+    this.watchHeld();
     if (changed.length) for (const listener of this.listeners) listener(changed, urgent);
   }
   /** Folders only: a folder's watch reports its files being written as well as created. */
@@ -465,7 +466,15 @@ export class PiAdapter implements Adapter {
   /** Read from the file's start, so it's complete. */
   async firstAsk(id: string): Promise<FirstAsk | null> { this.fresh(); const f = this.row(id).session?.first; return f?.at ? firstAsk(f.text, f.at, true) : null; }
   async markRead(): Promise<"unsupported"> { return "unsupported"; }
-  watch(onChange: (ids: string[], urgent: boolean) => void): () => void { this.listeners.add(onChange); return () => { this.listeners.delete(onChange); }; }
+  watch(onChange: (ids: string[], urgent: boolean) => void): () => void {
+    this.listeners.add(onChange); this.watchHeld();
+    return () => { this.listeners.delete(onChange); this.watchHeld(); };
+  }
+  /** The same as Claude's, for open Pis and Driver's own runs. */
+  private watchHeld() {
+    whenEnded(this.schedule, this.closing || !this.listeners.size ? [] : [...[...this.rows.values()].flatMap((r): Held[] => r.live ? [[r.live.pid, null]] : []),
+      ...this.store.runs().flatMap((r): Held[] => r.pid ? [[r.pid, r.procStart]] : [])]);
+  }
 
   async check(action: Action): Promise<string | null> { return this.preflight(action); }
   private preflight(action: Action): string | null {
@@ -721,6 +730,7 @@ export class PiAdapter implements Adapter {
     this.closing = true;
     this.shutdown = (async () => {
       if (this.rescan) clearInterval(this.rescan);
+      this.watchHeld();
       if (this.debounce) clearTimeout(this.debounce);
       for (const watcher of this.watchers.values()) watcher.close(); this.watchers.clear();
       // Finish acceptance bookkeeping; a headless turn itself stays detached and carries on.

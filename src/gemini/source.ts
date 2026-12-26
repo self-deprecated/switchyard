@@ -46,6 +46,7 @@ export class GeminiSource implements Source {
   private readonly procs: (match: (args: string[]) => boolean) => Listed;
   /** Left out of the last `open` only because processes couldn't be listed (`Source.unsure`). */
   unsure = new Set<string>();
+  holders = new Set<number>();
 
   constructor(opts: { dir?: string; command?: string[]; processes?: (match: (args: string[]) => boolean) => Listed } = {}) {
     this.dir = resolve(opts.dir ?? geminiDir());
@@ -141,7 +142,7 @@ export class GeminiSource implements Source {
 
   open(found: Found[], own: Set<number>): Set<string> {
     const out = new Set<string>();
-    this.unsure = new Set();
+    this.unsure = new Set(); this.holders = new Set();
     // No session to tell open: no need to list processes, which is the slow part of a scan.
     if (!found.length) return out;
     const { procs, failed } = this.procs(isGemini), running = procs.filter((p) => !own.has(p.pid));
@@ -150,7 +151,7 @@ export class GeminiSource implements Source {
         // Started before the session was last written, in its folder (or anywhere, where the folder can't be read).
         const here = p.cwd === null || samePath(p.cwd, f.cwd);
         const named = p.args.some((a) => a === f.id || (a.length >= 8 && f.id.startsWith(a) && /^[0-9a-f-]+$/.test(a)));
-        if (named || (here && p.startMs <= f.mtimeMs + 2000)) { out.add(f.id); break; }
+        if (named || (here && p.startMs <= f.mtimeMs + 2000)) { out.add(f.id); if (process.platform === "linux") this.holders.add(p.pid); break; }
       }
       if (failed && !out.has(f.id)) this.unsure.add(f.id);
     }

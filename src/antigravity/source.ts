@@ -48,6 +48,7 @@ export class AntigravitySource implements Source {
   private readonly procs: (match: (args: string[]) => boolean) => Listed;
   /** Left out of the last `open` only because processes couldn't be listed (`Source.unsure`). */
   unsure = new Set<string>();
+  holders = new Set<number>();
 
   constructor(opts: { dir?: string; command?: string[]; processes?: (match: (args: string[]) => boolean) => Listed } = {}) {
     this.dir = resolve(opts.dir ?? antigravityDir());
@@ -121,6 +122,7 @@ export class AntigravitySource implements Source {
     // A crash can leave the file behind: it only counts while some `agy` runs.
     const { procs, failed } = held.length ? this.procs(isAntigravity) : { procs: [], failed: false }, ids = held.map((f) => f.id);
     this.unsure = new Set(failed && !procs.length ? ids : []);
+    this.holders = new Set(process.platform === "linux" ? procs.map((p) => p.pid) : []);
     return new Set(procs.length ? ids : []);
   }
 

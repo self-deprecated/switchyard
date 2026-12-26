@@ -15,7 +15,7 @@ import { allows, answers, ceilingFor, ceilingRefusal, registeredPlaces, steers, 
 import { talk, type Question } from "../pi/bridge.ts";
 import { answersFor } from "../claude/adapter.ts";
 import type { ThreadDocContext } from "../documents.ts";
-import { addWorktree, firstAsk, folderOf, gitRoot, group, lastActive, seenFolders } from "../work.ts";
+import { addWorktree, firstAsk, folderOf, gitRoot, group, lastActive, seenFolders, whenEnded, type Held } from "../work.ts";
 import { Store } from "../claude/store.ts";
 import { pidState, procStart } from "../claude/registry.ts";
 import { ended } from "../command.ts";
@@ -62,6 +62,8 @@ export interface Source {
   find(id: string, purpose?: "setup"): Found | null;
   /** Which of these are open in the agent itself now (a terminal, an editor), apart from Driver's own runs (`own` pids). */
   open(found: Found[], own: Set<number>): Set<string>;
+  /** The processes the last `open` found them open in, where it would tell that one has ended without starting a program. */
+  readonly holders?: Set<number>;
   /** Those the last `open` left out only because processes couldn't be listed: any of them could be open. */
   readonly unsure?: Set<string>;
   /** `open` is a guess from when sessions were last written (Gemini's), so what Driver's own last run wrote can look open. */
@@ -88,8 +90,8 @@ export interface Source {
   reachHint?(): string | null;
 }
 
-/** An open session 10 & 2's extension reaches. */
-export type Reach = { status: "idle" | "busy" | "waiting"; questions: Question[]; socket: string };
+/** An open session 10 & 2's extension reaches; `pid`: the extension's, a process of its own beside the agent's. */
+export type Reach = { pid: number; status: "idle" | "busy" | "waiting"; questions: Question[]; socket: string };
 
 export type Options = {
   policy: Policy; source: Source; db: string; stateDir: string; log: (m: string) => void; now?: () => number;
@@ -301,6 +303,7 @@ export class AcpAdapter implements Adapter {
     }
     for (const id of this.keys.keys()) if (!next.has(id)) { changed.push(id); this.keys.delete(id); this.questions.delete(id); }
     if (!this.closing) this.watchPaths(new Set(this.source.dirs()));
+    this.watchHeld();
     if (changed.length) for (const listener of this.listeners) listener(changed, urgent);
   }
   private watchPaths(wanted: Set<string>) {
@@ -361,7 +364,16 @@ export class AcpAdapter implements Adapter {
   async replies(id: string): Promise<PastReply[]> { this.fresh(); return this.row(id).found.projection.replies.map((r) => ({ ...r })); }
   async firstAsk(id: string): Promise<FirstAsk | null> { this.fresh(); const f = this.row(id).found.projection.first; return f ? firstAsk(f.text, f.at, true) : null; }
   async markRead(): Promise<"unsupported"> { return "unsupported"; }
-  watch(onChange: (ids: string[], urgent: boolean) => void): () => void { this.listeners.add(onChange); return () => { this.listeners.delete(onChange); }; }
+  watch(onChange: (ids: string[], urgent: boolean) => void): () => void {
+    this.listeners.add(onChange); this.watchHeld();
+    return () => { this.listeners.delete(onChange); this.watchHeld(); };
+  }
+  /** The same as Claude's, for what has a session open and for Driver's own runs. */
+  private watchHeld() {
+    whenEnded(this.schedule, this.closing || !this.listeners.size ? [] : [...[...this.source.holders ?? []].map((pid): Held => [pid, null]),
+      ...[...this.rows.values()].flatMap((r): Held[] => r.live ? [[r.live.pid, null]] : []),
+      ...this.store.runs().flatMap((r): Held[] => r.pid ? [[r.pid, r.procStart]] : [])]);
+  }
 
   async check(action: Action): Promise<string | null> { return this.preflight(action); }
   private preflight(action: Action): string | null {
@@ -605,6 +617,7 @@ export class AcpAdapter implements Adapter {
     this.closing = true;
     this.shutdown = (async () => {
       if (this.rescan) clearInterval(this.rescan);
+      this.watchHeld();
       if (this.debounce) clearTimeout(this.debounce);
       if (this.modelsTimer) clearTimeout(this.modelsTimer);
       for (const watcher of this.watchers.values()) watcher.close(); this.watchers.clear();

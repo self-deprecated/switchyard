@@ -3,7 +3,7 @@
 // macOS asks `ps` and `lsof`; elsewhere (Windows) the folder can't be read, so a process counts for every folder.
 import { execFileSync } from "node:child_process";
 import { readdirSync, readFileSync, readlinkSync } from "node:fs";
-import { linuxStartMs, parsePsStart, procStart } from "../claude/registry.ts";
+import { linuxStartMs, parsePsStart, pidState, procStart } from "../claude/registry.ts";
 
 /** A running process: its arguments, its working folder (null when it can't be read), and when it started (ms). */
 export type Proc = { pid: number; args: string[]; cwd: string | null; startMs: number };
@@ -27,12 +27,13 @@ export type Listed = { procs: Proc[]; failed: boolean };
  * `processes`, kept for `ttlMs` per `match`: macOS's `ps` and `lsof` and Windows' PowerShell take seconds and hold the
  * connector up while they run, and a scan runs on every burst of file events. A terminal opened meanwhile is seen at
  * the next listing. One that fails keeps the last answer, so the list doesn't flip an open session to closed, and says so.
+ * On Linux, where it takes milliseconds, they're also listed again as soon as one of those listed has ended.
  */
 export function recentProcesses(list: (match: (args: string[]) => boolean) => Proc[] | null = processes, ttlMs = 10_000, now = Date.now): (match: (args: string[]) => boolean) => Listed {
   const kept = new Map<(args: string[]) => boolean, Listed & { at: number }>();
   return (match) => {
     const last = kept.get(match);
-    if (last && now() - last.at < ttlMs) return last;
+    if (last && now() - last.at < ttlMs && (process.platform !== "linux" || last.procs.every((p) => pidState(p.pid, null) !== "dead"))) return last;
     const procs = list(match), next = { at: now(), procs: procs ?? last?.procs ?? [], failed: procs === null };
     kept.set(match, next);
     return next;
