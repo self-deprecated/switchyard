@@ -11,6 +11,7 @@ import { changes } from "../src/acp/turn.ts";
 import { parseLsofCwd, parsePs, processes, recentProcesses, windowsArgs, type Proc } from "../src/acp/processes.ts";
 import { GeminiSession } from "../src/gemini/session.ts";
 import { linuxStartMs } from "../src/claude/registry.ts";
+import { AntigravitySource } from "../src/antigravity/source.ts";
 import { GeminiSource, isGemini } from "../src/gemini/source.ts";
 import { askText, CopilotSession, parseWorkspace } from "../src/copilot/session.ts";
 import { AGENT, CopilotSource, PLAN } from "../src/copilot/source.ts";
@@ -20,7 +21,8 @@ import { createServer } from "node:net";
 import { spawn, type ChildProcess } from "node:child_process";
 import type { Action, LaunchProfile } from "../src/contract.ts";
 import type { Policy } from "../src/policy.ts";
-import { NODE, nodeBin, nodeCommand, removeDir, SLOW } from "./fixtures/platform.ts";
+import { answered, LATE_MS, NEVER_MS, unknown } from "./fixtures/ending.ts";
+import { NODE, nodeBin, nodeCommand, removeDir, SLOW, WINDOWS } from "./fixtures/platform.ts";
 
 const agentScript = resolve(import.meta.dirname, "fixtures", "acp", "agent.mjs");
 const runner = resolve(import.meta.dirname, "fixtures", "acp", "turn.ts");
@@ -218,7 +220,7 @@ test("processes are listed at most once in a while, and not at all when there's 
   assert.equal(asked, 0, "no sessions: no process listing");
 });
 
-type Opts = { policy?: Partial<Policy>; procs?: Proc[]; env?: Record<string, string>; runner?: string; acceptanceTimeoutMs?: number };
+type Opts = { policy?: Partial<Policy>; procs?: Proc[]; env?: Record<string, string>; runner?: string; command?: string[]; acceptanceTimeoutMs?: number };
 /** A private Gemini folder, a project, the fake ACP agent as `gemini --acp`, and an adapter over them. */
 function harness(t: TestContext, opts: Opts = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "acp-test-"))), gemini = join(root, ".gemini"), cwd = join(root, "project"), log = join(root, "acp.jsonl");
@@ -228,7 +230,7 @@ function harness(t: TestContext, opts: Opts = {}) {
   const policy: Policy = { brain: "wss://brain.invalid/connector", projects: [cwd], actions: ["follow_up", "settle", "snooze", "archive", "start_work"], maxRuntimeMode: "full-access",
     claude: false, t3: false, codex: false, opencode: false, pi: false, gemini: true, steer: true, answer: true, limits: {}, worktreeBase: "HEAD", ...opts.policy };
   const procs = opts.procs ?? [];
-  const source = new GeminiSource({ dir: gemini, command: nodeCommand(agentScript), processes: () => procs });
+  const source = new GeminiSource({ dir: gemini, command: opts.command ?? nodeCommand(agentScript), processes: () => procs });
   const logs: string[] = [];
   const adapter = new AcpAdapter({ policy, source, db: join(root, "gemini.db"), stateDir: join(root, "state"), nodeBin, entryScript: opts.runner ?? runner, readCacheMs: 0,
     log: (s) => logs.push(s), acceptanceTimeoutMs: opts.acceptanceTimeoutMs ?? 8000 * SLOW });
@@ -328,6 +330,38 @@ for (const [label, line, expected] of [
     assert.deepEqual(await receipt, expected);
   });
 }
+
+/** An ACP agent that loads a session and answers its prompt with an error; what it does besides is `then` (JavaScript, with the prompt's `text`). */
+function refusing(t: TestContext, then: string) {
+  const dir = mkdtempSync(join(tmpdir(), "acp-refuse-")), script = join(dir, "agent.cjs");
+  t.after(() => removeDir(dir));
+  writeFileSync(script, `const fs = require("node:fs"), lines = require("node:readline").createInterface({ input: process.stdin });
+    lines.on("line", (l) => { const m = JSON.parse(l), prompt = m.method === "session/prompt", text = prompt && m.params.prompt[0].text;
+      if (prompt) { fs.appendFileSync(process.env.FAKE_ACP_LOG, l + "\\n"); ${then} }
+      console.log(JSON.stringify({ jsonrpc: "2.0", id: m.id, ...(prompt ? { error: { code: -32000, message: "Quota" } } : { result: {} }) })); });`);
+  return [NODE, script];
+}
+
+test("a Gemini that refuses the words and ends is answered then, not at the deadline, and never sent again", { skip: WINDOWS && "there its runner can't show that Gemini ended" }, async (t) => {
+  const h = harness(t, { command: refusing(t, ""), acceptanceTimeoutMs: NEVER_MS }), s = h.session("Ask", "Answer");
+  await h.adapter.start();
+  const first = await answered(h.adapter.execute(follow(s.id, "Anyone there?"), "ended")); unknown(first);
+  assert.deepEqual(await h.adapter.execute(follow(s.id, "Anyone there?"), "ended"), first);
+  assert.equal(h.requests().length, 1);
+});
+
+test("words a Gemini writes after its runner has ended still count", { skip: WINDOWS && "Windows can't say what a process left behind" }, async (t) => {
+  const late = `setTimeout(() => fs.appendFileSync(process.env.LATE_FILE, JSON.stringify({ id: "late", timestamp: new Date().toISOString(), type: "user", content: [{ text }] }) + "\\n"), ${LATE_MS});`;
+  const h = harness(t, { command: refusing(t, late), acceptanceTimeoutMs: NEVER_MS }), s = h.session("Ask", "Answer");
+  process.env.LATE_FILE = s.path;
+  await h.adapter.start();
+  assert.deepEqual(await answered(h.adapter.execute(follow(s.id, "Late but taken"), "late")), { ok: true });
+});
+
+test("only an agent known to write its own sessions is taken at its end", () => {
+  assert.equal(new GeminiSource({ dir: "/nonexistent" }).writesItself, true);
+  for (const s of [new CopilotSource({ dir: "/nonexistent" }), new AntigravitySource({ dir: "/nonexistent" })]) assert.ok(!(s as { writesItself?: boolean }).writesItself, s.agent);
+});
 
 test("Gemini through ACP: a permission is never granted, a plan starts in plan mode, and a session open in a terminal isn't sent to", async (t) => {
   const h = harness(t, { policy: { maxRuntimeMode: "auto-accept-edits" } }), s = h.session("Tidy the docs", "Tidied.");

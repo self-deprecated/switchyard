@@ -34,6 +34,7 @@ export class GeminiSource implements Source {
   readonly command: string[];
   readonly worktrees = join(".gemini", "worktrees");
   readonly openGuessed = true;
+  readonly writesItself = true;
   readonly dir: string;
   private readonly readers = new Map<string, GeminiSession>();
   private readonly roots = new Map<string, string>();

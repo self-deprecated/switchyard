@@ -22,7 +22,7 @@ export { goAhead };
 import type { Write } from "../typed.ts";
 import type { How } from "../local.ts";
 import { attestedMode, envelope, heldFor, peerToken, post } from "./inbox.ts";
-import { execFileCommand, spawnCommand, which } from "../command.ts";
+import { ended, execFileCommand, spawnCommand, which } from "../command.ts";
 import { proof, randomHex, replaceFile } from "../util.ts";
 import { GATE_NOT_ALLOWED, GATE_NOT_SHOWN, GATE_ONE_AT_A_TIME, type GateClaim, gateOf, gateRefusal, gateReport, Gates, type HeldSummary, NOT_ANSWERING, stopGate } from "../gate.ts";
 import { asked } from "./transcript.ts";
@@ -998,6 +998,7 @@ export class ClaudeAdapter implements Adapter {
     if (pid) this.store.started(id, pid, procStart(pid, process.platform, this.images));
     else this.store.ended(id);
     let failed = false, exited = false;
+    const over = ended(child);
     child.on("error", () => { failed = true; exited = true; if (!this.closed) this.store.ended(id); });
     child.on("exit", () => { exited = true; if (!this.closed && pid) { this.store.ended(id, pid); this.schedule(); } });
     child.stdin?.on("error", () => {});
@@ -1009,13 +1010,14 @@ export class ClaudeAdapter implements Adapter {
     let init = false, replay = false, recorded = false;
     const deadline = Date.now() + (this.opts.acceptanceTimeoutMs ?? 15_000);
     for (let looked = 0; looked < deadline;) { looked = Date.now(); // One look after the deadline: this process may have been frozen past it.
+      const last = over();
       for (const r of output.read()) {
         if (r.type === "system" && r.subtype === "init" && r.session_id === id) init = true;
         if (r.type === "user" && r.session_id === id && r.uuid === messageId && typedUser(r) === action.message) replay = true;
       }
       // Claude Code names the folder from the cwd as it sees it, which can differ from the one given (a Windows drive's
       // case, a resolved link): until the transcript is where expected, it's looked for by id every half second.
-      if ((!transcriptPath || (!previous?.path && !existsSync(transcriptPath))) && Date.now() - searched >= 500) {
+      if ((!transcriptPath || (!previous?.path && !existsSync(transcriptPath))) && (last || Date.now() - searched >= 500)) {
         searched = Date.now();
         const found = this.findTranscript(id);
         if (found && found !== transcriptPath) { transcriptPath = found; transcript = new TranscriptLines(found); }
@@ -1026,7 +1028,8 @@ export class ClaudeAdapter implements Adapter {
         finish(receipt); this.scan(); return receipt;
       }
       if (failed) return finish({ ok: false, error: NOT_INSTALLED });
-      // Even an exited process can have an asynchronous transcript flush in flight. Keep waiting for evidence.
+      // Claude Code writes its transcript itself, so once it has ended there's no more evidence to wait for.
+      if (last) break;
       await new Promise((resolve) => setTimeout(resolve, exited ? 40 : 25));
     }
     return finish(UNKNOWN);

@@ -180,6 +180,30 @@ export function spawnCommand(command: string, args: string[], options: SpawnOpti
   return child;
 }
 
+/** How long after a run has ended its record may still turn up: its own writes are done, so this is for reading them. */
+const ENDED_MS = process.platform === "win32" ? 3000 : 1000;
+/**
+ * Whether a detached run has ended and nothing it started can still write: asked before each look at the run's files,
+ * and once it says so that look is the last one needed. A run that ended may leave the agent behind (its runner was
+ * killed, or doesn't wait for it to close). Detached, it leads a process group, so on Linux and macOS that group must be
+ * empty too; one that can't be asked, or isn't reaped, counts as running. Windows has no such group, so there only a run
+ * that can't have left its agent is taken as ended: the agent itself, or a `runner` that ended with 0 (killed, it's 1).
+ */
+export function ended(child: ChildProcess, runner = false): () => boolean {
+  let code: number | null | undefined, since: number | null = null;
+  // "close", not "exit": what it said on its pipes has been read by then as well.
+  child.once("close", (c) => { code = c; });
+  const over = () => {
+    if (code === undefined || !child.pid) return false;
+    if (process.platform === "win32") return !runner || code === 0;
+    try { process.kill(-child.pid, 0); return false; } catch (e) { return (e as NodeJS.ErrnoException).code === "ESRCH"; }
+  };
+  return () => {
+    if (!over()) { since = null; return false; }
+    return performance.now() - (since ??= performance.now()) >= ENDED_MS;
+  };
+}
+
 /** `execFile` for a command found as the system finds it. Every error, including one starting it, arrives in the callback. */
 export function execFileCommand(command: string, args: string[], options: ExecFileOptions & { encoding?: BufferEncoding }, callback: (err: Error | null, stdout: string, stderr: string) => void): ChildProcess | null {
   try {
