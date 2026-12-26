@@ -80,3 +80,30 @@ export function replaceFile(tmp: string, path: string): void {
     }
   }
 }
+
+/**
+ * The start of a line whose end hasn't been read yet, for a file read a chunk at a time. It's kept as the pieces it came
+ * in and joined once, at its end: joining it to every chunk copies and searches a long line (an image, a big tool
+ * result) again for each, which blocks for about half a second at 15 MB.
+ */
+export class Tail {
+  private pieces: Buffer[] = [];
+  length = 0;
+  /** Keeps a copy: `piece` is a view of the chunk, which is read into again and is bigger than what's kept. */
+  add(piece: Buffer): void {
+    if (!piece.length) return;
+    // A line that arrives a few bytes a read is joined up to 64 KB, so it's never thousands of tiny pieces.
+    const last = this.pieces.at(-1);
+    if (last && last.length < 64 * 1024) this.pieces[this.pieces.length - 1] = Buffer.concat([last, piece]);
+    else this.pieces.push(Buffer.from(piece));
+    this.length += piece.length;
+  }
+  /** The whole line, given its last piece; nothing is kept. */
+  end(piece: Buffer): Buffer {
+    if (!this.length) return piece;
+    const line = Buffer.concat([...this.pieces, piece]);
+    this.clear();
+    return line;
+  }
+  clear(): void { this.pieces = []; this.length = 0; }
+}

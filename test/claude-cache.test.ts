@@ -1,10 +1,11 @@
 // What the transcripts were parsed to, kept for the next process (src/claude/cache.ts). Each test counts the records
-// parsed (`Transcript.apply`), not time, and compares with an adapter that has no cache to read.
+// parsed (`Transcript.apply`) and the bytes read, not time, and compares with an adapter that has no cache to read.
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
+import fs, { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
+import { syncBuiltinESMExports } from "node:module";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
@@ -28,11 +29,14 @@ function run(f: File, n: number | string) {
   f.append({ timestamp, type: "assistant", uuid: `reply-${n}`, message: { content: [{ type: "text", text: `REPLY_${n}` }], stop_reason: "end_turn" } });
 }
 const RECORDS = 4;
-/** Runs `use` on a new adapter, as a one-shot call does, and says how many records it parsed. */
-async function once<T>(t: TestContext, h: Harness, use: (a: ClaudeAdapter) => Promise<T>, options: object = {}): Promise<{ parsed: number; value: T }> {
-  const apply = t.mock.method(Transcript.prototype, "apply"), a = new ClaudeAdapter({ ...h.options, ...options });
-  try { await a.start(); const value = await use(a); return { parsed: apply.mock.callCount(), value }; }
-  finally { await a.close(); apply.mock.restore(); }
+/** Runs `use` on a new adapter, as a one-shot call does, and says how many records it parsed and bytes of transcripts it read. */
+async function once<T>(t: TestContext, h: Harness, use: (a: ClaudeAdapter) => Promise<T>, options: object = {}): Promise<{ parsed: number; bytes: number; value: T }> {
+  const apply = t.mock.method(Transcript.prototype, "apply"), a = new ClaudeAdapter({ ...h.options, ...options }), { readSync } = fs;
+  let bytes = 0;
+  fs.readSync = ((...args: Parameters<typeof readSync>) => { const n = readSync(...args); bytes += n; return n; }) as typeof readSync;
+  syncBuiltinESMExports();
+  try { await a.start(); const value = await use(a); return { parsed: apply.mock.callCount(), bytes, value }; }
+  finally { await a.close(); apply.mock.restore(); fs.readSync = readSync; syncBuiltinESMExports(); }
 }
 const list = (a: ClaudeAdapter) => a.list();
 /** Everything an adapter says of its sessions. */
@@ -46,6 +50,8 @@ async function same(t: TestContext, h: Harness, options: object = {}) {
   const fresh = join(h.root, randomUUID());
   assert.deepEqual((await once(t, h, all, options)).value, (await once(t, h, all, { ...options, stateDir: fresh })).value);
 }
+/** Everything the cache's files hold. */
+const atRest = (h: Harness) => Buffer.concat(["", "-wal"].map((end) => file(h) + end).filter((p) => existsSync(p)).map((p) => readFileSync(p)));
 function rows(h: Harness): { path: string; body: string }[] {
   const db = new DatabaseSync(file(h));
   try { return db.prepare("SELECT path, body FROM transcripts").all() as { path: string; body: string }[]; } finally { db.close(); }
@@ -71,19 +77,116 @@ test("the next process parses only what was added, and says the same", async (t)
   await same(t, h);
 });
 
-test("only the latest reply's words are kept; the older ones are read from the transcript when asked for", async (t) => {
-  const h = setup(t), f = h.transcript(), other = h.transcript();
+test("no words of a session are kept, only where they are: each is read from the transcript, and nothing else is", async (t) => {
+  const h = setup(t), f = h.transcript(), hidden = h.transcript(undefined, join(h.root, "away"));
+  mkdirSync(join(h.root, "away"));
   for (const n of [1, 2, 3]) run(f, n);
-  run(other, "other");
-  await once(t, h, list);
-  assertPrivate(file(h));
-  assertPrivate(h.options.stateDir, 0o700);
-  const kept = rows(h).find((r) => r.path === f.path)!.body;
-  assert.match(kept, /REPLY_3/); assert.match(kept, /ASK_1/, "the first ask");
-  assert.doesNotMatch(kept, /REPLY_[12]|ASK_[23]/);
-  const { parsed, value } = await once(t, h, (a) => a.replies(f.id));
-  assert.deepEqual(value.map((r) => [r.text, r.prompt]), [["REPLY_3", "ASK_3"], ["REPLY_2", "ASK_2"], ["REPLY_1", "ASK_1"]]);
-  assert.equal(parsed, 3 * RECORDS, "that transcript alone, once");
+  run(hidden, "HIDDEN");
+  // Words everywhere the reader takes them from, in a run that's still going.
+  const say = (record: object) => f.append({ timestamp: new Date(at += 1000).toISOString(), ...record });
+  const call = (id: string, name: string, input: object) => ({ type: "tool_use", id, name, input });
+  say({ type: "ai-title", aiTitle: "SECRET title" });
+  say({ type: "queue-operation", operation: "enqueue", content: "SECRET queued" });
+  say({ type: "user", uuid: "p", promptId: "turn-4", promptSource: "typed", message: { content: "SECRET prompt" } });
+  say({ type: "assistant", uuid: "a1", message: { content: [{ type: "text", text: "SECRET progress" }, call("w", "Write", { file_path: "/x/SECRET.md", content: "SECRET" }), call("b1", "Bash", { command: "npm test -- SECRET" })] } });
+  say({ type: "user", uuid: "r1", message: { content: [{ type: "tool_result", tool_use_id: "b1", is_error: true, content: "Exit code 1\nSECRET 1 failed" }] } });
+  say({ type: "assistant", uuid: "a2", message: { content: [call("b2", "Bash", { command: "npm -w SECRET test" })] } });
+  say({ type: "assistant", uuid: "a3", message: { content: [call("q", "AskUserQuestion", { questions: [{ question: "SECRET question?", options: [{ label: "SECRET a" }, { label: "SECRET b" }] }] })] } });
+  h.registry(f.id, "waiting");
+  const cold = await once(t, h, async (a) => { await a.list(); return a.report(f.id); });
+  assertPrivate(file(h)); assertPrivate(h.options.stateDir, 0o700);
+  assert.doesNotMatch(atRest(h).toString("latin1"), /SECRET|ASK_|REPLY_|HIDDEN/);
+  assert.equal(cold.value.text, "REPLY_3"); assert.match(cold.value.question!, /SECRET question\? Options: SECRET a/);
+  const { parsed, bytes, value } = await once(t, h, async (a) => [await a.report(f.id), (await a.list())[0]!.title, await a.firstAsk(f.id), a.docContext(f.id)!.extraPaths, await a.replies(f.id)] as const);
+  assert.deepEqual(value.slice(0, 4), [cold.value, "SECRET title", { ...value[2], text: "ASK_1" }, ["/x/SECRET.md"]]);
+  assert.deepEqual(value[4].map((r) => [r.text, r.prompt]), [["REPLY_3", "ASK_3"], ["REPLY_2", "ASK_2"], ["REPLY_1", "ASK_1"]]);
+  assert.equal(parsed, 0, "not one record is parsed again but those");
+  assert.ok(bytes < statSync(f.path).size, `${bytes}`);
+  await same(t, h);
+  // What comes next in the run is told apart from what was restored as it would be without a restart: the queued prompt is
+  // dated by its queueing, and the same failing command passing settles it.
+  say({ type: "user", uuid: "r2", message: { content: [{ type: "tool_result", tool_use_id: "b2", is_error: false, content: "1 passed" }] } });
+  say({ type: "assistant", uuid: "a4", message: { content: [call("b3", "Bash", { command: "npm test -- SECRET" })] } });
+  say({ type: "user", uuid: "r3", message: { content: [{ type: "tool_result", tool_use_id: "b3", is_error: false, content: "1 passed" }] } });
+  say({ type: "assistant", uuid: "a5", message: { content: [{ type: "text", text: "REPLY_4" }], stop_reason: "end_turn" } });
+  say({ type: "user", uuid: "p5", promptId: "turn-5", promptSource: "queued", message: { content: "SECRET queued" } });
+  await same(t, h);
+});
+
+test("an edit in what was parsed is seen though the file grew since, unless it's as long and says nothing 10 & 2 repeats", async (t) => {
+  const h = setup(t), f = h.transcript(), fill = "x".repeat(100_000);
+  run(f, 1);
+  for (let n = 0; n < 30; n++) f.append({ type: "progress", n: 1000 + n, fill });
+  run(f, 2);
+  for (let n = 0; n < 5; n++) f.append({ type: "progress", n: 2000 + n, fill });
+  const start = readFileSync(f.path, "utf8"), grown = async (text: string, use: (a: ClaudeAdapter) => Promise<unknown> = all) => {
+    writeFileSync(f.path, start); rmSync(file(h), { force: true });
+    await once(t, h, list);
+    writeFileSync(f.path, text); run(f, 3);
+    const got = await once(t, h, use), fresh = await once(t, h, use, { stateDir: join(h.root, randomUUID()) });
+    assert.deepEqual(got.value, fresh.value);
+    return got;
+  };
+  const { parsed, bytes } = await grown(start, list);
+  assert.equal(parsed, RECORDS); assert.ok(bytes < 250_000, `${bytes} bytes read of ${start.length}`);
+  // As long as it was, in a reply only asked for later; a word more, anywhere; and as long as it was, in a sampled block.
+  await grown(start.replace("REPLY_1", "REPLY_9"));
+  await grown(start.replace("ASK_2", "ASK_9"), (a) => a.replies(f.id));
+  await grown(start.replace('"n":1003', '"n":10033'));
+  const block = Math.floor(9 * (start.length - 4096) / 17) + 100;
+  assert.ok((await grown(start.slice(0, block) + "y" + start.slice(block + 1), list)).parsed > RECORDS);
+});
+
+test("a transcript that isn't listed is remembered as that, and judged again", async (t) => {
+  const h = setup(t), away = join(h.root, "away"), big = "x".repeat(200_000); mkdirSync(join(away, ".git"), { recursive: true });
+  const [listed, t3, late, sdk, old, side, hidden] = Array.from({ length: 7 }, (_, n) => h.transcript(undefined, n === 6 ? away : h.cwd));
+  const more = (f: File) => { for (let n = 0; n < 4; n++) f.append({ type: "progress", big }); };
+  const mark = { type: "user", isMeta: true, message: { content: "<t3_code_orchestration> x" } };
+  run(listed!, 1);
+  t3!.append(mark); run(t3!, 2); more(t3!);
+  run(late!, 3); more(late!); late!.append(mark);
+  sdk!.append({ type: "user", entrypoint: "sdk-ts", message: { content: "APP" } }); more(sdk!);
+  const month = new Date(h.clock.now - 30 * 86_400_000).toISOString();
+  old!.append({ type: "user", timestamp: month, message: { content: "OLD" } }); for (let n = 0; n < 4; n++) old!.append({ type: "progress", timestamp: month, big });
+  side!.append({ type: "assistant", isSidechain: true, message: { content: [{ type: "text", text: "SIDE" }] } });
+  run(hidden!, 7); more(hidden!);
+  const ids = async (options: object = {}) => { const { value, ...rest } = await once(t, h, list, options); return { ...rest, ids: value.map((i) => i.id).sort() }; };
+  assert.deepEqual((await ids()).ids, [listed!.id]);
+  assert.equal(rows(h).length, 7);
+  assert.doesNotMatch(atRest(h).toString("latin1"), /APP|OLD|SIDE|t3_code|REPLY|ASK/);
+  for (const r of rows(h)) if (![listed, old].some((f) => f!.path === r.path)) assert.doesNotMatch(r.body, /"(past|firstAt|writes|from)"/, "only why it's left out");
+  const again = await ids();
+  assert.deepEqual(again.ids, [listed!.id]); assert.equal(again.parsed, 0);
+  assert.ok(again.bytes < 5000, `${again.bytes} bytes, of the listed one`);
+  // More of them is told from its first records or read on from where it was, never from the start.
+  for (const f of [t3!, late!, sdk!]) f.append({ type: "progress", more: true });
+  const grown = await ids(); assert.deepEqual(grown.ids, [listed!.id]);
+  assert.equal(grown.parsed, 1, "the late one's new record"); assert.ok(grown.bytes < 4 * 72 * 1024 * 2, `${grown.bytes}`);
+  // Another policy, a run of Driver's own, and a file that's another one now.
+  assert.deepEqual((await ids({ policy: { ...h.policy, projects: "*" } })).ids, [listed!.id, hidden!.id].sort());
+  assert.deepEqual((await ids()).ids, [listed!.id]);
+  await once(t, h, async (a) => { (a as any).store.markStarted(sdk!.id); });
+  run(side!, 8); writeFileSync(late!.path, ""); run(late!, 9);
+  assert.deepEqual((await ids()).ids, [listed!.id, sdk!.id, side!.id, late!.id].sort());
+  await same(t, h);
+});
+
+test("a first start lets other work run between transcripts, lists nothing until it has them all, and stops when closed", async (t) => {
+  const h = setup(t);
+  for (let n = 0; n < 12; n++) run(h.transcript(), n);
+  // Every look at the clock is 30 ms after the last, as if each transcript took that long.
+  let now = 0, turns = 0, early = 0, done = false;
+  t.mock.method(performance, "now", () => now += 30);
+  const a = new ClaudeAdapter(h.options), opened = t.mock.method(a as any, "open");
+  const others = () => { if (done) return; if (opened.mock.callCount()) turns++; if (!a.isLoaded && (a as any).rows.size) early++; setImmediate(others); };
+  setImmediate(others);
+  try { await a.start(); assert.equal((await a.list()).length, 12); } finally { done = true; await a.close(); }
+  assert.ok(turns >= 10, `${turns}`); assert.equal(early, 0);
+  const b = new ClaudeAdapter({ ...h.options, stateDir: join(h.root, "other") }), reads = t.mock.method(b as any, "open");
+  const starting = b.start();
+  while (reads.mock.callCount() < 3) await new Promise((r) => setImmediate(r));
+  await b.close();
+  await assert.rejects(starting, /closed/); assert.ok(reads.mock.callCount() < 12);
 });
 
 test("a transcript that changed other than by growing is parsed from its start", async (t) => {
@@ -121,8 +224,8 @@ test("other checks in the policy parse again, and other projects are judged agai
   assert.equal((await once(t, h, list, { policy })).value.length, 2);
   const { value } = await once(t, h, list);
   assert.deepEqual(value.map((i) => i.id), [f.id]);
-  assert.deepEqual(rows(h).map((r) => r.path), [f.path], "a hidden session's row is gone");
-  assert.equal((await once(t, h, list)).parsed, RECORDS, "the hidden one's first records, never f's");
+  assert.doesNotMatch(rows(h).find((r) => r.path === hidden.path)!.body, /"(past|firstAt|writes|from)"/, "of a hidden session, only its folder");
+  assert.equal((await once(t, h, list)).parsed, 0);
   const checks: Policy = { ...h.policy, checks: { "npm test": "lint" } };
   assert.equal((await once(t, h, list, { policy: checks })).parsed, 2 * RECORDS);
   await same(t, h, { policy: checks });
@@ -149,7 +252,7 @@ test("a long session is judged by the folder its start was in, however far it wa
   assert.equal((await once(t, h, list)).value.length, 0);
 });
 
-test("sessions that are gone, archived, too old or T3's leave no row", async (t) => {
+test("sessions that are gone, archived or too old leave no row", async (t) => {
   const h = setup(t);
   const [stay, gone, archived, old, t3] = [1, 2, 3, 4, 5].map((n) => { const f = h.transcript(); run(f, n); return f; });
   await once(t, h, list);
@@ -158,10 +261,8 @@ test("sessions that are gone, archived, too old or T3's leave no row", async (t)
   t3!.append({ type: "user", isMeta: true, message: { content: "<t3_code_orchestration> x" } });
   const past = new Date(h.clock.now - 30 * 86_400_000); utimesSync(old!.path, past, past);
   await once(t, h, async (a) => { await a.execute({ kind: "archive", itemId: archived!.id }, "archive-1"); });
-  assert.deepEqual(rows(h).map((r) => r.path), [stay!.path]);
-  const bytes = Buffer.concat(["", "-wal"].map((end) => file(h) + end).filter((p) => existsSync(p)).map((p) => readFileSync(p)));
-  assert.equal(bytes.includes("REPLY_3"), false, "nor its words in the file");
-  assert.equal((await once(t, h, list)).parsed, RECORDS + 1, "an archived session isn't read at all, only T3's");
+  assert.deepEqual(rows(h).map((r) => r.path).sort(), [stay!.path, t3!.path].sort());
+  assert.equal((await once(t, h, list)).parsed, 0, "an archived session isn't read at all");
   await same(t, h);
 });
 
@@ -185,7 +286,7 @@ test("a cache that's corrupt, locked or can't be made is as if there were none",
     ["not a database", () => writeFileSync(file(h), "garbage".repeat(2000))],
     ["pages lost", () => { const bytes = readFileSync(file(h)); bytes.fill(0xff, 4096); writeFileSync(file(h), bytes); }],
     ["empty", () => writeFileSync(file(h), "")],
-    ["a word changed", () => edit("UPDATE transcripts SET body=replace(body,'REPLY_2','REPLY_9')")],
+    ["a word changed", () => edit("UPDATE transcripts SET body=replace(body,'reply-2','reply-9')")],
     ["cut", () => edit("UPDATE transcripts SET body=substr(body,1,200)")],
     ["another version's", () => edit("UPDATE transcripts SET seal='other'")],
     ["another table", () => edit("DROP TABLE transcripts; CREATE TABLE transcripts (x)")],

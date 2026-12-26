@@ -23,7 +23,8 @@ const arg = (v: unknown): unknown => { if (typeof v !== "string") return v; try 
 export class AntigravitySession {
   readonly path: string;
   private readonly lines: JsonLines;
-  private steps = new Map<number, Step>();
+  /** In order: each step's number is above the one before. */
+  private steps: Step[] = [];
   private cached: { msgs: Msg[]; projection: Projection } | null = null;
   private failed = false;
   mtimeMs = 0;
@@ -33,18 +34,18 @@ export class AntigravitySession {
   read(failed: (lastStep: number) => boolean = () => false): void {
     try { this.mtimeMs = statSync(this.path).mtimeMs; } catch { return; }
     const { records, reset } = this.lines.read();
-    if (reset) this.steps.clear();
+    if (reset) this.steps = [];
     for (const r of records) {
       if (!Number.isInteger(r?.step_index)) continue;
       // A step written again replaces it, and one from before the last takes back what followed (an undone turn).
-      for (const i of [...this.steps.keys()]) if (i >= r.step_index) this.steps.delete(i);
-      this.steps.set(r.step_index, r);
+      while (this.last && this.last.step_index >= r.step_index) this.steps.pop();
+      this.steps.push(r);
     }
     const now = this.last !== null && failed(this.last.step_index);
     if (records.length || reset || now !== this.failed) this.cached = null;
     this.failed = now;
   }
-  private get last(): Step | null { return [...this.steps.values()].at(-1) ?? null; }
+  private get last(): Step | null { return this.steps.at(-1) ?? null; }
 
   /**
    * What the last step asks of the user, while nothing has followed it: its question, or the tool it needs permission
@@ -65,7 +66,7 @@ export class AntigravitySession {
 
   private msgs(): Msg[] {
     const out: Msg[] = [];
-    for (const s of this.steps.values()) {
+    for (const s of this.steps) {
       const id = String(s.step_index), at = iso(s.created_at);
       if (s.type === "USER_INPUT") {
         const text = s.source === "USER_EXPLICIT" ? userWords(s.content) : "";
