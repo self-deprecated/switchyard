@@ -18,7 +18,7 @@ import { GeminiSession } from "../src/gemini/session.ts";
 import { GeminiSource } from "../src/gemini/source.ts";
 import type { Policy } from "../src/policy.ts";
 import { nodeCommand, removeDir } from "./fixtures/platform.ts";
-import { acts, ago, away, countsScans, DAY, follows, git, lost, meanwhile, observed, pause, QUIET, quiet, refused, seeded, settle, shown, silent, stillAt, traced } from "./fixtures/rescan.ts";
+import { acts, ago, away, counting, countsScans, DAY, follows, git, lost, meanwhile, observed, pause, QUIET, quiet, refused, seeded, settle, shown, silent, stillAt, ticking, traced } from "./fixtures/rescan.ts";
 
 /** Every session read, by its file or folder. */
 const log: string[] = [];
@@ -239,6 +239,26 @@ for (const agent of AGENTS) {
     meanwhile(x.a, () => x.beside.store.apply(four.id, "settle", at)); assert.deepEqual(await x.a.execute({ kind: "snooze", itemId: one.id, until: at }, "k1"), { ok: true }); x.look(); assert.equal(x.a.rows.get(four.id).item.settled, true); x.same();
     x.rest(); x.a.scan(); x.clock.now += 1000; const ids = [one.id, ...[...x.a.rows.keys()].filter((id) => id !== one.id)];
     await countsScans(x.a, ids, () => x.clock.now, [{ kind: "follow_up", itemId: one.id, message: "Go on." }, { kind: "stop", itemId: one.id }, { kind: "start_work", placeId: "none", message: "Go.", profile: { name: "n", runtimeMode: "full-access", workspace: "root", interactionMode: "default" } } as any]);
+  });
+
+  test(`${agent}: the end of a run of our own is told in 20 ms, once, and anything else as ever, no more often looked at`, async (t) => {
+    const quiet = silent(t), x = await six(t, agent), [one, two, three, four, five] = x.s, n = counting(x.a), heard = () => x.heard.splice(0), item = (f: Session) => x.a.rows.get(f.id).item, none = () => { n.full = n.whole = n.one = 0; };
+    clearInterval(x.a.rescan); x.a.scan(); const event = () => [...quiet.listeners.values()][0]!("change", null), told = (...f: Session[]) => [{ ids: f.map((f) => f.id).sort(), urgent: false }];
+    ticking(t, x.a, (pass) => {
+      const run = (f: Session) => { assert.ok(x.a.store.begin(`k-${f.id}`, "h", f.id)); x.a.store.started(f.id, process.pid, null); x.home.say(f, "Yours."); event(); pass(300); heard(); none(); assert.equal(item(f).status, "running"); };
+      const over = (f: Session) => x.a.over(f.id, () => { x.a.ran(f.id, Date.now()); x.a.store.ended(f.id, process.pid); });
+      run(one); x.home.say(one, "Yours.", "Mine."); over(one); pass(19); assert.deepEqual(heard(), []); pass(1); assert.deepEqual(heard(), told(one)); assert.equal(item(one).status, "completed"); assert.deepEqual(n, { full: 0, whole: 0, one: 1 });
+      pass(229); assert.equal(n.whole, 0); pass(1); assert.equal(n.whole, 1); assert.deepEqual(heard(), []); x.same(); pass(300);
+      // If something else was written to the records meanwhile, or it ended with no reply, the look at everything tells it.
+      run(two); x.beside.store.apply(three.id, "settle", new Date(x.clock.now + 60_000).toISOString()); x.home.say(two, "Yours.", "Mine."); over(two); pass(249); assert.deepEqual(heard(), []); pass(1); assert.deepEqual(heard(), told(two, three)); x.same(); pass(300);
+      run(four); over(four); pass(249); assert.deepEqual(heard(), []); assert.equal(item(four).status, "running"); pass(1); assert.deepEqual(heard(), told(four)); assert.equal(item(four).status, "idle"); x.same(); pass(300);
+      // Its last words had been read already, while it still ran.
+      run(three); x.home.say(three, "Yours.", "Mine."); x.rest(); event(); pass(300); assert.equal(item(three).status, "running"); heard(); none(); over(three); pass(20); assert.deepEqual(heard(), told(three)); assert.equal(item(three).status, "completed"); assert.equal(n.one, 1); pass(300); assert.deepEqual(heard(), []); x.same();
+      // An agent in a terminal: at its own time, and at today's rate while it streams.
+      x.home.say(five, "In a terminal?", "Yes."); event(); pass(249); assert.deepEqual(heard(), []); pass(1); assert.deepEqual(heard(), told(five)); pass(300); none();
+      for (let ms = 0; ms < 5000; ms += 100) { x.home.say(five, `Word ${ms}.`); event(); pass(100); }
+      assert.equal(n.one + n.full, 0); assert.ok(n.whole >= 16 && n.whole <= 17, `${n.whole} looks`);
+    });
   });
 
   test(`${agent}: a file the system refused for a moment is read at the next look`, async (t) => {
