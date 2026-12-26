@@ -13,7 +13,7 @@ import { procStart } from "../src/claude/registry.ts";
 import { Transcript, projectFolder } from "../src/claude/transcript.ts";
 import type { Policy } from "../src/policy.ts";
 import { harness, pause, until } from "./fixtures/claude/helpers.ts";
-import { acts, counting, countsScans, early, meanwhile, QUIET, quiet, settledAtOnce, silent, ticking } from "./fixtures/rescan.ts";
+import { acts, counting, countsScans, early, meanwhile, QUIET, quiet, settledAtOnce, silent, ticking, watches } from "./fixtures/rescan.ts";
 import { SLOW, WINDOWS } from "./fixtures/platform.ts";
 
 type Session = { id: string; path: string; append: (record: any) => void };
@@ -455,7 +455,7 @@ test("a turn that ends, and a question a hook holds, are told 20 ms after Claude
   says("waiting"); a.hold(one.id, hookEnd(), QUESTION); assert.deepEqual(x.heard.splice(0), [{ ids: [one.id], urgent: true }]); pass(20); assert.deepEqual(x.heard.splice(0), [{ ids: [one.id], urgent: false }]); pass(300); assert.deepEqual(heard(), []); x.same();
   // Driver's own run of another: at its end.
   const run = (f: Session) => { assert.ok(a.store.begin(`k-${f.id}-${at}`, "h", f.id)); a.store.started(f.id, process.pid, procStart(process.pid, process.platform, a.images)); };
-  run(two); writes(two, prompt("Yours.")); pass(300); x.heard.length = 0; assert.equal(item(two).status, "running"); none(); two.append(end("Mine.")); a.over(two.id, process.pid); pass(20); assert.deepEqual(heard(), [[two.id]]); assert.equal(item(two).status, "completed"); assert.deepEqual(n, { full: 0, whole: 0, one: 1 }); pass(300); assert.deepEqual(heard(), []); x.same();
+  run(two); writes(two, prompt("Yours.")); pass(300); x.heard.length = 0; assert.equal(item(two).status, "running"); none(); two.append(end("Mine.")); const held = watches(a); a.over(two.id, process.pid); pass(20); assert.equal(held(), 1, "its process is asked about no more"); assert.deepEqual(heard(), [[two.id]]); assert.equal(item(two).status, "completed"); assert.deepEqual(n, { full: 0, whole: 0, one: 1 }); pass(300); assert.deepEqual(heard(), []); x.same();
   // Something else written to the records as it ended: left to the look at everything, which reads it all.
   run(three); writes(three, prompt("Yours.")); pass(300); x.heard.length = 0; const beside = h.reopen() as any; beside.store.apply(s[3].id, "settle", new Date(at + 60_000).toISOString()); three.append(end("Mine.")); a.over(three.id, process.pid); pass(249); assert.deepEqual(heard(), []); pass(1); assert.deepEqual(heard().flat().sort(), [three.id, s[3].id].sort()); x.same();
   });

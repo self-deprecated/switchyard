@@ -18,7 +18,7 @@ import { GeminiSession } from "../src/gemini/session.ts";
 import { GeminiSource } from "../src/gemini/source.ts";
 import type { Policy } from "../src/policy.ts";
 import { nodeCommand, removeDir } from "./fixtures/platform.ts";
-import { acts, ago, away, counting, countsScans, DAY, follows, git, lost, meanwhile, observed, pause, QUIET, quiet, refused, seeded, settle, shown, silent, stillAt, ticking, traced } from "./fixtures/rescan.ts";
+import { acts, ago, away, counting, countsScans, DAY, follows, git, lost, meanwhile, observed, pause, QUIET, quiet, refused, seeded, settle, shown, silent, stillAt, ticking, traced, watches } from "./fixtures/rescan.ts";
 
 /** Every session read, by its file or folder. */
 const log: string[] = [];
@@ -247,7 +247,7 @@ for (const agent of AGENTS) {
     ticking(t, x.a, (pass) => {
       const run = (f: Session) => { assert.ok(x.a.store.begin(`k-${f.id}`, "h", f.id)); x.a.store.started(f.id, process.pid, null); x.home.say(f, "Yours."); event(); pass(300); heard(); none(); assert.equal(item(f).status, "running"); };
       const over = (f: Session) => x.a.over(f.id, () => { x.a.ran(f.id, Date.now()); x.a.store.ended(f.id, process.pid); });
-      run(one); x.home.say(one, "Yours.", "Mine."); over(one); pass(19); assert.deepEqual(heard(), []); pass(1); assert.deepEqual(heard(), told(one)); assert.equal(item(one).status, "completed"); assert.deepEqual(n, { full: 0, whole: 0, one: 1 });
+      run(one); x.home.say(one, "Yours.", "Mine."); const held = watches(x.a); over(one); pass(19); assert.deepEqual(heard(), []); pass(1); assert.equal(held(), 1, "its process is asked about no more"); assert.deepEqual(heard(), told(one)); assert.equal(item(one).status, "completed"); assert.deepEqual(n, { full: 0, whole: 0, one: 1 });
       pass(229); assert.equal(n.whole, 0); pass(1); assert.equal(n.whole, 1); assert.deepEqual(heard(), []); x.same(); pass(300);
       // If something else was written to the records meanwhile, or it ended with no reply, the look at everything tells it.
       run(two); x.beside.store.apply(three.id, "settle", new Date(x.clock.now + 60_000).toISOString()); x.home.say(two, "Yours.", "Mine."); over(two); pass(249); assert.deepEqual(heard(), []); pass(1); assert.deepEqual(heard(), told(two, three)); x.same(); pass(300);

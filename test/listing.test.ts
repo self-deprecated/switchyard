@@ -87,6 +87,10 @@ type World = {
   open(id: string): void; write(id: string): void; shut(id: string): void;
   /** Claude's only: its process goes and another program has its pid, and its registry entry stays. */
   crash?(id: string): void;
+  /** Claude's only: its process ends, and its registry entry stays. */
+  kill?(id: string): void;
+  /** Claude's only: a process of 10 & 2's own runs it, with no registry entry. */
+  run?(id: string): number;
   isOpen(id: string): boolean;
   /** What went out: resumed here as if nothing had it open, or said to the process that has it. */
   sent: { id: string; key: string; how: "resumed" | "said" }[];
@@ -131,6 +135,7 @@ const WORLDS: Record<"gemini" | "claude", (t: TestContext, limitMs?: number) => 
       // A pid another program had, as often as not: Windows hands them out again quickly.
       open: (id: string) => { const was = [...alive].find(([, s]) => s === null)?.[0], pid = was !== undefined && n % 2 ? was : 900_000 + ++n; alive.set(pid, id); writeFileSync(entry(pid), JSON.stringify({ pid, sessionId: id, cwd: h.cwd, procStartFt: `${++n}`, version: "2.1.310", kind: "interactive", entrypoint: "cli", status: "idle", statusUpdatedAt: Date.now(), startedAt: Date.now(), messagingSocketPath: `\\\\.\\pipe\\LOCAL\\cc-msg-${pid}` })); },
       shut: (id: string) => { const pid = of(id); if (pid !== undefined) { alive.delete(pid); rmSync(entry(pid)); } },
+      kill: (id: string) => { alive.delete(of(id)!); }, run: (id: string) => { alive.set(900_000 + ++n, id); return 900_000 + n; },
       crash: (id: string) => { const pid = of(id); if (pid !== undefined) alive.set(pid, null); },
       write: (id: string) => { files.get(id as any)!.append({ type: "user", uuid: `t${++n}`, promptId: `p${n}`, message: { content: `Typed ${n}` } }); } } as unknown as World;
     w.reopen = async () => {
@@ -223,6 +228,31 @@ for (const agent of ["gemini", "claude"] as const) {
     assert.deepEqual(w.sent, []);
   });
 
+  test(`${agent}: an action that sends nothing, and an early look, go by a recent listing, waited for as a read does, and never stop everything for one`, async (t) => {
+    const w = await WORLDS[agent](t), [one, two, three] = w.ids as [string, string, string], real = Date.now; let ahead = 0; t.mock.method(Date, "now", () => real() + ahead);
+    /** Listings made on the spot, holding everything up. */
+    const stopped = () => (agent === "claude" ? w.a.images.count : w.a.source.listing.count) - w.lists.begun, before = stopped();
+    w.open(two); ahead += 11_000; await through(w, w.adapter.list()); const begun = w.lists.begun;
+    assert.deepEqual(await w.adapter.execute({ kind: "settle", itemId: one }, "s1"), { ok: true }); assert.equal(w.lists.begun, begun, "a recent one does");
+    // One is due, and what was typed meanwhile is read as it's got ready.
+    ahead += 11_000; w.write(one); let done = false; const act = w.adapter.execute({ kind: "unsettle", itemId: one }, "s2").finally(() => { done = true; });
+    await settle(); assert.deepEqual([w.lists.under, done], [1, false]); assert.deepEqual(await through(w, act), { ok: true }); assert.equal(w.lists.begun, begun + 1, "and none of its own, begun after it");
+    const row = JSON.stringify(w.a.rows.get(one).item); w.a.scan(); assert.equal(JSON.stringify(w.a.rows.get(one).item), row);
+    // One that fails leaves what was known. Nothing is sent, so nothing rests on it.
+    ahead += 11_000; assert.deepEqual(await through(w, w.adapter.execute({ kind: "settle", itemId: three }, "s3"), false), { ok: true }); assert.deepEqual(w.sent, []);
+    // One run of 10 & 2's own ends as another goes on and one is due: that's waited for, by the early look and the one after.
+    ahead += 61_000; const { store } = w.a, pid = w.run?.(three) ?? process.pid, start = w.run ? "win32:claude.exe" : null, other = w.run?.(one);
+    assert.ok(store.begin("r", "h", three)); store.started(three, pid, start); if (other) { assert.ok(store.begin("r2", "h", one)); store.started(one, other, start); }
+    // (The one after a failure is made behind the read.)
+    for (let i = 0; i < 2; i++) { await through(w, w.adapter.list()); while (w.a.debounce || w.lists.under) { await w.lists.end(); await new Promise((r) => setTimeout(r, 10)); } } assert.equal(w.a.rows.get(three).item.status, "running");
+    let early = 0; const name = agent === "claude" ? "refresh" : "one", look = w.a[name].bind(w.a); w.a[name] = (...a: unknown[]) => { if (a.length > 1) early++; return look(...a); };
+    ahead += 11_000; if (agent === "claude") w.a.over(three, pid); else w.a.over(three, () => store.ended(three, pid));
+    for (const end = performance.now() + 30_000; !w.lists.under;) { assert.ok(performance.now() < end); await new Promise((r) => setTimeout(r, 5)); }
+    assert.equal(early, 0, "not before it's made"); while (w.a.debounce) { await w.lists.end(); await new Promise((r) => setTimeout(r, 10)); }
+    assert.equal(early, 1); assert.notEqual(w.a.rows.get(three).item.status, "running");
+    assert.equal(stopped(), before); assert.equal(w.lists.most, 1);
+  });
+
   test(`${agent}: listings, events, typing, sends, policies and closes in any order never let a send out that shouldn't go`, async (t) => {
     const w = await WORLDS[agent](t); let seed = Number(process.env.LISTING_SEED ?? 7), key = 0, broke = "";
     const rnd = (n: number) => { seed = (seed * 1103515245 + 12345) % 2147483648; return Math.floor(seed / 65536) % n; }, pick = <T>(of: T[]) => of[rnd(of.length)]!;
@@ -251,7 +281,7 @@ for (const agent of ["gemini", "claude"] as const) {
       () => { const [k, s] = pick([...asked, ["", null] as any]); if (s) send(s.id, k); },
       () => { const id = pick(w.ids); if (!w.isOpen(id)) { w.open(id); opened.set(id, step); } }, () => { const id = pick(w.ids); w.shut(id); opened.delete(id); }, () => { const id = pick(w.ids); if (w.crash && w.isOpen(id)) { w.crash(id); opened.delete(id); } },
       () => { const id = pick([...opened.keys(), ""]); if (id) { step++; w.write(id); typed.set(id, step); } },
-      () => { w.a.waits.soon(() => w.a.safeScan(true)); }, () => track(w.adapter.list().catch(() => {})),
+      () => { w.a.waits.soon(() => w.a.safeScan(true)); }, () => track(w.adapter.list().catch(() => {})), () => track(w.adapter.execute({ kind: pick(["settle", "unsettle"] as const), itemId: pick(w.ids) }, `q${++key}`)),
       () => { step++; w.policy.actions = w.policy.actions.length ? [] : ["follow_up", "settle"]; },
       async () => { if (rnd(8)) return; closing = true; const done = w.adapter.close(); await settle(); while (w.lists.under) await w.lists.end(); await done; await Promise.all(going); step++; closing = false; w.policy.actions = ["follow_up", "settle"]; await w.reopen(); },
     ];
@@ -261,3 +291,21 @@ for (const agent of ["gemini", "claude"] as const) {
     assert.ok(out.resumed > 50 && refused > 50 && (agent === "gemini" || out.said > 15), JSON.stringify({ out, refused }));
   });
 }
+
+test("claude: a session killed as a listing is due is told of once that's made, though the last one had it", async (t) => {
+  const w = await WORLDS.claude(t), [one, two] = w.ids as [string, string], real = Date.now; let ahead = 0; t.mock.method(Date, "now", () => real() + ahead);
+  w.a.watchPaths = () => {}; w.open(one); w.open(two); ahead += 3000; await through(w, w.adapter.list()); while (w.a.debounce) await new Promise((r) => setTimeout(r, 10));
+  const heard: string[][] = []; w.a.watch((ids: string[]) => heard.push(ids)); const stopped = w.a.images.count - w.lists.begun; ahead += 3000; w.kill!(one);
+  for (const end = performance.now() + 30_000; !w.lists.under;) { assert.ok(performance.now() < end, "no look"); await new Promise((r) => setTimeout(r, 20)); }
+  assert.deepEqual(heard, []); await w.lists.end(); assert.deepEqual(w.a.rows.get(one).live, []); assert.equal(w.a.rows.get(two).live.length, 1); assert.equal(w.a.images.count - w.lists.begun, stopped);
+});
+
+test("claude: the wait for a hook's question has listings made in the background too, and ends when nobody has the session", async (t) => {
+  const w = await WORLDS.claude(t), [one, two] = w.ids as [string, string], real = Date.now; let ahead = 0; t.mock.method(Date, "now", () => real() + ahead);
+  // Closed as Claude asked, which its transcript says for good; another is open, and its process is what's listed.
+  appendFileSync(w.a.rows.get(one).transcript.path, JSON.stringify({ version: "2.1.332", cwd: w.a.rows.get(one).cwd, type: "assistant", uuid: "q", message: { content: [{ type: "tool_use", id: "ask", name: "AskUserQuestion", input: { questions: [{ question: "Which?", options: [{ label: "A" }] }] } }] } }) + "\n");
+  w.open(two); w.a.hookable = true; ahead += 3000; await through(w, w.adapter.list()); assert.ok(w.a.rows.get(one).transcript.tool); const stopped = w.a.images.count - w.lists.begun;
+  // Everything was looked at a moment ago, so only who has it open is asked.
+  w.a.opts.readCacheMs = 1e9; ahead += 3000; const from = performance.now(), sent = w.adapter.execute(follow(one), "k"); await settle(); assert.equal(w.lists.under, 1); assert.deepEqual(await through(w, sent), { ok: true });
+  assert.ok(performance.now() - from < 4000); assert.equal(w.a.images.count - w.lists.begun, stopped); assert.deepEqual(w.sent, [{ id: one, key: "k", how: "resumed" }]);
+});

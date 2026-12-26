@@ -329,7 +329,7 @@ test("a send's check on Linux sees a Gemini or Antigravity that opened its sessi
   const db = new DatabaseSync(join(agy, "conversation_summaries.db"));
   db.exec("CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, title text, workspace_uris text, last_modified_time datetime, status text, step_count integer, parent_conversation_id text)");
   db.prepare("INSERT INTO conversation_summaries VALUES(?,?,?,?,?,?,?)").run(id, "A title", JSON.stringify([pathToFileURL(cwd).href]), now.replace("T", " ").replace("Z", "123456+00:00"), "CASCADE_RUN_STATUS_IDLE", 2, ""); db.close();
-  const policy: Policy = { brain: "wss://brain.invalid/connector", projects: [cwd], actions: ["follow_up"], maxRuntimeMode: "full-access", claude: false, t3: false, codex: false, opencode: false, pi: false, gemini: true, antigravity: true, steer: true, answer: true, limits: {}, worktreeBase: "HEAD" };
+  const policy: Policy = { brain: "wss://brain.invalid/connector", projects: [cwd], actions: ["follow_up", "settle"], maxRuntimeMode: "full-access", claude: false, t3: false, codex: false, opencode: false, pi: false, gemini: true, antigravity: true, steer: true, answer: true, limits: {}, worktreeBase: "HEAD" };
   const children: ChildProcess[] = [], adapters: AcpAdapter[] = [];
   t.after(async () => { for (const a of adapters) await a.close(); for (const c of children) c.kill("SIGKILL"); removeDir(root); });
   for (const [name, source] of [["gemini", new GeminiSource({ dir: gemini, command: nodeCommand(agentScript) })], ["agy", new AntigravitySource({ dir: agy, command: nodeCommand(agentScript) })]] as const) {
@@ -339,6 +339,7 @@ test("a send's check on Linux sees a Gemini or Antigravity that opened its sessi
     const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)", "--", "--resume", id], { argv0: name, cwd, stdio: "ignore" }); children.push(child);
     await until(() => readFileSync(`/proc/${child.pid}/cmdline`, "utf8").startsWith(`${name}\0`));
     await adapter.list(); assert.deepEqual(adapter.refusals(), {}, "a read goes by what ran up to 10 s ago");
+    assert.equal(await adapter.check({ kind: "settle", itemId: id }), null); assert.deepEqual(adapter.refusals(), {}, "and so does what sends nothing");
     const why = await adapter.check(follow(id, "x")); assert.match(why ?? "", /It's open in/); assert.deepEqual(await adapter.execute(follow(id, "x"), "k"), { ok: false, error: why });
     child.kill("SIGKILL"); await new Promise((r) => child.once("exit", r)); assert.equal(await adapter.check(follow(id, "x")), null, "and when it's closed");
   }

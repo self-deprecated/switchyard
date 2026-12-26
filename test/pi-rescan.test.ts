@@ -8,7 +8,7 @@ import { randomUUID } from "node:crypto";
 import { PiSession } from "../src/pi/session.ts";
 import { MARKER } from "../src/pi/extension.ts";
 import { harness, until } from "./fixtures/pi/helpers.ts";
-import { acts, ago, away, counting, countsScans, DAY, early, follows, git, lost, meanwhile, observed, QUIET, quiet, refused, seeded, settle, shown, silent, stillAt, ticking, traced } from "./fixtures/rescan.ts";
+import { acts, ago, away, counting, countsScans, DAY, early, follows, git, lost, meanwhile, observed, QUIET, quiet, refused, seeded, settle, settledAtOnce, shown, silent, stillAt, ticking, traced, watches } from "./fixtures/rescan.ts";
 
 /** Every session file read, by path. */
 const log: string[] = [];
@@ -21,11 +21,15 @@ type Session = ReturnType<ReturnType<typeof harness>["session"]>;
 async function six(t: TestContext) {
   const h = harness(t), s = Array.from({ length: 6 }, () => h.completed());
   settle(join(h.agent, "sessions")); await h.adapter.start();
-  const x = observed(h.adapter, shape); x.deaf();
+  return { ...deaf(h, h.adapter), h, s };
+}
+/** One adapter of `h`'s, every event of its lost. */
+function deaf(h: ReturnType<typeof harness>, adapter: any) {
+  const x = observed(adapter, shape); x.deaf();
   const look = () => { log.length = x.heard.length = 0; x.a.look(); return { reads: [...new Set(log)].sort(), heard: [...x.heard] }; };
   // Its folders settled first, so the next look tries the short one.
   const same = (why?: string) => { settle(join(h.agent, "sessions")); x.same(why); };
-  return { ...x, h, s, look, same };
+  return { ...x, look, same };
 }
 const registry = (h: ReturnType<typeof harness>, id: string) => join(h.agent, "10and2", `${id}.json`);
 const edit = (path: string, change: any) => writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, "utf8")), ...change }));
@@ -116,7 +120,7 @@ test("a turn that ends, and a question, are told 20 ms after an open Pi says so,
     // Driver's own run of another: at its end. If something else was written to the records meanwhile, or it ended with no
     // reply, that's left to the look at everything.
     const run = (f: Session) => { assert.ok(a.store.begin(`k-${f.id}`, "h", f.id)); a.store.started(f.id, process.pid, null); f.user("Yours."); wrote(f); pass(300); heard(); none(); assert.equal(item(f).status, "running"); };
-    run(two); two.assistant("Mine."); a.over(two.id, process.pid); pass(20); assert.deepEqual(heard(), told(two)); assert.equal(item(two).status, "completed"); assert.deepEqual(n, { full: 0, whole: 0, one: 1 }); pass(300); assert.deepEqual(heard(), []); x.same();
+    run(two); two.assistant("Mine."); const held = watches(a); a.over(two.id, process.pid); pass(20); assert.equal(held(), 1, "its process is asked about no more"); assert.deepEqual(heard(), told(two)); assert.equal(item(two).status, "completed"); assert.deepEqual(n, { full: 0, whole: 0, one: 1 }); pass(300); assert.deepEqual(heard(), []); x.same();
     run(three); const beside = h.reopen() as any; beside.store.apply(four.id, "settle", new Date(h.clock.now + 60_000).toISOString()); three.assistant("Mine."); a.over(three.id, process.pid); pass(249); assert.deepEqual(heard(), []); pass(1); assert.deepEqual(heard(), [{ ids: [three.id, four.id].sort(), urgent: false }]); x.same();
     run(four); a.over(four.id, process.pid); pass(249); assert.deepEqual(heard(), []); assert.equal(item(four).status, "running"); pass(1); assert.deepEqual(heard(), told(four)); assert.equal(item(four).status, "idle"); x.same();
   });
@@ -226,6 +230,14 @@ test("on a real file system, by the events the system really sends, each change 
   await shows("and closed", () => rmSync(registry(h, one.id)), () => x.a.rows.get(one.id).item.status === "completed");
 });
 
+test("one from the cache that's found to be another's, or in another folder, once more of it is read is that at once", async (t) => {
+  const x = await six(t), { h } = x, [one, two, three] = x.s as [Session, Session, Session], hidden = join(h.root, "hidden"); mkdirSync(hidden);
+  await x.a.close(); const next = h.reopen() as any; await next.start(); clearInterval(next.rescan); const y = deaf(h, next), tick = settledAtOnce(t); y.a.look(); tick();
+  // Written over in place, longer: read on from where it had got to, which goes on from nothing it knows.
+  two.user("More.", null); two.assistant("And more."); writeFileSync(one.path, readFileSync(two.path)); three.user("On?", null); three.assistant("On."); writeFileSync(three.path, readFileSync(three.path, "utf8").replaceAll(/"cwd":"[^"]*"/g, `"cwd":${JSON.stringify(hidden).replaceAll("$", "$$$$")}`));
+  y.look(); assert.deepEqual([one, two, three].map((f) => next.rows.has(f.id)), [false, true, false]); y.same();
+});
+
 test("after any changes, all of their events lost, a look leaves nothing for a scan of everything to change or tell", async (t) => {
   const r = seeded(t), x = await six(t), { h } = x, sessions = join(h.agent, "sessions"), policy = h.policy as any, projects = policy.projects;
   const cwds = [h.cwd, join(h.cwd, "one"), join(h.cwd, "two")], hidden = join(h.root, "hidden"); for (const c of [...cwds, hidden]) mkdirSync(c, { recursive: true });
@@ -240,7 +252,7 @@ test("after any changes, all of their events lost, a look leaves nothing for a s
   const write = () => { const f = there(); f.user(`p${++k}`); f.assistant(`r${k}`); now(f); };
   // Whether a file was written over in place as another's (`again`), which Pi never does and only a look at every file tells
   // (adapter.ts `refresh`). Until that look, which sees each file's size and time and so misses none, no session is acted on.
-  let inPlace = false; const look = x.a.look.bind(x.a); x.a.look = () => { look(); inPlace = false; };
+  let inPlace = false; const seen = () => { const look = x.a.look.bind(x.a); x.a.look = () => { look(); inPlace = false; }; }; seen();
   await lost(t, x, r, {
     // Its turn ends, and it's looked at early; or its state is another's doing, or half written.
     ...Object.fromEntries([1, 2, 3, 4, 5, 6].map((i) => [`ends, early ${i}`, () => {
@@ -251,6 +263,9 @@ test("after any changes, all of their events lost, a look leaves nothing for a s
     }])),
     ...Object.fromEntries(QUIET.map((kind) => [kind, async () => { if (inPlace) return; const id = x.a.rows.size && r.rnd() < 0.8 ? r.pick([...x.a.rows.keys()] as string[]) : there().id; await acts(x.a, quiet(kind, id, h.clock.now) as any, `act-${++k}`, x.heard, r.rnd, `${kind} (RESCAN_SEED=${r.seed})`); }])),
     ...Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`write ${i}`, write])),
+    // The next process, which has them from the cache: some of what they say only once it's asked for, with no look then.
+    restart: async () => { await x.a.close(); const next = h.reopen() as any; await next.start(); clearInterval(next.rescan); Object.assign(x, deaf(h, next)); seen(); inPlace = false; },
+    ...Object.fromEntries([1, 2, 3].map((i) => [`older replies ${i}`, async () => { if (!x.a.rows.size) return; x.a.opts.readCacheMs = Infinity; await x.a.replies(r.pick([...x.a.rows.keys()])).catch(() => {}); x.a.opts.readCacheMs = 0; }])),
     name: () => there().add({ type: "session_info", name: `Name ${++k}` }), "mid-turn": () => there().assistant("Looking.", "toolUse"), failed: () => there().assistant("", "error"), branch: () => there().add({ type: "branch_summary" }, null),
     corrupt: () => appendFileSync(there().path, "{half a line"), "line end": () => appendFileSync(there().path, "\n"), empty: () => writeFileSync(there().path, ""),
     again: () => { const f = there(), to = there(); if (f.path !== to.path) { writeFileSync(f.path, readFileSync(to.path)); inPlace = true; } }, "same size": () => { const f = there(), text = readFileSync(f.path, "utf8"), y = String(++k % 10); writeFileSync(f.path, text.replaceAll(/answer./g, `answer${y}`)); ago(f.path, k); },

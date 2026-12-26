@@ -222,6 +222,8 @@ export function early(a: any, id: string, heard: { ids: string[] }[], why: strin
   const now = all(), w = a.rows.get(id).item; assert.ok(w.pendingQuestion || ["completed", "failed", "cancelled"].includes(w.status), `${why}: told of ${w.status}, which may not last`);
   heard.length = 0; a.scan(); assert.equal(now, all(), why); assert.ok(!heard.some((h) => h.ids.includes(id)), `${why}: told twice`); return true;
 }
+/** How often it's said anew, from now on, which processes' ends are to be noticed (work.ts `whenEnded`). */
+export function watches(a: any) { let n = 0; const { watchHeld } = a; a.watchHeld = () => { n++; watchHeld.call(a); }; return () => n; }
 /** While `during` runs, time passes only as it says (`pass`), starting with nothing due. */
 export function ticking(t: TestContext, a: any, during: (pass: (ms: number) => void) => void) {
   clearTimeout(a.debounce); a.debounce = null; a.soon.stop(); t.mock.timers.enable({ apis: ["setTimeout"] });
