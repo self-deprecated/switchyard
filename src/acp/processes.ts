@@ -84,7 +84,8 @@ function listed<T>(rows: T[]): T[] {
 }
 
 function darwin(match: (args: string[]) => boolean): Proc[] {
-  const env = { ...process.env, LC_ALL: "C" };
+  // Its dates have no zone: in UTC, as `parsePsStart` reads them.
+  const env = { ...process.env, LC_ALL: "C", TZ: "UTC" };
   const found = listed(parsePs(execFileSync("ps", ["-axww", "-o", "pid=,lstart=,args="], { encoding: "utf8", timeout: 3000, env, maxBuffer: 16 * 1024 * 1024 })))
     .filter((p) => p.pid !== process.pid && match(p.args));
   if (!found.length) return [];

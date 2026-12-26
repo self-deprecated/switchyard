@@ -204,6 +204,22 @@ test("processes on Linux: a process's start from its start ticks and the compute
   assert.ok(Math.abs(p!.startMs - spawnedAt) < 1500, `started ${p!.startMs - spawnedAt} ms from when it was spawned`);
 });
 
+test("processes through ps and lsof: a process's true start, whatever the time zone, and its folder", { skip: WINDOWS && "no ps" }, async (t) => {
+  // Linux's ps takes the same arguments as macOS's.
+  const marker = `acp-ps-${randomUUID()}`, cwd = realpathSync(mkdtempSync(join(tmpdir(), "acp-ps-"))), zone = process.env.TZ, spawnedAt = Date.now();
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)", marker], { stdio: "ignore", cwd });
+  t.after(() => { child.kill(); if (zone === undefined) delete process.env.TZ; else process.env.TZ = zone; removeDir(cwd); });
+  await until(() => !!processes((args) => args.includes(marker), "darwin")?.length);
+  for (const TZ of ["Asia/Tokyo", "America/New_York", "UTC"]) {
+    process.env.TZ = TZ;
+    const [p] = processes((args) => args.includes(marker), "darwin") ?? [];
+    assert.equal(p?.pid, child.pid);
+    assert.ok(Math.abs(p!.startMs - spawnedAt) < 3000, `${TZ}: started ${p!.startMs - spawnedAt} ms from when it was spawned`);
+    // Linux may have no lsof.
+    if (process.platform === "darwin") assert.equal(p!.cwd, cwd);
+  }
+});
+
 test("processes are listed at most once in a while, and not at all when there's no Gemini session to tell open", () => {
   let clock = 0, lists = 0;
   const procs: Proc[] = [{ pid: 7, args: ["gemini"], cwd: "/p", startMs: 0 }];
