@@ -37,7 +37,8 @@ export type AdapterOptions = {
   entryScript?: string;
   /**
    * The one session a one-shot call is for, by its agent's own id: the others are left unread where they can be, so
-   * they're missing or half told. Never for a list. T3 Code and VS Code read as they always do.
+   * they're missing or half told. Never for a list. T3 Code is asked for just that one where it can be; VS Code reads as
+   * it always does.
    */
   only?: string;
   /** With `only`, for a send: a file's name never says it isn't the session's (Pi's can be a copy under another's). */
@@ -64,7 +65,7 @@ export function createAdapters(opts: AdapterOptions) {
   const t3 = policy.t3 ? new T3Adapter({
     ...(process.env.T3_URL ? { baseUrl: process.env.T3_URL } : {}), cli: t3Cli, label, log, policy, worktreeBase: policy.worktreeBase,
     visible: (root, check = visible) => check(policy, root),
-    ...(opts.once ? { onceMs: ONCE_MS, auth: keptAuth(t3Cli, label, [process.env.T3_URL, t3Home()]) } : {}),
+    ...(opts.once ? { onceMs: ONCE_MS, only: opts.only, auth: keptAuth(t3Cli, label, [process.env.T3_URL, t3Home()]) } : {}),
     onRevoked: () => opts.onT3Error?.("T3 Code refused the session (revoked there?)"),
     onHolds: (held) => opts.onHolds?.("t3", held),
   }) : null;
