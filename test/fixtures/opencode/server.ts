@@ -19,6 +19,8 @@ export type State = {
   agents: { name: string; mode: string; permission: unknown[] }[];
   /** The Authorization header it requires, when set (OpenCode's Basic password, or the plugin's token on Windows). */
   auth: string | null;
+  /** When set, what it's doing is answered only once this settles, with what was so when it was asked. */
+  hold: Promise<void> | null;
 };
 
 const BASE = [{ permission: "*", pattern: "*", action: "allow" }, { permission: "doom_loop", pattern: "*", action: "ask" }, { permission: "external_directory", pattern: "*", action: "ask" },
@@ -33,8 +35,9 @@ export const AGENTS = () => [
 
 export function fakeOpenCode(dbPath: string, state: Partial<State> = {}) {
   const db = new FakeDb(dbPath);
-  const s: State = { status: {}, questions: [], permissions: [], accept: true, reply: (t) => `ACK ${t}`, agents: AGENTS(), auth: null, ...state };
+  const s: State = { status: {}, questions: [], permissions: [], accept: true, reply: (t) => `ACK ${t}`, agents: AGENTS(), auth: null, hold: null, ...state };
   const seen: Seen[] = [];
+  const streams = new Set<ServerResponse>();
   async function handle(req: IncomingMessage, res: ServerResponse) {
     let raw = "";
     for await (const c of req) raw += c;
@@ -50,7 +53,7 @@ export function fakeOpenCode(dbPath: string, state: Partial<State> = {}) {
     const m = (re: RegExp) => re.exec(`${req.method} ${path}`);
     let r: RegExpExecArray | null;
     if (m(/^GET \/global\/health$/)) return send(200, { healthy: true, version: "1.19.5" });
-    if (m(/^GET \/session\/status$/)) return send(200, s.status);
+    if (m(/^GET \/session\/status$/)) { const now = structuredClone(s.status); await s.hold; return send(200, now); }
     if (m(/^GET \/question$/)) return send(200, s.questions);
     if (m(/^GET \/permission$/)) return send(200, s.permissions);
     if (m(/^GET \/agent$/)) return send(200, s.agents);
@@ -60,8 +63,9 @@ export function fakeOpenCode(dbPath: string, state: Partial<State> = {}) {
       s.questions.splice(i, 1);
       return send(200, true);
     }
-    if (m(/^GET \/event$/)) {
+    if (m(/^GET \/(global\/)?event$/)) {
       res.writeHead(200, { "content-type": "text/event-stream" });
+      streams.add(res); res.on("close", () => streams.delete(res));
       res.write(`data: ${JSON.stringify({ type: "server.connected", properties: {} })}\n\n`);
       return;
     }
@@ -89,7 +93,11 @@ export function fakeOpenCode(dbPath: string, state: Partial<State> = {}) {
   }
   const server: Server = createServer((req, res) => { handle(req, res).catch(() => { try { res.writeHead(500); res.end(); } catch { /* closed */ } }); });
   return {
-    db, state: s, seen, server,
+    db, state: s, seen, server, streams,
+    /** Tells everyone following it, as OpenCode does (`/global/event` wraps it in `payload`). */
+    say: (type: string, properties: object = {}) => {
+      for (const res of streams) { const e = { type, properties }; res.write(`data: ${JSON.stringify(res.req.url!.startsWith("/global/") ? { payload: e } : e)}\n\n`); }
+    },
     /** Only the requests that ask for something to happen. */
     writes: () => seen.filter((x) => x.method !== "GET"),
     listen: (target: string | number) => new Promise<number>((resolve) => {
