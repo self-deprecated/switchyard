@@ -2,12 +2,15 @@
 // `pi` run through the headless runner. No real Pi, no model, no network.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFile, readFileSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readdirSync, readFile, readFileSync, rmSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { createConnection } from "node:net";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
+import { pathToFileURL } from "node:url";
 import { Readable } from "node:stream";
+import { procStart } from "../src/claude/registry.ts";
 import { sessionForKey, shortTitle } from "../src/pi/adapter.ts";
 import { PI_PIPE, readRegistry, talk } from "../src/pi/bridge.ts";
 import { installPiExtension, MARKER, piExtensionStatus, piPath, uninstallPiExtension, extensionSource } from "../src/pi/extension.ts";
@@ -296,6 +299,62 @@ test("a session nothing has open is continued headless by the runner, in its own
   assert.equal(h.calls().filter((c) => c.args).length, 1, "the same key never runs twice");
 });
 
+test("a headless turn whose reply is in is over, told once and not stopped, though its runner still runs; no follow-up goes until that's gone", async (t) => {
+  const h = harness(t), s = h.completed(), script = join(h.root, "linger.mjs"), release = join(h.root, "release"), entry = join(h.agent, "10and2", `${s.id}.json`);
+  // A runner that takes its time to exit, as on a busy machine.
+  writeFileSync(script, `import { existsSync } from "node:fs"; import { runPiTurn } from ${JSON.stringify(new URL("../src/pi/turn.ts", import.meta.url).href)};
+    const code = await runPiTurn(); while (!existsSync(${JSON.stringify(release)}) && existsSync(${JSON.stringify(h.agent)})) await new Promise((r) => setTimeout(r, 20)); process.exit(code);`);
+  t.after(() => { if (existsSync(h.root)) writeFileSync(release, ""); });
+  const a = h.reopen({ entryScript: script }), told: string[] = [];
+  const now = async () => (await a.list()).find((i) => i.id === s.id)!.status;
+  await a.start();
+  assert.deepEqual(await a.execute(follow(s.id, "Now add tests"), "linger"), { ok: true });
+  // Its Pi, as the extension shows it: at work, then settled, then gone.
+  await h.live(s.id, "busy"); assert.equal(await now(), "running");
+  await until(async () => (await a.report(s.id)).text === "ACK Now add tests");
+  assert.equal(await now(), "running", "its Pi says it's still at it");
+  a.watch((ids) => { if (ids.includes(s.id)) told.push((a as any).rows.get(s.id).item.status); });
+  writeFileSync(entry, JSON.stringify({ ...JSON.parse(readFileSync(entry, "utf8")), status: "idle" })); assert.equal(await now(), "completed");
+  rmSync(entry);
+  assert.equal(await now(), "completed");
+  const other = h.reopen(); await other.start();
+  assert.equal((await other.list()).find((i) => i.id === s.id)!.status, "completed", "another process says so too");
+  assert.match((await a.execute({ kind: "stop", itemId: s.id }, "late-stop") as { error: string }).error, /isn't running right now/);
+  assert.match((await a.execute(follow(s.id, "And more"), "too-soon") as { error: string }).error, /already running that session/);
+  writeFileSync(release, "");
+  await until(async () => (await a.check(follow(s.id, "And more"))) === null);
+  assert.equal(await now(), "completed");
+  assert.deepEqual(told, ["completed"]);
+  assert.equal(h.calls().filter((c) => c.args).length, 1);
+});
+
+test("Driver's own run counts as running until its own turn's end is in the file, however it ends", async (t) => {
+  const h = harness(t, { policy: { actions: ["follow_up", "stop"] } }); await h.adapter.start();
+  const store = (h.adapter as any).store, start = procStart(process.pid);
+  const is = async (id: string, status: string, why: string) => {
+    assert.equal((await h.adapter.list()).find((i) => i.id === id)?.status, status, why);
+    const stop = await h.adapter.check({ kind: "stop", itemId: id });
+    if (status === "running") assert.equal(stop, null, why); else assert.match(stop!, /isn't running/, why);
+    assert.match((await h.adapter.check(follow(id, "More")))!, /already running/, why);
+  };
+  for (const [stop, status] of [["stop", "completed"], ["error", "failed"], ["aborted", "cancelled"]] as const) {
+    const s = h.completed(), before = (await h.adapter.list()).find((i) => i.id === s.id)!.lastRunAt;
+    assert.ok(store.begin(`run-${stop}`, "h", s.id, before)); store.started(s.id, process.pid, start);
+    await is(s.id, "running", "the turn before's end isn't this one's");
+    s.user("Go on."); await is(s.id, "running", "its words are in");
+    s.assistant("Looking.", "toolUse"); await is(s.id, "running", "at work");
+    s.assistant(stop === "stop" ? "Done." : "", stop); await is(s.id, status, "over");
+    s.user("And this."); await is(s.id, "running", "it went on");
+    store.ended(s.id);
+  }
+  // New work has no turn before. One from an older release, or started without the extension (nothing then says whether
+  // Pi is trying again after an error), runs until its runner is gone.
+  const fresh = h.session(); fresh.user("Start."); store.begin("run-new", "h", fresh.id, ""); store.started(fresh.id, process.pid, start);
+  await is(fresh.id, "running", "new work"); fresh.assistant("Started."); await is(fresh.id, "completed", "new work, over");
+  const unsaid = h.completed(); store.begin("run-old", "h", unsaid.id); store.started(unsaid.id, process.pid, start);
+  unsaid.user("Go on."); unsaid.assistant("", "error"); await is(unsaid.id, "running", "nothing says it's over");
+});
+
 test("words starting with a slash stay words in a headless turn", async (t) => {
   assert.equal(promptText("/compact now"), " /compact now");
   assert.equal(promptText("plain"), "plain");
@@ -485,6 +544,45 @@ test("the extension registers an open Pi where the connector reads it, takes wor
   assert.ok(readRegistry(h.agent).has(s.id));
   await third.emit("session_shutdown");
   assert.equal(existsSync(entry), false);
+});
+
+test("a Pi that exits with no session_shutdown takes its files with it, and never another Pi's", async (t) => {
+  const h = harness(t), s = h.completed(), dir = join(h.agent, "10and2"), extension = await loadExtension(h.root);
+  /** A Pi of its own process that opens the session, does `then`, and exits as when its terminal goes: what was there just before. */
+  const exits = (then = "") => {
+    const script = `import { readdirSync, writeFileSync } from "node:fs"; import { openPi } from ${JSON.stringify(new URL("./fixtures/pi/extension.ts", import.meta.url).href)};
+      const extension = (await import(${JSON.stringify(pathToFileURL(join(h.root, "extension", "10and2.ts")).href)})).default, pi = openPi(${JSON.stringify({ id: s.id, cwd: h.cwd, file: s.path })}, true);
+      extension(pi.api); await pi.emit("session_start"); ${then}
+      writeFileSync(${JSON.stringify(join(h.root, "there"))}, JSON.stringify(readdirSync(${JSON.stringify(dir)}).sort())); process.exit(129);`;
+    const ran = spawnSync(NODE, ["--input-type=module", "-e", script], { encoding: "utf8" });
+    assert.equal(ran.status, 129, ran.stderr);
+    return JSON.parse(readFileSync(join(h.root, "there"), "utf8"));
+  };
+  const files = [`${s.id}.json`, ...(WINDOWS ? [] : [`${s.id}.sock`])];
+  assert.deepEqual(exits(), files, "it was registered");
+  assert.deepEqual(readdirSync(dir), []);
+  // It closed the session before, and another Pi has opened it since.
+  exits(`await pi.emit("session_shutdown"); for (const f of ${JSON.stringify(files)}) writeFileSync(${JSON.stringify(dir)} + "/" + f, "another's");`);
+  assert.deepEqual(files.map((f) => readFileSync(join(dir, f), "utf8")), files.map(() => "another's"));
+  for (const f of files) rmSync(join(dir, f));
+  // Another Pi had it open all along.
+  const first = openPi({ id: s.id, cwd: h.cwd, file: s.path }); extension(first.api); t.after(() => first.emit("session_shutdown"));
+  await first.emit("session_start"); exits();
+  assert.equal(readRegistry(h.agent).get(s.id)?.pid, process.pid);
+});
+
+test("a Pi that's slow to close a session leaves the files of another that opens it meanwhile", async (t) => {
+  const h = harness(t), s = h.completed(), extension = await loadExtension(h.root), session = { id: s.id, cwd: h.cwd, file: s.path };
+  const first = openPi(session), second = openPi(session, true);
+  for (const p of [first, second]) { extension(p.api); t.after(() => p.emit("session_shutdown")); }
+  await first.emit("session_start");
+  // Somebody's still connected to the first, so its server takes a while to close.
+  const conn = createConnection(readRegistry(h.agent).get(s.id)!.socket!); t.after(() => conn.destroy());
+  await new Promise((r) => { conn.once("data", r); conn.write('{"type":"status"}\n'); });
+  const closing = first.emit("session_shutdown");
+  await second.emit("session_start"); assert.deepEqual(second.notes, []);
+  conn.destroy(); await closing;
+  assert.ok(readRegistry(h.agent).get(s.id)?.socket, "the second's are there");
 });
 
 test("Pi's folders are read as Pi reads them: ~, ~/ and ~\\, file URLs, and on Windows Git Bash and WSL drive paths", () => {
