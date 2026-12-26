@@ -6,10 +6,10 @@
 // sent, which Cursor puts before the words (`<timestamp>Saturday, Nov 21, 2026, 12:38 PM (UTC+1)</timestamp>`): the newest
 // reply has the chat's own `updatedAtMs`, an older one the time its turn was asked. The conversation itself, in `store.db`, is Cursor's own protobuf and is never read.
 import { closeSync, fstatSync, openSync, readFileSync, readSync } from "node:fs";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { createHash } from "node:crypto";
 import type { ItemStatus, PastReply } from "../contract.ts";
-import { limited } from "../work.ts";
+import { limited, stampOf, statOf, unchanged, type Stamp } from "../work.ts";
 import { transcriptPaths } from "./paths.ts";
 
 export type Meta = { createdAtMs: number; updatedAtMs: number | null; hasConversation: boolean; isSubagent: boolean; title: string | null; cwd: string | null };
@@ -76,6 +76,8 @@ export class CursorChat {
   /** The transcript being read, once found. */
   path: string | null = null;
   first: string | null = null;
+  /** Its two files' sizes and times as it was last read, another one after every read; null when not all of it could be. */
+  seen: Stamp | null = null;
   private offset = 0;
   private tail = Buffer.alloc(0);
   private inode: bigint | null = null;
@@ -85,8 +87,13 @@ export class CursorChat {
   private cached: Projection | null = null;
   constructor(id: string, dir: string) { this.id = id; this.dir = dir; }
 
+  /** Whether both files are as they were when it was last read, so that reading it again would change nothing. */
+  unchanged(): boolean { return this.path !== null && this.seen !== null && unchanged(this.seen, stampOf(statOf(this.dir + sep + "meta.json"), statOf(this.path))); }
+
   /** Reads `meta.json` again and what's new in the transcript. */
   read(dataDir: string, expectedCwd?: string): void {
+    this.seen = null;
+    const meta = statOf(join(this.dir, "meta.json"));
     this.meta = readMeta(this.dir);
     const cwd = this.meta?.cwd;
     if (!cwd || (expectedCwd !== undefined && (cwd !== expectedCwd || this.meta?.isSubagent))) return;
@@ -97,7 +104,7 @@ export class CursorChat {
     let fd: number;
     try { fd = openSync(this.path, "r"); } catch { this.path = null; return; }
     try {
-      const st = fstatSync(fd, { bigint: true }), size = Number(st.size);
+      const seen = stampOf(meta, fstatSync(fd)), st = fstatSync(fd, { bigint: true }), size = Number(st.size);
       // Cursor rewrites the whole file in place when a chat is resumed (dropping older turns' `turn_ended`), and at times
       // after a failed append: then it's read again from the start.
       let rewritten = (this.inode !== null && this.inode !== st.ino) || size < this.offset;
@@ -125,6 +132,7 @@ export class CursorChat {
         if (this.tail.length > 16 * 1024 * 1024) this.tail = Buffer.alloc(0);
         this.cached = null;
       }
+      if (this.offset === size) this.seen = seen;
     } finally { closeSync(fd); }
   }
 

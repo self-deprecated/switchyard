@@ -4,7 +4,7 @@
 // behind, so it only counts while some `cursor-agent` of this user's is running.
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 
 let last: { at: number; running: boolean } | null = null;
 /** Whether any process of this user's is Cursor's CLI agent; asked again at most every 2 s (a busy chat rescans often). */
@@ -33,7 +33,9 @@ export function openChats(chatsDir: string, running: () => boolean = cursorRunni
   for (const b of buckets) {
     let ids: string[];
     try { ids = readdirSync(join(chatsDir, b)); } catch { continue; }
-    for (const id of ids) if ((!only || id === only) && existsSync(join(chatsDir, b, id, "store.db-wal"))) out.add(id);
+    // Added up by hand: with thousands of chats, `join` takes as long as looking at them.
+    const bucket = join(chatsDir, b) + sep;
+    for (const id of ids) if ((!only || id === only) && existsSync(`${bucket}${id}${sep}store.db-wal`)) out.add(id);
   }
   return out.size && running() ? out : new Set();
 }
