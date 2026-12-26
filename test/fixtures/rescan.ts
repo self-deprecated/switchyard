@@ -8,6 +8,8 @@ import { basename, dirname, join } from "node:path";
 import type { TestContext } from "node:test";
 import { SLOW } from "./platform.ts";
 import type { Action } from "../../src/contract.ts";
+import { procStart } from "../../src/claude/registry.ts";
+import { system } from "./system.ts";
 
 export const DAY = 86_400_000;
 export const pause = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -99,7 +101,8 @@ export function settledAtOnce(t: TestContext): () => void {
  * After each random step, all of its events lost, a look leaves nothing for a full scan to change or tell. `changes` make
  * the steps; `before` puts back what would leave nothing listed to compare.
  */
-export async function lost(t: TestContext, x: ReturnType<typeof observed>, r: ReturnType<typeof seeded>, changes: Record<string, () => unknown>, before: () => void) {
+export async function lost(t: TestContext, x: ReturnType<typeof observed>, r: ReturnType<typeof seeded>, changes: Record<string, () => unknown>, before: () => void, runs: ReturnType<typeof ours>) {
+  changes = { ...changes, ...runs.steps };
   const tick = settledAtOnce(t);
   const steps: string[] = [];
   try { for (let k = 0; k < r.steps; k++) {
@@ -108,9 +111,23 @@ export async function lost(t: TestContext, x: ReturnType<typeof observed>, r: Re
     for (const c of did) { tick(); await changes[c]!(); }
     // The look an action leaves for later is this one.
     clearTimeout(x.a.debounce); x.a.debounce = null;
-    x.look(); x.same(`step ${k}: ${did.join(", ")} (RESCAN_SEED=${r.seed})`);
+    await looks(x.a, () => x.look());
+    runs.still(`step ${k}: ${did.join(", ")} (RESCAN_SEED=${r.seed})`); x.same(`step ${k}: ${did.join(", ")} (RESCAN_SEED=${r.seed})`);
   } } catch (e) { t.diagnostic(`The last steps: ${steps.slice(-8).join("; ")}`); throw e; }
   t.diagnostic(`${x.did.short} of ${r.steps} looks read only what changed, and ${x.did.told} of those told of it`);
+}
+
+/**
+ * Random `steps` where a run of 10 & 2's own begins, its process one no listing has yet where a command lists them, and
+ * ends. `still`: while it goes on, no look has taken it for ended, whatever a listing says or fails to. `mine`: whether a
+ * session has one, which no other step may then end.
+ */
+export function ours(store: any, there: () => { id: string }) {
+  const going = new Map<string, number>(); let k = 0;
+  const begin = () => { const { id } = there(); if (store.run(id) || !store.begin(`ours-${++k}`, "h", id)) return; const pid = system?.run() ?? process.pid; store.started(id, pid, k % 3 ? procStart(pid) : null); going.set(id, pid); };
+  const end = (told: boolean) => { const [id, pid] = [...going][0] ?? []; if (!id) return; going.delete(id); system?.end(pid!); if (told || !system) store.ended(id, pid); };
+  return { steps: { "a run begins": begin, "another begins": begin, "a run ends": () => end(true), "a run is killed": () => end(false) }, mine: (id: string) => going.has(id),
+    still(why: string) { for (const [id, pid] of going) assert.equal(store.run(id)?.pid, pid, `${why}: a run that goes on was taken for ended`); } };
 }
 
 /** While `during` runs, the system refuses to open anything whose path has `part` in it, as Windows can while a scanner has it. */
@@ -215,9 +232,9 @@ export async function countsScans(a: any, ids: string[], now: () => number, refu
  * A session looked at early (work.ts `Soon`) amid random steps whose events are lost. What it tells is what reading
  * everything would, and that has nothing more to tell of it; what it doesn't tell, it leaves as it was.
  */
-export function early(a: any, id: string, heard: { ids: string[] }[], why: string) {
+export async function early(a: any, id: string, heard: { ids: string[] }[], why: string) {
   const all = () => JSON.stringify([a.rows.get(id)?.item ?? null, a.keys.get(id) ?? null]), key = a.keys.get(id); heard.length = 0;
-  try { a.soon.look(id); } catch { /* left to the look that's due */ }
+  await listed(a); try { a.soon.look(id); } catch { /* left to the look that's due */ } await listed(a);
   if (!heard.some((h) => h.ids.includes(id))) { assert.equal(a.keys.get(id), key, `${why}: told nobody of a change`); return false; }
   const now = all(), w = a.rows.get(id).item; assert.ok(w.pendingQuestion || ["completed", "failed", "cancelled"].includes(w.status), `${why}: told of ${w.status}, which may not last`);
   heard.length = 0; a.scan(); assert.equal(now, all(), why); assert.ok(!heard.some((h) => h.ids.includes(id)), `${why}: told twice`); return true;
@@ -225,8 +242,24 @@ export function early(a: any, id: string, heard: { ids: string[] }[], why: strin
 /** How often it's said anew, from now on, which processes' ends are to be noticed (work.ts `whenEnded`). */
 export function watches(a: any) { let n = 0; const { watchHeld } = a; a.watchHeld = () => { n++; watchHeld.call(a); }; return () => n; }
 /** While `during` runs, time passes only as it says (`pass`), starting with nothing due. */
-export function ticking(t: TestContext, a: any, during: (pass: (ms: number) => void) => void) {
-  clearTimeout(a.debounce); a.debounce = null; a.soon.stop(); t.mock.timers.enable({ apis: ["setTimeout"] });
+export async function ticking(t: TestContext, a: any, during: (pass: (ms: number) => Promise<void>) => Promise<void>) {
+  await listed(a); clearTimeout(a.debounce); a.debounce = null; a.soon.stop(); t.mock.timers.enable({ apis: ["setTimeout"] });
   // The adapter is closed by real ones.
-  try { during((ms) => { for (let n = 0; n < ms; n++) t.mock.timers.tick(1); }); } finally { clearTimeout(a.debounce); a.debounce = null; a.soon.stop(); t.mock.timers.reset(); }
+  try { await during(async (ms) => { for (let n = 0; n < ms; n++) { t.mock.timers.tick(1); await listed(a); } }); } finally { clearTimeout(a.debounce); a.debounce = null; a.soon.stop(); t.mock.timers.reset(); }
 }
+/**
+ * Where a command lists what runs (macOS, Windows), a look waits for a listing that's due (listing.ts): until every look
+ * begun so far has had its own, however long that takes and whatever a test does to the clock. At once on Linux.
+ */
+export async function listed(a: any): Promise<void> {
+  if (!a.waits) return;
+  let under = waited.get(a);
+  if (!under) {
+    waited.set(a, under = new Set()); const of = a.waits.of, { ready } = of, all = under;
+    of.ready = () => { const wait = ready(); if (wait) { const p = wait.then(() => {}, () => {}); all.add(p); void p.then(() => all.delete(p)); } return wait; };
+  }
+  while (under.size) { await Promise.all(under); await new Promise((r) => setImmediate(r)); }
+}
+const waited = new WeakMap<object, Set<Promise<void>>>();
+/** `look`, as one by an event is: once a listing that's due is made. */
+export async function looks(a: any, look: () => void) { if (!a.waits) return look(); await listed(a); a.waits.soon(look); await listed(a); }

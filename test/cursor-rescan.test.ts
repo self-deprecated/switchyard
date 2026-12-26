@@ -12,7 +12,7 @@ import { openChats } from "../src/cursor/open.ts";
 import { bucketOf, transcriptPaths } from "../src/cursor/paths.ts";
 import type { Policy } from "../src/policy.ts";
 import { nodeCommand, removeDir } from "./fixtures/platform.ts";
-import { acts, ago, away, counting, countsScans, DAY, follows, git, lost, meanwhile, observed, pause, QUIET, quiet, refused, seeded, settle, shown, silent, stillAt, ticking, traced, watches } from "./fixtures/rescan.ts";
+import { acts, ago, away, counting, countsScans, DAY, follows, git, lost, meanwhile, observed, ours, pause, QUIET, quiet, refused, seeded, settle, shown, silent, stillAt, ticking, traced, watches } from "./fixtures/rescan.ts";
 
 /** Every chat read, by its folder. */
 const log: string[] = [];
@@ -98,17 +98,17 @@ test("an action that sends nothing looks at its own chat, and one that sends has
 test("the end of a run of our own is told in 20 ms, once, and anything else as ever, no more often looked at", async (t) => {
   const quiet = silent(t), x = await six(t), [one, two, three, four, five] = x.s, n = counting(x.a), heard = () => x.heard.splice(0), item = (c: Chat) => x.a.rows.get(c.id).item, none = () => { n.full = n.whole = n.one = 0; };
   clearInterval(x.a.rescan); x.a.scan(); const event = (c: Chat) => quiet.listeners.get(c.dir)!("change", "meta.json"), told = (...c: Chat[]) => [{ ids: c.map((c) => c.id).sort(), urgent: false }];
-  ticking(t, x.a, (pass) => {
-    const run = (c: Chat) => { assert.ok(x.a.store.begin(`k-${c.id}`, "h", c.id)); x.a.store.started(c.id, process.pid, null); x.say(c, "Yours."); event(c); pass(300); heard(); none(); assert.equal(item(c).status, "running"); };
-    run(one); x.say(one, "Yours.", "Mine."); const held = watches(x.a); x.a.over(one.id, process.pid); pass(19); assert.deepEqual(heard(), []); pass(1); assert.equal(held(), 1, "its process is asked about no more"); assert.deepEqual(heard(), told(one)); assert.equal(item(one).status, "completed"); assert.deepEqual(n, { full: 0, whole: 0, one: 1 });
-    pass(229); assert.equal(n.whole, 0); pass(1); assert.equal(n.whole, 1); assert.deepEqual(heard(), []); x.same(); pass(300);
+  await ticking(t, x.a, async (pass) => {
+    const run = async (c: Chat) => { assert.ok(x.a.store.begin(`k-${c.id}`, "h", c.id)); x.a.store.started(c.id, process.pid, null); x.say(c, "Yours."); event(c); await pass(300); heard(); none(); assert.equal(item(c).status, "running"); };
+    await run(one); x.say(one, "Yours.", "Mine."); const held = watches(x.a); x.a.over(one.id, process.pid); await pass(19); assert.deepEqual(heard(), []); await pass(1); assert.equal(held(), 1, "its process is asked about no more"); assert.deepEqual(heard(), told(one)); assert.equal(item(one).status, "completed"); assert.deepEqual(n, { full: 0, whole: 0, one: 1 });
+    await pass(229); assert.equal(n.whole, 0); await pass(1); assert.equal(n.whole, 1); assert.deepEqual(heard(), []); x.same(); await pass(300);
     // If something else was written to the records meanwhile, it ended with no reply, or a Cursor has it open, the look at
     // everything tells it.
-    run(two); x.beside.store.apply(three.id, "settle", new Date(x.clock.now + 60_000).toISOString()); x.say(two, "Yours.", "Mine."); x.a.over(two.id, process.pid); pass(249); assert.deepEqual(heard(), []); pass(1); assert.deepEqual(heard(), told(two, three)); x.same(); pass(300);
-    run(four); x.a.over(four.id, process.pid); pass(249); assert.deepEqual(heard(), []); assert.equal(item(four).status, "running"); pass(1); assert.deepEqual(heard(), told(four)); assert.equal(item(four).status, "idle"); x.same(); pass(300);
+    await run(two); x.beside.store.apply(three.id, "settle", new Date(x.clock.now + 60_000).toISOString()); x.say(two, "Yours.", "Mine."); x.a.over(two.id, process.pid); await pass(249); assert.deepEqual(heard(), []); await pass(1); assert.deepEqual(heard(), told(two, three)); x.same(); await pass(300);
+    await run(four); x.a.over(four.id, process.pid); await pass(249); assert.deepEqual(heard(), []); assert.equal(item(four).status, "running"); await pass(1); assert.deepEqual(heard(), told(four)); assert.equal(item(four).status, "idle"); x.same(); await pass(300);
     // A chat in Cursor itself: at its own time, and at today's rate while it streams.
-    x.say(five, "In a terminal?", "Yes."); event(five); pass(249); assert.deepEqual(heard(), []); pass(1); assert.deepEqual(heard(), told(five)); pass(300); none();
-    for (let ms = 0; ms < 5000; ms += 100) { x.say(five, `Word ${ms}.`); event(five); pass(100); }
+    x.say(five, "In a terminal?", "Yes."); event(five); await pass(249); assert.deepEqual(heard(), []); await pass(1); assert.deepEqual(heard(), told(five)); await pass(300); none();
+    for (let ms = 0; ms < 5000; ms += 100) { x.say(five, `Word ${ms}.`); event(five); await pass(100); }
     assert.equal(n.one + n.full, 0); assert.ok(n.whole >= 16 && n.whole <= 17, `${n.whole} looks`);
   });
 });
@@ -188,6 +188,7 @@ test("after any changes, all of their events lost, a look leaves nothing for a s
   const now = (c: Chat) => utimesSync(join(c.dir, "meta.json"), x.clock.now / 1000, x.clock.now / 1000), at = () => new Date(x.clock.now).toISOString(); let k = 0;
   const editors = [randomUUID(), randomUUID()]; mkdirSync(join(x.home, "10and2", "chats"), { recursive: true }); mkdirSync(join(x.home, "10and2", "waiting"), { recursive: true });
   const waiting = (id: string) => join(x.home, "10and2", "waiting", `${id}.json`);
+  const runs = ours(x.beside.store, there);
   await lost(t, x, r, {
     ...Object.fromEntries(QUIET.map((kind) => [kind, async () => { const id = x.a.rows.size && r.rnd() < 0.8 ? r.pick([...x.a.rows.keys()] as string[]) : there().id; await acts(x.a, quiet(kind, id, x.clock.now) as any, `act-${++k}`, x.heard, r.rnd, `${kind} (RESCAN_SEED=${r.seed})`); }])),
     ...Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`write ${i}`, () => { const c = there(); x.say(c, `p${++k}`, `r${k}`); now(c); }])),
@@ -200,7 +201,7 @@ test("after any changes, all of their events lost, a look leaves nothing for a s
     open: () => writeFileSync(x.wal(there()), ""), close: () => { for (const c of files) rmSync(x.wal(c), { force: true }); }, running: () => { x.cursor.running = r.pick([true, false]); },
     editor: () => x.line(x.editor(r.pick(editors)), { at: at(), ...r.pick([{ e: "ask", text: `e${++k}`, roots: [r.pick([...cwds, hidden])] }, { e: "said", text: `s${k}` }, { e: "end", status: "completed" }, { e: "closed" }]) }), waits: () => writeFileSync(waiting(r.pick(editors)), JSON.stringify({ pid: process.pid, socket: "s", token: "t" })), "waits no more": () => rmSync(waiting(r.pick(editors)), { force: true }),
     records: () => x.beside.store.apply(there().id, r.pick(["settle", "snooze", "unsettle", "unsnooze"]), at(), new Date(x.clock.now + 3000).toISOString()), archive: () => x.beside.store.apply(there().id, "archive", at()),
-    run: () => { const { id } = there(); if (x.beside.store.begin(`run-${++k}`, "h", id) && r.pick([true, false])) x.beside.store.started(id, process.pid, null); }, ran: () => { for (const run of x.beside.store.runs()) x.beside.store.ended(run.sessionId); }, "read by a send": () => x.a.chats.get(there().id)?.read(x.home),
+    run: () => { const { id } = there(); if (x.beside.store.begin(`run-${++k}`, "h", id) && r.pick([true, false])) x.beside.store.started(id, process.pid, null); }, ran: () => { for (const run of x.beside.store.runs()) if (!runs.mine(run.sessionId)) x.beside.store.ended(run.sessionId); }, "read by a send": () => x.a.chats.get(there().id)?.read(x.home),
     away: () => away(r.pick(cwds.slice(1)), hidden), git: () => git(r.pick([...cwds, x.root])), projects: () => { x.policy.projects = r.pick([[], [x.root], [cwds[1]!]]); }, off: () => { x.policy.cursor = false; }, registered: () => { x.policy.registeredProjects = r.pick([[], [cwds[1]!], [cwds[2]!]]); },
-  }, () => { x.policy.projects = projects; x.policy.cursor = true; for (let n = 0; x.a.rows.size < 5 && n < 9; n++) { now(make()); x.a.scan(); } });
+  }, () => { x.policy.projects = projects; x.policy.cursor = true; for (let n = 0; x.a.rows.size < 5 && n < 9; n++) { now(make()); x.a.scan(); } }, runs);
 });

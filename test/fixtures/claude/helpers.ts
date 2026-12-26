@@ -35,7 +35,7 @@ export function harness(t: TestContext, opts: { policy?: Partial<Policy>; accept
   const options = { configDir: config, policy, db: join(root, "db.sqlite"), stateDir: join(root, "state"), hookSocketPath: ipcPath(join(root, "state"), "hooks.sock"), claudeCommand: nodeCommand(fake), readCacheMs: 0, now: () => clock.now, log: (s: string) => logs.push(s), acceptanceTimeoutMs: opts.acceptanceTimeoutMs ?? 1000 * SLOW, ...opts.adapter };
   function open() {
     const a = new ClaudeAdapter(options);
-    if (WINDOWS) {
+    if (WINDOWS && !process.env.AS_SYSTEM) {
       // The registry fixture below names this Node process. Its identity is known even
       // when tasklist times out on a busy runner. Look up actual children as usual.
       const images = a["images"], known = (pid: number) => pid === process.pid ? "node.exe" : images(pid);

@@ -18,7 +18,7 @@ import { GeminiSession } from "../src/gemini/session.ts";
 import { GeminiSource } from "../src/gemini/source.ts";
 import type { Policy } from "../src/policy.ts";
 import { nodeCommand, removeDir } from "./fixtures/platform.ts";
-import { acts, ago, away, counting, countsScans, DAY, follows, git, lost, meanwhile, observed, pause, QUIET, quiet, refused, seeded, settle, shown, silent, stillAt, ticking, traced, watches } from "./fixtures/rescan.ts";
+import { acts, ago, away, counting, countsScans, DAY, follows, git, lost, meanwhile, observed, ours, pause, QUIET, quiet, refused, seeded, settle, shown, silent, stillAt, ticking, traced, watches } from "./fixtures/rescan.ts";
 
 /** Every session read, by its file or folder. */
 const log: string[] = [];
@@ -244,19 +244,19 @@ for (const agent of AGENTS) {
   test(`${agent}: the end of a run of our own is told in 20 ms, once, and anything else as ever, no more often looked at`, async (t) => {
     const quiet = silent(t), x = await six(t, agent), [one, two, three, four, five] = x.s, n = counting(x.a), heard = () => x.heard.splice(0), item = (f: Session) => x.a.rows.get(f.id).item, none = () => { n.full = n.whole = n.one = 0; };
     clearInterval(x.a.rescan); x.a.scan(); const event = () => [...quiet.listeners.values()][0]!("change", null), told = (...f: Session[]) => [{ ids: f.map((f) => f.id).sort(), urgent: false }];
-    ticking(t, x.a, (pass) => {
-      const run = (f: Session) => { assert.ok(x.a.store.begin(`k-${f.id}`, "h", f.id)); x.a.store.started(f.id, process.pid, null); x.home.say(f, "Yours."); event(); pass(300); heard(); none(); assert.equal(item(f).status, "running"); };
+    await ticking(t, x.a, async (pass) => {
+      const run = async (f: Session) => { assert.ok(x.a.store.begin(`k-${f.id}`, "h", f.id)); x.a.store.started(f.id, process.pid, null); x.home.say(f, "Yours."); event(); await pass(300); heard(); none(); assert.equal(item(f).status, "running"); };
       const over = (f: Session) => x.a.over(f.id, () => { x.a.ran(f.id, Date.now()); x.a.store.ended(f.id, process.pid); });
-      run(one); x.home.say(one, "Yours.", "Mine."); const held = watches(x.a); over(one); pass(19); assert.deepEqual(heard(), []); pass(1); assert.equal(held(), 1, "its process is asked about no more"); assert.deepEqual(heard(), told(one)); assert.equal(item(one).status, "completed"); assert.deepEqual(n, { full: 0, whole: 0, one: 1 });
-      pass(229); assert.equal(n.whole, 0); pass(1); assert.equal(n.whole, 1); assert.deepEqual(heard(), []); x.same(); pass(300);
+      await run(one); x.home.say(one, "Yours.", "Mine."); const held = watches(x.a); over(one); await pass(19); assert.deepEqual(heard(), []); await pass(1); assert.equal(held(), 1, "its process is asked about no more"); assert.deepEqual(heard(), told(one)); assert.equal(item(one).status, "completed"); assert.deepEqual(n, { full: 0, whole: 0, one: 1 });
+      await pass(229); assert.equal(n.whole, 0); await pass(1); assert.equal(n.whole, 1); assert.deepEqual(heard(), []); x.same(); await pass(300);
       // If something else was written to the records meanwhile, or it ended with no reply, the look at everything tells it.
-      run(two); x.beside.store.apply(three.id, "settle", new Date(x.clock.now + 60_000).toISOString()); x.home.say(two, "Yours.", "Mine."); over(two); pass(249); assert.deepEqual(heard(), []); pass(1); assert.deepEqual(heard(), told(two, three)); x.same(); pass(300);
-      run(four); over(four); pass(249); assert.deepEqual(heard(), []); assert.equal(item(four).status, "running"); pass(1); assert.deepEqual(heard(), told(four)); assert.equal(item(four).status, "idle"); x.same(); pass(300);
+      await run(two); x.beside.store.apply(three.id, "settle", new Date(x.clock.now + 60_000).toISOString()); x.home.say(two, "Yours.", "Mine."); over(two); await pass(249); assert.deepEqual(heard(), []); await pass(1); assert.deepEqual(heard(), told(two, three)); x.same(); await pass(300);
+      await run(four); over(four); await pass(249); assert.deepEqual(heard(), []); assert.equal(item(four).status, "running"); await pass(1); assert.deepEqual(heard(), told(four)); assert.equal(item(four).status, "idle"); x.same(); await pass(300);
       // Its last words had been read already, while it still ran.
-      run(three); x.home.say(three, "Yours.", "Mine."); x.rest(); event(); pass(300); assert.equal(item(three).status, "running"); heard(); none(); over(three); pass(20); assert.deepEqual(heard(), told(three)); assert.equal(item(three).status, "completed"); assert.equal(n.one, 1); pass(300); assert.deepEqual(heard(), []); x.same();
+      await run(three); x.home.say(three, "Yours.", "Mine."); x.rest(); event(); await pass(300); assert.equal(item(three).status, "running"); heard(); none(); over(three); await pass(20); assert.deepEqual(heard(), told(three)); assert.equal(item(three).status, "completed"); assert.equal(n.one, 1); await pass(300); assert.deepEqual(heard(), []); x.same();
       // An agent in a terminal: at its own time, and at today's rate while it streams.
-      x.home.say(five, "In a terminal?", "Yes."); event(); pass(249); assert.deepEqual(heard(), []); pass(1); assert.deepEqual(heard(), told(five)); pass(300); none();
-      for (let ms = 0; ms < 5000; ms += 100) { x.home.say(five, `Word ${ms}.`); event(); pass(100); }
+      x.home.say(five, "In a terminal?", "Yes."); event(); await pass(249); assert.deepEqual(heard(), []); await pass(1); assert.deepEqual(heard(), told(five)); await pass(300); none();
+      for (let ms = 0; ms < 5000; ms += 100) { x.home.say(five, `Word ${ms}.`); event(); await pass(100); }
       assert.equal(n.one + n.full, 0); assert.ok(n.whole >= 16 && n.whole <= 17, `${n.whole} looks`);
     });
   });
@@ -334,6 +334,7 @@ for (const agent of AGENTS) {
     // what's in them, so only a look at every file tells (gemini/source.ts `again`). Until that look, which sees each file's
     // size and time and so misses none, none of its sessions is acted on.
     let inPlace = false; const look = x.look; x.look = () => { look(); inPlace = false; };
+    const runs = ours(x.beside.store, there);
     await lost(t, x, r, {
       ...Object.fromEntries(QUIET.map((kind) => [kind, async () => { if (inPlace) return; const id = x.a.rows.size && r.rnd() < 0.8 ? r.pick([...x.a.rows.keys()] as string[]) : there().id; await acts(x.a, quiet(kind, id, x.clock.now) as any, `act-${++k}`, x.heard, r.rnd, `${kind} (RESCAN_SEED=${r.seed})`); }])),
       ...Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`write ${i}`, () => { const f = there(); x.home.say(f, `p${++k}`, `r${k}`); now(f); }])),
@@ -343,8 +344,8 @@ for (const agent of AGENTS) {
       old: () => ago(there().file, 40 * DAY), touch: () => ago(there().file, DAY), later: () => { x.clock.now += 2000; }, "much later": () => { x.clock.now += DAY; },
       ...(x.home.listing ? Object.fromEntries([1, 2, 3].map((i) => [`listing ${i}`, () => { x.home.listing!.failed = r.pick([true, false]); }])) : {}), open: () => x.home.open(there()), close: () => { for (const f of files) x.home.close(f); }, ...x.home.changes(there, r.pick, cwds),
       records: () => x.beside.store.apply(there().id, r.pick(["settle", "snooze", "unsettle", "unsnooze"]), at(), new Date(x.clock.now + 3000).toISOString()), archive: () => x.beside.store.apply(there().id, "archive", at()),
-      run: () => { const { id } = there(); if (x.beside.store.begin(`run-${++k}`, "h", id)) { x.beside.store.started(id, process.pid, null); x.beside.ran(id, x.clock.now); } }, ran: () => { for (const run of x.beside.store.runs()) x.beside.store.ended(run.sessionId); }, titled: () => x.beside.remember(there().id, "auto", `Ours ${++k}`), "one alone": () => { x.home.source.sessions(x.clock.now - 14 * DAY, new Set(), { only: there().id }); },
+      run: () => { const { id } = there(); if (x.beside.store.begin(`run-${++k}`, "h", id)) { x.beside.store.started(id, process.pid, null); x.beside.ran(id, x.clock.now); } }, ran: () => { for (const run of x.beside.store.runs()) if (!runs.mine(run.sessionId)) x.beside.store.ended(run.sessionId); }, titled: () => x.beside.remember(there().id, "auto", `Ours ${++k}`), "one alone": () => { x.home.source.sessions(x.clock.now - 14 * DAY, new Set(), { only: there().id }); },
       away: () => away(r.pick(cwds.slice(1)), hidden), git: () => git(r.pick([...cwds, x.root])), projects: () => { x.policy.projects = r.pick([[], [x.root], [cwds[1]!]]); }, off: () => { x.policy[agent] = false; }, registered: () => { x.policy.registeredProjects = r.pick([[], [cwds[1]!], [cwds[2]!]]); },
-    }, () => { x.policy.projects = projects; x.policy[agent] = true; for (let n = 0; x.a.rows.size < 5 && n < 9; n++) { now(make()); x.a.scan(); } });
+    }, () => { x.policy.projects = projects; x.policy[agent] = true; for (let n = 0; x.a.rows.size < 5 && n < 9; n++) { now(make()); x.a.scan(); } }, runs);
   });
 }

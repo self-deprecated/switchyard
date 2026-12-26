@@ -14,7 +14,7 @@ import { AcpAdapter, type Source } from "../src/acp/adapter.ts";
 import { processes, recentProcesses } from "../src/acp/processes.ts";
 import { AntigravitySource } from "../src/antigravity/source.ts";
 import { ClaudeAdapter } from "../src/claude/adapter.ts";
-import { procStart } from "../src/claude/registry.ts";
+import { listing, parseTasklist, procStart } from "../src/claude/registry.ts";
 import { projectFolder } from "../src/claude/transcript.ts";
 import { CopilotSource } from "../src/copilot/source.ts";
 import { CursorAdapter } from "../src/cursor/adapter.ts";
@@ -51,7 +51,7 @@ function claudeAt(p: Place, open: boolean) {
   writeFileSync(join(dir, `${p.id}.jsonl`), lines({ version: "2.1.310", sessionId: p.id, cwd: p.cwd, entrypoint: "cli", type: "user", uuid: "u", promptId: "t", timestamp: time(), message: { content: "Go." } }));
   const adapter = new ClaudeAdapter({ ...p.settings, configDir: config, listenHooks: false, readVersion: false, readModels: false });
   // A busy Windows can be too slow to list its processes, which would leave this one's identity unknown.
-  if (WINDOWS) (adapter as any).images = () => "node.exe";
+  if (WINDOWS) (adapter as any).images = listing(() => `"node.exe","${p.pid}"`, parseTasklist);
   if (open) writeFileSync(join(config, "sessions", `${p.pid}.json`), JSON.stringify({ pid: p.pid, sessionId: p.id, cwd: p.cwd, procStart: procStart(p.pid, process.platform, () => "node.exe"), version: "2.1.310", entrypoint: "cli", status: "busy", statusUpdatedAt: time() }));
   return adapter;
 }
