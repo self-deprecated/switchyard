@@ -871,6 +871,28 @@ test("a reply that came while this process was frozen past the timeout is read, 
   await assert.rejects(never, /timed out/);
 });
 
+test("no call goes out on a connection kept from the last, which OpenCode may be closing: it would be lost, and a send's outcome unknown", async (t) => {
+  // Closes a kept connection just as it's used again, as a server whose idle time runs out then does.
+  const taken: string[] = [];
+  const server = createServer((c) => {
+    let used = false;
+    c.on("error", () => {});
+    c.on("data", (d) => {
+      if (used) return void c.destroy();
+      used = true; taken.push(String(d).split(" ", 1)[0]!);
+      c.write("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\ntrue");
+    });
+  });
+  const port = await new Promise<number>((r) => server.listen(0, "127.0.0.1", () => r((server.address() as { port: number }).port)));
+  t.after(() => { server.close(); });
+  const ep = { via: "port", kind: "tui", pid: 1, url: `http://127.0.0.1:${port}`, directory: null, sessions: {}, startedAt: 0 } as const;
+  for (const method of ["GET", "GET", "POST"]) {
+    assert.equal((await call(ep, method, "/")).body, true);
+    await pause(5); // Time for a connection to be kept.
+  }
+  assert.deepEqual(taken, ["GET", "GET", "POST"]);
+});
+
 test("a `ps` that ended while this process was frozen past its timeout is still read", { skip: WINDOWS && "no ps there" }, async (t) => {
   const h = harness(t), bin = join(h.root, "bin"), path = process.env.PATH;
   mkdirSync(bin); writeFileSync(join(bin, "ps"), `#!/bin/sh\nsleep 0.1\necho "${process.ppid} opencode ${h.cwd}"\n`); chmodSync(join(bin, "ps"), 0o755);
