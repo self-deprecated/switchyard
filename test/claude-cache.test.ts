@@ -393,3 +393,14 @@ test("a transcript rewritten in place, longer, at any step is right after a rest
   await host(0, ""); await host(3, "the second start");
   await once(t, h, (a) => right(a, "the third start"), { readCacheMs: 1e9 });
 });
+
+test("a session's newest transcript counts though it's restored only as ruled out", async (t) => {
+  const h = setup(t), f = h.transcript(), inner = join(h.cwd, "inner"); mkdirSync(inner); run(f, 1);
+  // The same session in another folder, only an agent's records: written to later, so there's nothing to list.
+  const copy = h.transcript(f.id, inner); copy.append({ type: "user", isSidechain: true, message: { content: "AGENT" } });
+  // Too old to be read before who has it open is known.
+  const days = (n: number) => new Date(h.clock.now - n * 86_400_000);
+  utimesSync(f.path, days(30), days(30)); utimesSync(copy.path, days(20), days(20)); h.registry(f.id, "idle");
+  for (const start of ["first", "from the cache"]) assert.deepEqual((await once(t, h, list, { readCacheMs: 1e9 })).value, [], start);
+  assert.equal(rows(h).length, 2);
+});
