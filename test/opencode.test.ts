@@ -4,7 +4,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFile, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import fs, { chmodSync, existsSync, mkdirSync, mkdtempSync, readFile, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { DatabaseSync, StatementSync } from "node:sqlite";
 import { createServer } from "node:net";
 import { createServer as createHttpServer } from "node:http";
@@ -116,6 +117,32 @@ test("writes to an open OpenCode log wake the adapter even after SQLite replaces
   db.db.exec("PRAGMA journal_mode=DELETE; PRAGMA journal_mode=WAL");
   await write(); // Creates the new log.
   await write(); // Appends without closing it.
+});
+
+test("a change made before a new watch is live shows with no event, by one more scan that ends there", { skip: WINDOWS && "a Mac's folder names, as its watches" }, async (t) => {
+  // As macOS, where a watch says nothing of what happens until a moment after it's made; here it never does. Only the
+  // folder tells of the -shm, which reading the database changes.
+  const listeners = new Map<string, (event: string, name: string | null) => void>();
+  t.mock.method(fs, "watch", (path: string, _: unknown, listener: any) => { listeners.set(path, listener); return { on() {}, close() { listeners.delete(path); } }; });
+  syncBuiltinESMExports(); t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  Object.defineProperty(process, "platform", { ...platform, value: "darwin" }); t.after(() => { Object.defineProperty(process, "platform", platform); });
+  const { adapter, db, cwd, data } = harness(t), wal = db.path + "-wal", seen = new Set<string>();
+  const once = (adapter as any).scanOnce; let scans = 0;
+  (adapter as any).scanOnce = async (ask: boolean) => { scans++; await once.call(adapter, ask); listeners.get(data)?.("change", "opencode.db-shm"); };
+  adapter.watch((ids) => { for (const id of ids) seen.add(id); });
+  await adapter.start();
+  assert.ok(listeners.has(wal) && listeners.has(data));
+  const ends = async (n: number) => { await pause(700); assert.equal(scans, n); };
+  const first = db.finished(cwd);
+  await until(() => seen.has(first));
+  await ends(2);
+  // The log replaced: the watch on the old one goes, and what's written once the new one is read, before its watch is live, shows too.
+  scans = 0; listeners.get(wal)!("rename", null);
+  await until(() => scans === 1 && listeners.has(wal));
+  const next = db.finished(cwd);
+  await until(() => seen.has(next));
+  await ends(2);
 });
 
 test("lists the user's own top-level sessions from the last two weeks, in visible folders, with their titles", async (t) => {
