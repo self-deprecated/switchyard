@@ -83,3 +83,17 @@ test("each check in a long line is in the folder its line is in there", () => {
   assert.deepEqual(checksIn(line)?.found.map((f) => f.scope), ["npm test\t\t-- a", "npm test\tapi\t-- b", "npm test\t\t-- c", "npm test\tweb\t-- d"]);
   assert.equal(ends(checksIn, Array.from({ length: 2_000 }, (_, i) => `npm test -- t${i}`).join(" && "))?.found.length, 2_000);
 });
+
+test("blank lines in an output are read once", () => {
+  // Every pattern's text is there, so each is looked for, among more blank lines than any of them could read twice.
+  const names = [...SAID.map(([, said]) => said.replace(/\d/g, "x")), "tests 0", "Tests x", "0 passing"].map((said) => `. ${said}`).join("\n");
+  for (const blank of ["\n", "\r\n", " \n\t"]) {
+    const output = `${names}\n${blank.repeat(150_000)}`;
+    for (const kind of ["test", "build", "lint"] as const) ends((s) => verdictOf(s, kind), output);
+    ends(noneRan, output);
+    // What a runner says is found after them, and the last one still counts.
+    const after = (said: string) => ends((s) => verdictOf(s, "test"), `ℹ fail 0${blank.repeat(50)}\n  ${said}`);
+    assert.deepEqual([after("ℹ fail 2"), after("3 passing"), after("congratulations :)"), after("evaluation failed :(")], [false, true, true, false]);
+    assert.equal(noneRan(`words${blank.repeat(50)}\n  0 passing`), true);
+  }
+});
