@@ -113,6 +113,20 @@ const docsIn = (r: any): string[] => (Array.isArray(r.message?.content) ? r.mess
   && (b.name === "Write" || (b.name === "Edit" && /[\\/]plans[\\/][^\\/]+$/.test(b.input.file_path)))
   && /\.(?:md|markdown|mdx|txt|rst|adoc|org)$/i.test(b.input.file_path)).map((b: any) => b.input.file_path);
 
+/** T3's injected system-instruction markers, not SDK entrypoint heuristics. */
+const T3_MARK = /<t3_code_orchestration(?:_\d+)?[>\s]|## T3 Code orchestration/;
+/**
+ * Whether a record's bytes may hold `T3_MARK`: looking is several times quicker than writing the record out again to
+ * match it, and almost none do. Both markers hold these letters, and JSON has two ways to write a letter: as it is, or as
+ * `\u` and its code, which for a small letter starts 006 or 007. Without either the marker can't be there; anything else is
+ * only a maybe. (`\u00` first: most records have no such escape, and terminal colours, `\u001b`, aren't a letter's.)
+ */
+function mayBeT3(b: Buffer): boolean {
+  if (b.includes("chestr")) return true;
+  const at = b.indexOf("\\u00");
+  return at !== -1 && (b.includes("\\u006", at) || b.includes("\\u007", at));
+}
+
 /** Where a record is in its transcript, and a digest of it: what's kept outside the transcript in place of its words. */
 type Ref = [at: number, length: number, digest: string];
 const digest = (bytes: Buffer | string) => hash("sha256", bytes, "hex").slice(0, 32);
@@ -334,11 +348,7 @@ export class Transcript {
     if (["user", "assistant"].includes(r.type)) { this.topLevel = true; this.sidechain = false; }
     if (typeof r.cwd === "string") { this.cwd = r.cwd; this.t3 ||= t3Cwd(r.cwd); }
     if (typeof r.entrypoint === "string" && this.entrypoint === null) this.entrypoint = r.entrypoint;
-    // These are T3's injected system-instruction markers, not SDK entrypoint heuristics.
-    if (["system", "user", "api-request", "api-request-blob"].includes(r.type)) {
-      const encoded = JSON.stringify(r);
-      this.t3 ||= /<t3_code_orchestration(?:_\d+)?[>\s]|## T3 Code orchestration/.test(encoded);
-    }
+    if (!this.t3 && ["system", "user", "api-request", "api-request-blob"].includes(r.type) && mayBeT3(this.line!.bytes)) this.t3 = T3_MARK.test(JSON.stringify(r));
     if (["user", "assistant", "system"].includes(r.type)) {
       if (r.version && !knownVersion(r.version, this.log)) { this.unknown = true; return; }
       this.unknown = false;

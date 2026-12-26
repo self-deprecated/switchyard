@@ -352,6 +352,27 @@ test("T3's sessions, other programs' headless and SDK sessions and sidechains ar
   await h.adapter.start(); assert.deepEqual((await h.adapter.list()).map((w) => w.id), [own.id]);
 });
 
+test("T3's mark is found however its letters are written, and a record that can't hold it isn't written out again to look", (t) => {
+  const h = harness(t), f = h.transcript();
+  const user = (content: string) => JSON.stringify({ type: "user", version: "2.1.310", message: { content } }) + "\n";
+  const marked = (lines: string) => { writeFileSync(f.path, lines); const r = new Transcript(f.path); r.read(); return r.t3; };
+  // An escape of a letter is only a maybe; one of a colour or a quote isn't even that.
+  const plain = user("Look at \u001b[31mthis\u001b[0m \"T3 Code\" 🦆.").repeat(50);
+  const written = t.mock.method(JSON, "stringify");
+  assert.equal(marked(plain), false);
+  assert.equal(written.mock.callCount(), 0);
+  t.mock.restoreAll();
+  assert.equal(marked(user("An orchestra, t3_code_orchestration, # T3 Code orchestration")), false);
+  assert.equal(marked(user("An orchestra").replace("chestra", "\\u0063hestra")), false);
+  for (const mark of ["<t3_code_orchestration>", "<t3_code_orchestration_12 x", "## T3 Code orchestration"]) {
+    assert.equal(marked(plain + user(mark)), true, mark);
+    const escaped = (c: string, upper = false) => { const code = c.charCodeAt(0).toString(16).padStart(4, "0"); return `\\u${upper ? code.toUpperCase() : code}`; };
+    for (let i = 0; i < mark.length; i++) assert.equal(marked(user("MARK").replace("MARK", () => mark.slice(0, i) + escaped(mark[i]!, i % 2 === 0) + mark.slice(i + 1))), true, `${mark} at ${i}`);
+    assert.equal(marked(user("MARK").replace("MARK", () => [...mark].map((c) => escaped(c)).join(""))), true, `${mark}, all of it`);
+    assert.equal(marked(JSON.stringify({ type: "api-request-blob", [mark]: 1 }) + "\n"), true, `${mark} as a key`);
+  }
+});
+
 test("title prefers a user name over generated title and reports use meaningful timestamps", async (t) => {
   const h = harness(t), f = h.completed(); f.append({ type: "ai-title", aiTitle: "Generated", timestamp: undefined });
   f.append({ type: "agent-name", agentName: "Mine", timestamp: undefined }); f.append({ type: "ai-title", aiTitle: "Later", timestamp: undefined });

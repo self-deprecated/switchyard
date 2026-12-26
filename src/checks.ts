@@ -536,7 +536,14 @@ export function gateFailed(ran: Ran, output: string): boolean {
 }
 
 const ANSI = /\x1b\[[0-9;?]*[A-Za-z]/g;
-type Summary = [runner: string, re: RegExp, ok: (m: RegExpExecArray) => boolean | null];
+/**
+ * A pattern looked for in a check's output, with text every match of it holds (`needs`), looked for first: that's many
+ * times quicker than the pattern, and most outputs hold hardly any. When a pattern changes, its text must still be in every
+ * match, letter for letter, or a match is missed.
+ */
+type Said = [needs: string, re: RegExp];
+const says = (text: string) => ([needs, re]: Said) => text.includes(needs) && re.test(text);
+type Summary = [runner: string, ...Said, ok: (m: RegExpExecArray) => boolean | null];
 /**
  * What a runner's own summary line says, by kind, with the runner that prints it: each finds every summary in the
  * output, true for passed, false for failed.
@@ -545,46 +552,46 @@ const SUMMARIES: Record<CheckKind, Summary[]> = {
   test: [
     // node --test (ℹ fail 0, then ℹ cancelled 0: a test that timed out is cancelled, and fails the run; TAP's # fail 0),
     // bun test ( 1 fail), mocha (  2 failing).
-    ["node", /^\s*(?:ℹ|#)\s*fail (\d+)\s*$/gm, (m) => m[1] === "0"],
-    ["node", /^\s*(?:ℹ|#)\s*cancelled ([1-9]\d*)\s*$/gm, () => false],
-    ["bun", /^\s*(\d+) fail\s*$/gm, (m) => m[1] === "0"],
-    ["mocha", /^\s*(\d+) failing\b/gm, () => false],
-    ["mocha", /^\s*\d+ passing\b/gm, () => true],
+    ["node", "fail ", /^\s*(?:ℹ|#)\s*fail (\d+)\s*$/gm, (m) => m[1] === "0"],
+    ["node", "cancelled ", /^\s*(?:ℹ|#)\s*cancelled ([1-9]\d*)\s*$/gm, () => false],
+    ["bun", " fail", /^\s*(\d+) fail\s*$/gm, (m) => m[1] === "0"],
+    ["mocha", " failing", /^\s*(\d+) failing\b/gm, () => false],
+    ["mocha", " passing", /^\s*\d+ passing\b/gm, () => true],
     // vitest (Tests  1 failed | 4 passed (5)), jest (Tests:       1 failed, 4 passed, 5 total); with the line before it
     // when that's the files' or suites' count, since a file that didn't load fails the run with every test passing
     // (Test Suites: 1 failed, 2 passed / Tests: 4 passed; vitest's Test Files).
-    ["jest", /^(?:[ \t]*Test (?:Suites|Files):?[ \t]+(.*)\n)?[ \t]*Tests:?[ \t]+(.*)$/gm, (m) => {
+    ["jest", "Tests", /^(?:[ \t]*Test (?:Suites|Files):?[ \t]+(.*)\n)?[ \t]*Tests:?[ \t]+(.*)$/gm, (m) => {
       const said = `${m[1] ?? ""} ${m[2]}`;
       return /\b(?:passed|failed)\b/.test(said) ? !/\b[1-9]\d* failed\b/.test(said) : null;
     }],
     // pytest (=== 1 failed, 4 passed in 0.12s ===, or with -q without the rules); tox's own, after its environments'.
-    ["pytest", /^(?:=+ )?((?:\d+ (?:passed|failed|errors?|skipped|xfailed|xpassed|warnings?|deselected)(?:, )?)+) in [\d.]+s\b/gm, (m) => !/\b(?:failed|errors?)\b/.test(m[1])],
-    ["tox", /^\s*congratulations :\)/gm, () => true],
+    ["pytest", " in ", /^(?:=+ )?((?:\d+ (?:passed|failed|errors?|skipped|xfailed|xpassed|warnings?|deselected)(?:, )?)+) in [\d.]+s\b/gm, (m) => !/\b(?:failed|errors?)\b/.test(m[1])],
+    ["tox", "congratulations :)", /^\s*congratulations :\)/gm, () => true],
     // cargo (test result: ok. / FAILED., one per test binary), go test (ok  pkg / FAIL pkg, one per package, then FAIL
     // if any failed), XCTest and swift-testing, xcodebuild, gradle (with failures ignored, "There were failing tests")
     // and maven (surefire's Tests run: 3, Failures: 1, Errors: 0, one per class and one of them all).
-    ["cargo", /^test result: (ok|FAILED)\./gm, (m) => m[1] === "ok"],
-    ["go", /^(?:--- )?FAIL\b/gm, () => false],
-    ["go", /^ok\s+\S+\s+(?:[\d.]+s|\(cached\))/gm, () => true],
-    ["xctest", /Test Suite 'All tests' (passed|failed)/g, (m) => m[1] === "passed"],
-    ["swift-testing", /Test run with \d+ tests? (?:in \d+ suites? )?(passed|failed)/g, (m) => m[1] === "passed"],
-    ["xcodebuild", /\*\* TEST (SUCCEEDED|FAILED) \*\*/g, (m) => m[1] === "SUCCEEDED"],
-    ["gradle", /^BUILD (SUCCESSFUL|SUCCESS|FAILED|FAILURE)\b/gm, (m) => m[1].startsWith("SUCCESS")],
-    ["gradle", /^There were failing tests\b/gm, () => false],
-    ["maven", /^(?:\[\w+\]\s+)?Tests run: \d+, Failures: (\d+), Errors: (\d+)/gm, (m) => m[1] === "0" && m[2] === "0"],
-    ["maven", /^\[ERROR\] There (?:are|were) test failures/gm, () => false],
+    ["cargo", "test result: ", /^test result: (ok|FAILED)\./gm, (m) => m[1] === "ok"],
+    ["go", "FAIL", /^(?:--- )?FAIL\b/gm, () => false],
+    ["go", "ok", /^ok\s+\S+\s+(?:[\d.]+s|\(cached\))/gm, () => true],
+    ["xctest", "Test Suite 'All tests' ", /Test Suite 'All tests' (passed|failed)/g, (m) => m[1] === "passed"],
+    ["swift-testing", "Test run with ", /Test run with \d+ tests? (?:in \d+ suites? )?(passed|failed)/g, (m) => m[1] === "passed"],
+    ["xcodebuild", "** TEST ", /\*\* TEST (SUCCEEDED|FAILED) \*\*/g, (m) => m[1] === "SUCCEEDED"],
+    ["gradle", "BUILD ", /^BUILD (SUCCESSFUL|SUCCESS|FAILED|FAILURE)\b/gm, (m) => m[1].startsWith("SUCCESS")],
+    ["gradle", "There were failing tests", /^There were failing tests\b/gm, () => false],
+    ["maven", "Tests run: ", /^(?:\[\w+\]\s+)?Tests run: \d+, Failures: (\d+), Errors: (\d+)/gm, (m) => m[1] === "0" && m[2] === "0"],
+    ["maven", "[ERROR] There ", /^\[ERROR\] There (?:are|were) test failures/gm, () => false],
   ],
   build: [
-    ["xcodebuild", /\*\* BUILD (SUCCEEDED|FAILED) \*\*/g, (m) => m[1] === "SUCCEEDED"],
-    ["tsc", /\berror TS\d+:|^Found \d+ errors?\b/gm, () => false],
-    ["cargo", /^error: could not compile\b/gm, () => false],
-    ["cargo", /^\s*Finished `/gm, () => true],
-    ["gradle", /^BUILD (SUCCESSFUL|SUCCESS|FAILED|FAILURE)\b/gm, (m) => m[1].startsWith("SUCCESS")],
+    ["xcodebuild", "** BUILD ", /\*\* BUILD (SUCCEEDED|FAILED) \*\*/g, (m) => m[1] === "SUCCEEDED"],
+    ["tsc", "error", /\berror TS\d+:|^Found \d+ errors?\b/gm, () => false],
+    ["cargo", "error: could not compile", /^error: could not compile\b/gm, () => false],
+    ["cargo", "Finished `", /^\s*Finished `/gm, () => true],
+    ["gradle", "BUILD ", /^BUILD (SUCCESSFUL|SUCCESS|FAILED|FAILURE)\b/gm, (m) => m[1].startsWith("SUCCESS")],
   ],
   lint: [
-    ["eslint", /✖ \d+ problems?\b/g, () => false],
-    ["ruff", /^Found \d+ errors?\b/gm, () => false],
-    ["ruff", /^All checks passed!/gm, () => true],
+    ["eslint", "✖ ", /✖ \d+ problems?\b/g, () => false],
+    ["ruff", "Found ", /^Found \d+ errors?\b/gm, () => false],
+    ["ruff", "All checks passed!", /^All checks passed!/gm, () => true],
   ],
 };
 
@@ -595,14 +602,14 @@ const SUMMARIES: Record<CheckKind, Summary[]> = {
  * `error: 2 targets failed:`) and tox over its environments. Each is printed as or after the run it's about fails, and
  * a passing run can come after it.
  */
-const FAILED_SOMEWHERE = [
-  /^npm (?:error|ERR!) (?:Lifecycle script `[^`]+` failed|Test failed|code ELIFECYCLE|command failed)/m,
-  /\bELIFECYCLE\b\]?\s+(?:Test|Command) failed/,
-  /\bERR_PNPM_RECURSIVE_(?:RUN_FIRST_)?FAIL\b/,
-  /^error Command failed with exit code \d+/m,
-  /^g?make(?:\[\d+\])?: (?:\*\*\* .*Error \d+|\[.*\] Error \d+ \(ignored\))/m,
-  /^error: (?:test failed, to rerun|\d+ targets? failed:)/m,
-  /^\s*\S+: FAIL code \d+ \(|^\s*evaluation failed :\(/m,
+const FAILED_SOMEWHERE: Said[] = [
+  ["npm ", /^npm (?:error|ERR!) (?:Lifecycle script `[^`]+` failed|Test failed|code ELIFECYCLE|command failed)/m],
+  ["ELIFECYCLE", /\bELIFECYCLE\b\]?\s+(?:Test|Command) failed/],
+  ["ERR_PNPM_RECURSIVE_", /\bERR_PNPM_RECURSIVE_(?:RUN_FIRST_)?FAIL\b/],
+  ["error Command failed", /^error Command failed with exit code \d+/m],
+  ["make", /^g?make(?:\[\d+\])?: (?:\*\*\* .*Error \d+|\[.*\] Error \d+ \(ignored\))/m],
+  ["error: ", /^error: (?:test failed, to rerun|\d+ targets? failed:)/m],
+  ["FAIL code ", /^\s*\S+: FAIL code \d+ \(/m], ["evaluation failed :(", /^\s*evaluation failed :\(/m],
 ];
 
 /** How much of an output is read: its end. */
@@ -619,9 +626,10 @@ const READ_MAX = 500_000;
  */
 export function verdictOf(output: string, kind: CheckKind, several = false): boolean | null {
   const text = output.slice(-READ_MAX).replace(ANSI, "");
-  if (FAILED_SOMEWHERE.some((re) => re.test(text))) return false;
+  if (FAILED_SOMEWHERE.some(says(text))) return false;
   const seen: { at: number; ok: boolean; runner: string }[] = [];
-  for (const [runner, re, ok] of SUMMARIES[kind]) {
+  for (const [runner, needs, re, ok] of SUMMARIES[kind]) {
+    if (!text.includes(needs)) continue;
     for (const m of text.matchAll(re)) {
       const v = ok(m as RegExpExecArray);
       if (v !== null) seen.push({ at: m.index!, ok: v, runner });
@@ -638,12 +646,13 @@ export function verdictOf(output: string, kind: CheckKind, several = false): boo
  * cargo's `0 passed; 0 failed`, mocha's `0 passing`, bun's, XCTest's and swift-testing's 0 tests, and Maven's `Tests
  * run: 0`. `RAN_SOME`: the same runners saying one did.
  */
-const RAN_NONE = [
-  /^ok\s+\S+\s+\S+\s+\[no tests to run\]/m, /^\?\s+\S+\s+\[no test files\]/m,
-  /^\s*[ℹ#]\s*tests 0\s*$/m,
-  /^\s*Tests:?\s+(?:\d+ (?:skipped|todo)[,|\s]*)*(?:\d+ total|\(\d+\)|no tests)\s*$/m, /^No test(?:s| files) found\b/m,
-  /^(?:=+ )?(?:no tests ran|(?:\d+ (?:skipped|deselected|xfailed|warnings?)(?:, )?)+) in [\d.]+s\b/m,
-  /^test result: ok\. 0 passed; 0 failed;/m, /^\s*0 passing\b/m, /^Ran 0 tests\b/m, /Executed 0 tests\b|Test run with 0 tests\b/, /Tests run: 0, Failures: 0\b/,
+const RAN_NONE: Said[] = [
+  ["[no tests to run]", /^ok\s+\S+\s+\S+\s+\[no tests to run\]/m], ["[no test files]", /^\?\s+\S+\s+\[no test files\]/m],
+  ["tests 0", /^\s*[ℹ#]\s*tests 0\s*$/m],
+  ["Tests", /^\s*Tests:?\s+(?:\d+ (?:skipped|todo)[,|\s]*)*(?:\d+ total|\(\d+\)|no tests)\s*$/m], ["No test", /^No test(?:s| files) found\b/m],
+  [" in ", /^(?:=+ )?(?:no tests ran|(?:\d+ (?:skipped|deselected|xfailed|warnings?)(?:, )?)+) in [\d.]+s\b/m],
+  ["test result: ok. 0 passed", /^test result: ok\. 0 passed; 0 failed;/m], ["0 passing", /^\s*0 passing\b/m], [" 0 tests", /^Ran 0 tests\b/m],
+  [" 0 tests", /Executed 0 tests\b|Test run with 0 tests\b/], ["Tests run: 0", /Tests run: 0, Failures: 0\b/],
 ];
 const RAN_SOME = [
   /^ok\s+\S+\s+(?:[\d.]+s|\(cached\))(?!\s+\[no tests to run\])/m, /^(?:--- )?FAIL\b/m,
@@ -656,7 +665,7 @@ const RAN_SOME = [
 /** A test run whose output says no test ran, and none did: never "the tests pass". */
 export function noneRan(output: string): boolean {
   const text = output.slice(-READ_MAX).replace(ANSI, "");
-  return RAN_NONE.some((re) => re.test(text)) && !RAN_SOME.some((re) => re.test(text));
+  return RAN_NONE.some(says(text)) && !RAN_SOME.some((re) => re.test(text));
 }
 
 /**
