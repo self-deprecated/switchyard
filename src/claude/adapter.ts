@@ -52,6 +52,13 @@ export type Options = {
   listenHooks?: boolean;
   /** False keeps starts and follow-ups headless (`claude -p`) even where background sessions are available. */
   background?: boolean;
+  /** Whether the models new work can start on are read (a `claude -p` that only initializes). On by default. */
+  readModels?: boolean;
+  /**
+   * Whether `claude --version` and `--help` are asked for what this Claude Code can do. On by default; without it,
+   * follow-ups go headless and worktrees are refused.
+   */
+  readVersion?: boolean;
   /** Commands that wait: where a held command of a session this adapter doesn't list may be held instead (a T3 Code thread's). */
   claimGate?: GateClaim;
   /** Commands that wait: a command on the list of a session nobody shows was stopped at once (status counts them). */
@@ -316,7 +323,7 @@ export class ClaudeAdapter implements Adapter {
    * again in 6 hours, or 5 minutes after a read that failed (a slow start at boot), then 10, 20…, up to 6 hours.
    */
   private async probeModels() {
-    if (this.closed || this.closing) return;
+    if (this.closed || this.closing || this.opts.readModels === false) return;
     const models = await listClaudeModels(this.opts.claudeCommand ?? ["claude"], this.childEnv(), this.opts.stateDir, this.stopping.signal);
     if (this.closed || this.closing) return;
     if (!models && !this.modelsRetry) this.opts.log("claude: couldn't read Claude Code's models; new work starts on its own");
@@ -328,6 +335,7 @@ export class ClaudeAdapter implements Adapter {
     for (const listener of this.listeners) listener([], false);
   }
   private async probeWorktrees() {
+    if (this.opts.readVersion === false) return;
     // Claude Code on Windows is a 370 MB program its antivirus scans as it starts: 3 s wasn't always enough there.
     const timeout = process.platform === "win32" ? 10_000 : 3000;
     const output = (flag: string) => new Promise<string>((resolve) => {
