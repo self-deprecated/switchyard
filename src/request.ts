@@ -1,10 +1,13 @@
 // A review is an ordinary follow-up to a visible local coding session. Never answer a question,
 // confirm a plan, start a new session, take over connector hooks or load a builder sign-in.
-import { join } from "node:path";
+import { mkdirSync, realpathSync } from "node:fs";
+import { resolve } from "node:path";
 import { which } from "./command.ts";
 import { managed } from "./managed.ts";
-import { AGENTS, isBuilder, readSettings } from "./policy.ts";
+import { AGENTS, isBuilder, readSettings, type Policy } from "./policy.ts";
 import { createAdapters, Ledger, parsePolicy } from "./adapters.ts";
+import { inTurn } from "./turns.ts";
+import { VERSION } from "./version.ts";
 import type { WorkItem, Report } from "./contract.ts";
 import type { How } from "./local.ts";
 
@@ -22,7 +25,35 @@ export type Result =
   | { ok: true }
   | { ok: false; code: "managed" | "disabled" | "unavailable" | "waiting" | "refused"; unknown?: boolean };
 
-/** Opens just one adapter. SDK and CLI share state and always use provider-prefixed IDs. */
+/** What the policy file allows `agent` as it is now, or null when it's off. */
+function allowed(policyFile: string, agent: AgentName): Policy | null {
+  const raw = JSON.parse(readSettings(policyFile));
+  // The full connector defaults T3 on. Standalone callers must explicitly opt in to every agent.
+  if (!raw?.agents?.[agent] || raw.agents[agent].on === false) return null;
+  // parsePolicy also validates project roots and permission ceilings. No connection is made to a brain.
+  const policy = parsePolicy(JSON.stringify({ ...raw, brain: "ws://localhost", answer: false }));
+  if (!policy[agent]) return null;
+  for (const other of AGENTS) if (other !== agent) policy[other] = false;
+  return policy;
+}
+
+/** A folder's one name, whatever links or (on Windows) letter case it was reached by. Some Windows drives can't say. */
+function realFolder(directory: string): string {
+  try { return realpathSync.native(directory); } catch { return directory; }
+}
+
+/** Another process may hold the ledger: tried for a second, as SQLite would by itself, but without stopping this thread. */
+async function openLedger(directory: string): Promise<Ledger> {
+  for (const end = performance.now() + 1000; ; await new Promise((r) => setTimeout(r, 25))) {
+    try { return new Ledger(directory, 0); }
+    catch (e) { if ((((e as { errcode?: number }).errcode ?? 0) & 0xff) !== 5 /* SQLITE_BUSY */ || performance.now() >= end) throw e; }
+  }
+}
+
+/**
+ * Opens just one adapter. SDK and CLI share state and always use provider-prefixed IDs. Calls for one agent and
+ * state folder in this process run one at a time, in the order they were made (turns.ts).
+ */
 export async function request(input: Request, policyFile: string, state: string): Promise<Result> {
   const request = { ...input };
   const agent = request.agent;
@@ -41,15 +72,22 @@ export async function request(input: Request, policyFile: string, state: string)
     }
   }
   if (managed()) return { ok: false, code: "managed" };
-  const raw = JSON.parse(readSettings(policyFile));
-  // The full connector defaults T3 on. Standalone callers must explicitly opt in to every agent.
-  if (!raw?.agents?.[agent] || raw.agents[agent].on === false) return { ok: false, code: "disabled" };
-  // parsePolicy also validates project roots and permission ceilings. No connection is made to a brain.
-  const policy = parsePolicy(JSON.stringify({ ...raw, brain: "ws://localhost", answer: false }));
-  if (!policy[agent]) return { ok: false, code: "disabled" };
-  for (const other of AGENTS) if (other !== agent) policy[other] = false;
-  const directory = join(state, "sessions", agent);
-  const ledger = new Ledger(directory);
+  const policy = allowed(policyFile, agent);
+  if (!policy) return { ok: false, code: "disabled" };
+  // Whole paths, and the folder made, now: the process may have changed folder by this call's turn.
+  const directory = resolve(state, "sessions", agent), file = resolve(policyFile);
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  // The version too: another copy of this module in the process may answer in another form.
+  const same = request.action === "send" ? null : JSON.stringify([VERSION, file, request.action === "read" ? request.id : null]);
+  return inTurn(realFolder(directory), same, async (waited) => {
+    // The policy may have been narrowed while this waited.
+    const now = waited ? allowed(file, agent) : policy;
+    return now ? run(request, agent, now, directory) : { ok: false, code: "disabled" };
+  });
+}
+
+async function run(request: Request, agent: AgentName, policy: Policy, directory: string): Promise<Result> {
+  const ledger = await openLedger(directory);
   try {
     const { adapter, start } = createAdapters({
       directory, policy, ledger, log: () => {}, once: request.action,
