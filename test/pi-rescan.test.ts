@@ -179,7 +179,7 @@ test("after any changes, all of their events lost, a look leaves nothing for a s
     socket: `\\\\.\\pipe\\10and2-pi-${f.id}`, updatedAt: at(), ...more }));
   const now = (f: Session) => utimesSync(f.path, h.clock.now / 1000, h.clock.now / 1000);
   const write = () => { const f = there(); f.user(`p${++k}`); f.assistant(`r${k}`); now(f); };
-  lost(t, x, r, () => settle(sessions), {
+  await lost(t, x, r, {
     ...Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`write ${i}`, write])),
     name: () => there().add({ type: "session_info", name: `Name ${++k}` }), "mid-turn": () => there().assistant("Looking.", "toolUse"), failed: () => there().assistant("", "error"), branch: () => there().add({ type: "branch_summary" }, null),
     corrupt: () => appendFileSync(there().path, "{half a line"), "line end": () => appendFileSync(there().path, "\n"), empty: () => writeFileSync(there().path, ""),

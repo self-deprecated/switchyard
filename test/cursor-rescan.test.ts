@@ -148,7 +148,7 @@ test("after any changes, all of their events lost, a look leaves nothing for a s
   const now = (c: Chat) => utimesSync(join(c.dir, "meta.json"), x.clock.now / 1000, x.clock.now / 1000), at = () => new Date(x.clock.now).toISOString(); let k = 0;
   const editors = [randomUUID(), randomUUID()]; mkdirSync(join(x.home, "10and2", "chats"), { recursive: true }); mkdirSync(join(x.home, "10and2", "waiting"), { recursive: true });
   const waiting = (id: string) => join(x.home, "10and2", "waiting", `${id}.json`);
-  lost(t, x, r, x.rest, {
+  await lost(t, x, r, {
     ...Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`write ${i}`, () => { const c = there(); x.say(c, `p${++k}`, `r${k}`); now(c); }])),
     "mid-turn": () => x.say(there(), `p${++k}`), "transcript only": () => x.line(there().path, { type: "turn_ended", status: r.pick(["success", "error", "aborted"]) }), "meta only": () => x.meta(there(), r.pick([{ title: `Title ${++k}` }, { isSubagent: true }, { isSubagent: false }, { hasConversation: false }, { hasConversation: true }, { cwd: r.pick(cwds) }])),
     corrupt: () => appendFileSync(there().path, "{half a line"), "line end": () => appendFileSync(there().path, "\n"), empty: () => writeFileSync(there().path, ""), "no meta": () => rmSync(join(there().dir, "meta.json"), { force: true }), "corrupt meta": () => writeFileSync(join(there().dir, "meta.json"), "{"),

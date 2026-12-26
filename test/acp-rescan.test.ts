@@ -273,7 +273,7 @@ for (const agent of AGENTS) {
     const cwds = [x.cwd, join(x.cwd, "one"), join(x.cwd, "two")], hidden = join(x.root, "hidden"); for (const c of [...cwds, hidden]) mkdirSync(c, { recursive: true });
     const make = (cwd = x.cwd) => { files.push(x.home.create(cwd)); return files.at(-1)!; }, there = () => { const f = files.filter((f) => existsSync(f.file)); return f.length ? r.pick(f) : make(); };
     const now = (f: Session) => utimesSync(f.file, x.clock.now / 1000, x.clock.now / 1000), at = () => new Date(x.clock.now).toISOString(); let k = 0;
-    lost(t, x, r, x.rest, {
+    await lost(t, x, r, {
       ...Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`write ${i}`, () => { const f = there(); x.home.say(f, `p${++k}`, `r${k}`); now(f); }])),
       "mid-turn": () => x.home.say(there(), `p${++k}`), corrupt: () => appendFileSync(there().file, "{half a line"), "line end": () => appendFileSync(there().file, "\n"), empty: () => writeFileSync(there().file, ""),
       again: () => { const f = there(), to = there(); if (f.file !== to.file) writeFileSync(f.file, readFileSync(to.file)); }, replace: () => { const f = there(); copyFileSync(there().file, f.file + ".new"); renameSync(f.file + ".new", f.file); },
