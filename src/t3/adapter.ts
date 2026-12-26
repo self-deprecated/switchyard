@@ -692,17 +692,21 @@ const HISTORY_RETRY_MS = 60_000;
 const REPLIES_BYTES = 4 << 20;
 
 /** Every finished run's reply in a thread's projection, newest first. */
-function pastReplies(p: any): PastReply[] {
+export function pastReplies(p: any): PastReply[] {
   const messages: any[] = p.messages ?? [];
+  // Looked up by run and by id, not searched for each run: a long thread has thousands of both.
+  const byRun = Map.groupBy(messages, (m) => m.runId), byId = Map.groupBy(messages, (m) => m.id);
   const out: PastReply[] = [];
   // A run the user rolled back isn't in T3's thread any more (its window leaves it out), though the whole snapshot keeps it.
   for (const run of (p.runs ?? []).filter((r: any) => FINISHED.has(r.status) && r.status !== "rolled_back")) {
-    const said = messages.filter((m) => m.runId === run.id && m.role === "assistant" && !m.streaming && m.text?.trim());
-    const last = said.at(-1);
-    const ref = last ? replyRef(last, p.runs, messages) : null;
+    const own = byRun.get(run.id) ?? [];
+    const last = own.findLast((m) => m.role === "assistant" && !m.streaming && m.text?.trim());
+    // The run's own messages, and the one it names as its start, which may be filed under another run or none.
+    const near = run.userMessageId ? [...(byId.get(run.userMessageId) ?? []), ...own] : own;
+    const ref = last ? replyRef(last, [run], near) : null;
     if (!ref) continue;
     // The agent's own note isn't anything the user asked: not read as what they asked, nor matched as their words.
-    out.push({ ...ref, text: last.text, prompt: ref.byAgent ? null : startedBy(run, messages)?.text?.trim() || null });
+    out.push({ ...ref, text: last.text, prompt: ref.byAgent ? null : startedBy(run, near)?.text?.trim() || null });
   }
   return out.sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
 }
@@ -972,6 +976,8 @@ const outputChecks = (items: any[], runId: string, parse: (input: string) => Ran
 
 /** One page of a thread's turn items, and the cursor to the page before it. */
 export type Page = { items: any[]; cursor: string | null };
+/** How many checks' outputs are asked for at once: each is a round trip, and a long run has dozens. */
+const CHECKS_AT_ONCE = 8;
 /** How many of T3's history pages (75 items each) a run's receipts read back at most: about 3,000 items. */
 export const HISTORY_PAGES = 40;
 
@@ -1511,7 +1517,7 @@ export class T3Adapter implements Adapter {
       worktreeTrusted: Boolean(t.worktreePath),
     };
   }
-  async report(id: string, purpose?: "setup"): Promise<Report> {
+  async report(id: string, purpose?: "setup" | "read"): Promise<Report> {
     this.requireVisible(id);
     const p = await this.rpc().request<any>(M.getThreadProjection, { threadId: id });
     this.requireVisible(id);
@@ -1558,6 +1564,8 @@ export class T3Adapter implements Adapter {
     const earlier = reply ? before.filter((r) => Date.parse(r.at) < at).slice(0, EARLIER_MAX).map((r) => r.at) : [];
     const gate = this.gates.get(id);
     if (gate) return gateReport(gate, { text, progress, reply, earlier });
+    // A one-shot read gives only these three: a long run's checks can take dozens of requests, all for nothing there.
+    if (purpose === "read") return { text, progress, question };
     // Stage 3.10: the checks of the run the reply ended, and of the run still going, so far, each from its start (`run`):
     // read only in part, its failures and never a pass (the review of 45ec9eccdf6f, F2).
     const own = this.opts.policy?.checks ?? {};
@@ -1623,13 +1631,21 @@ export class T3Adapter implements Adapter {
   private async verdictsFor(threadId: string, items: any[], runId: string, parse: CheckReader): Promise<boolean> {
     const own = this.opts.policy?.checks ?? {};
     let all = true;
-    for (const i of outputChecks(items, runId, parse(own))) {
-      if (this.verdicts.has(i.id)) continue;
-      const got = await this.rpc().request<any>(M.getTurnItem, { threadId, itemId: i.id }).catch(() => null);
-      if (!got) { all = false; continue; }
-      const output = typeof got.item?.output === "string" ? got.item.output : "";
-      this.verdicts.set(i.id, outputVerdict(i, own, output));
-      if (this.verdicts.size > 2000) this.verdicts.delete(this.verdicts.keys().next().value!);
+    const unread = outputChecks(items, runId, parse(own)).filter((i) => !this.verdicts.has(i.id));
+    for (let n = 0; n < unread.length; n += CHECKS_AT_ONCE) {
+      const some = unread.slice(n, n + CHECKS_AT_ONCE);
+      const got = await Promise.all(some.map(async (i) => this.rpc().request<any>(M.getTurnItem, { threadId, itemId: i.id }).catch(() => null)));
+      // Kept in the run's order, whichever came first.
+      for (const [k, i] of some.entries()) {
+        if (!got[k]) continue;
+        const output = typeof got[k].item?.output === "string" ? got[k].item.output : "";
+        this.verdicts.set(i.id, outputVerdict(i, own, output));
+        if (this.verdicts.size > 2000) this.verdicts.delete(this.verdicts.keys().next().value!);
+      }
+      const missed = got.filter((g) => !g).length;
+      if (missed) all = false;
+      // A connection lost with more than its last check to read ends the report: those before it are kept for the next.
+      if (missed > 1) this.rpc();
     }
     return all;
   }

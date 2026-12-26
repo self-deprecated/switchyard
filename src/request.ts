@@ -68,7 +68,7 @@ export async function request(input: Request, policyFile: string, state: string)
       const id = agent === "t3" ? request.id.slice(3) : request.id;
       if (request.action === "read") {
         if (!adapter.isLoaded || !(await adapter.list()).some((i) => i.id === id)) return { ok: false, code: "unavailable" };
-        const { text, progress, question } = await adapter.report(id);
+        const { text, progress, question } = await adapter.report(id, "read");
         return { ok: true, report: { text, progress, question } };
       }
       const { key, message } = request;

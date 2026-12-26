@@ -9,7 +9,7 @@ import type { AddressInfo } from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import type { TestContext } from "node:test";
 import { WebSocketServer, type WebSocket } from "ws";
-import { answersFor, folderOf, HISTORY_PAGES, instanceOn, mapStatus, newThreadModel, offeredModels, outputVerdict, runItems, providerLabel, snoozedUntil, t3Home, t3Origin, t3Starting, T3Adapter, titleFrom, toCommand, toLaunch, toWorkItem, type ShellThread, type T3Config, type T3Provider, type T3Settings } from "../src/t3/adapter.ts";
+import { answersFor, folderOf, HISTORY_PAGES, instanceOn, mapStatus, newThreadModel, offeredModels, outputVerdict, pastReplies, runItems, providerLabel, snoozedUntil, t3Home, t3Origin, t3Starting, T3Adapter, titleFrom, toCommand, toLaunch, toWorkItem, type ShellThread, type T3Config, type T3Provider, type T3Settings } from "../src/t3/adapter.ts";
 import { CONNECTOR_SCOPES, issueSession, revokeSession } from "../src/t3/auth.ts";
 import { resolveCommand } from "../src/command.ts";
 import { Local } from "../src/local.ts";
@@ -404,6 +404,33 @@ test("T3Adapter: a run longer than the projection's window still has the replies
     await adapter.close();
     t3.close();
   }
+});
+
+test("a long thread's past replies are found reading each message a few times, however many runs it has", () => {
+  let reads = 0;
+  const said = (id: string, runId: string | null, role: string, text: string, over: object = {}) =>
+    ({ id, get runId() { reads++; return runId; }, role, text, streaming: false, ...over });
+  const at = (n: number) => new Date(Date.parse("2026-11-18T09:00:00Z") + n * 60_000).toISOString();
+  const runs = Array.from({ length: 300 }, (_, n) => ({ id: `r${n}`, ordinal: n + 1, status: "completed", completedAt: at(n), userMessageId: `u${n}` as string | undefined }));
+  const messages: any[] = runs.flatMap((r, n) => [said(`u${n}`, r.id, "user", `Ask ${n}`), said(`n${n}`, r.id, "assistant", "Looking."), said(`a${n}`, r.id, "assistant", `Done ${n}`), said(`e${n}`, r.id, "assistant", " ")]);
+  // Started by a message filed under no run; by the agent's own note; by one that isn't there, so its first user message.
+  messages[4] = said("u1", null, "user", "Steered in");
+  messages[8] = said("u2", "r2", "user", "A task finished", { createdBy: "agent" });
+  runs[3].userMessageId = "gone";
+  runs[4].userMessageId = undefined;
+  runs[5].status = "rolled_back";
+  runs[6].status = "running";
+  const got = pastReplies({ runs, messages });
+  assert.ok(reads <= messages.length * 4, `${reads} reads of ${messages.length} messages`);
+  assert.equal(got.length, 298);
+  assert.deepEqual(got[0], { runId: "r299", messageId: "a299", at: at(299), text: "Done 299", prompt: "Ask 299" });
+  assert.deepEqual(got.slice(-5), [
+    { runId: "r4", messageId: "a4", at: at(4), text: "Done 4", prompt: "Ask 4" },
+    { runId: "r3", messageId: "a3", at: at(3), text: "Done 3", prompt: "Ask 3" },
+    { runId: "r2", messageId: "a2", at: at(2), byAgent: true, text: "Done 2", prompt: null },
+    { runId: "r1", messageId: "a1", at: at(1), text: "Done 1", prompt: "Steered in" },
+    { runId: "r0", messageId: "a0", at: at(0), text: "Done 0", prompt: "Ask 0" },
+  ]);
 });
 
 test("T3Adapter: whole reads at once share one renewed session, and a long thread's replies are cut to what the link carries", async () => {
@@ -1523,6 +1550,8 @@ test("receipts: a report carries its run's checks, from command_execution exits 
     await adapter.start();
     assert.deepEqual(await adapter.report("t1", "setup"), { text: "All done!", question: null });
     assert.deepEqual(fetched, [], "checking a reply never fetches individual commands or their output");
+    assert.deepEqual(await adapter.report("t1", "read"), { text: "All done!", progress: null, question: null });
+    assert.deepEqual(fetched, [], "nor does a one-shot read, which gives no checks");
     const report = await adapter.report("t1");
     assert.equal(report.text, "All done!");
     const edited = { edited: true as const };
@@ -1822,6 +1851,47 @@ test("receipts: a check that failed after a cd is a failure only when its output
     projection.messages[0] = { id: "m3", role: "assistant", runId: "r3", text: "Built.", streaming: false };
     projection.turnItems = [item(0, { type: "user_message", status: "completed", exitCode: undefined, runId: "r0" }), item(3, { input: "cd web && npm run build", runId: "r3" })];
     assert.deepEqual((await adapter.report("t1")).checks, { build: { ok: false, runs: 1, failed: 1, label: "npm build" } }, "was unknown");
+  } finally { await adapter.close(); t3.close(); }
+});
+
+test("receipts: a run's checks are read eight at a time, kept in its order; one that fails is read again alone, and a dropped connection ends the report", async () => {
+  // Each counts once its output is read (its status alone tells no exit). The label tells which came last.
+  const cmd = (ordinal: number, runId: string) => ({ id: `${runId}-${ordinal}`, runId, ordinal, type: "command_execution", input: `${ordinal % 2 ? "npm" : "pnpm"} test`, status: "completed" });
+  const of = (runId: string, n: number) => ({
+    runs: [{ id: runId, ordinal: 2, status: "completed", completedAt: "2026-11-16T09:00:00Z" }], messages: [{ id: "m", role: "assistant", runId, text: "Done.", streaming: false }],
+    turnItems: [{ id: "u", runId: "r0", ordinal: 0, type: "user_message" }, ...Array.from({ length: n }, (_, k) => cmd(k + 1, runId))],
+  });
+  let projection = of("r1", 20), asked: string[] = [], waiting: (() => void)[] = [], most = 0, broken = "r1-3", silent = false;
+  const t3 = await fakeT3({ onRequest: (f, ws) => {
+    if (f.tag === "orchestration.subscribeShell") ws.send(JSON.stringify({ _tag: "Chunk", requestId: f.id, values: [{ kind: "snapshot", snapshot: { projects: [{ id: "p1", title: "api", workspaceRoot: "/work/api" }], threads: [thread("t1")] } }] }));
+    if (f.tag === "orchestration.getThreadProjection") exit(ws, f.id, projection);
+    if (f.tag !== "orchestration.getTurnItem") return;
+    const id = f.payload.itemId;
+    asked.push(id);
+    if (silent && Number(id.split("-")[1]) > 8) return void setTimeout(() => ws.terminate(), 20);
+    waiting.push(() => (id === broken ? fail(ws, f.id, "couldn't load it") : exit(ws, f.id, { item: { output: `ℹ tests 1\nℹ fail ${id === "r1-20" ? 1 : 0}\n` } })));
+    most = Math.max(most, waiting.length);
+    // Answered together, newest first, once nothing more is asked.
+    if (waiting.length === 1) setTimeout(() => { for (const answer of waiting.splice(0).reverse()) answer(); }, 20);
+  } });
+  const adapter = new T3Adapter({ baseUrl: t3.base, cli: ["t3"], label: "test", log: () => {}, auth: { issue: async () => ({ token: "good", sessionId: "s", expiresAt: new Date(Date.now() + 86400000).toISOString() }), revoke: async () => {} } });
+  try {
+    await adapter.start();
+    const first = await adapter.report("t1");
+    assert.equal(most, 8);
+    assert.deepEqual(asked, projection.turnItems.slice(1).map((i) => i.id), "each once, in the run's order");
+    assert.deepEqual(first.checks?.tests, { ok: false, runs: 19, failed: 1, label: "pnpm test" }, "the last one failed; the one not read isn't counted");
+    asked = []; broken = "";
+    assert.deepEqual((await adapter.report("t1")).checks?.tests, { ok: false, runs: 20, failed: 1, label: "pnpm test" });
+    assert.deepEqual(asked, ["r1-3"], "only what wasn't read is asked for again");
+
+    projection = of("r2", 10); asked = []; silent = true;
+    await assert.rejects(adapter.report("t1"), /T3 is not connected/);
+    asked = []; silent = false;
+    while (!adapter.connected()) await new Promise((r) => setTimeout(r, 20));
+    // All ten pass, the first beside r1's `pnpm test` still failing, so it isn't counted.
+    assert.deepEqual((await adapter.report("t1")).checks?.tests, { ok: true, runs: 9, failed: 0, label: "pnpm test" });
+    assert.deepEqual(asked, ["r2-9", "r2-10"], "what was read before the drop is kept");
   } finally { await adapter.close(); t3.close(); }
 });
 
@@ -2702,4 +2772,46 @@ else if (process.argv[4] !== "revoke") process.exit(1);
   assert.equal(commands.length, 1);
   assert.equal(commands[0].threadId, "one");
   assert.equal(commands[0].type, "message.dispatch");
+});
+
+test("standalone T3 read asks for the thread and nothing else: no history pages or outputs for checks it doesn't give", { skip: process.platform === "win32", timeout: 15000 }, async (t) => {
+  const { request } = await import("../src/index.ts");
+  const dir = mkdtempSync(join(tmpdir(), "switchyard-t3-read-"));
+  const file = join(dir, "agents.json"), cli = join(dir, "t3");
+  const asked: string[] = [];
+  // The window starts inside both runs, so a report's checks need the history pages and each piped check's output.
+  const cmd = (ordinal: number, runId: string) => ({ id: `i${ordinal}`, runId, ordinal, type: "command_execution", input: "npm test | tail", status: "completed" });
+  const projection = {
+    runs: [{ id: "r1", ordinal: 1, status: "completed", completedAt: "2026-11-16T09:00:00Z" }, { id: "r2", ordinal: 2, status: "running" }],
+    messages: [{ id: "m1", role: "assistant", runId: "r1", text: "All done!", streaming: false }, { id: "m2", role: "assistant", runId: "r2", text: "Looking again.", streaming: false }],
+    turnItems: [cmd(1, "r1"), cmd(2, "r1"), cmd(3, "r2"), { id: "ask", runId: "r2", ordinal: 4, type: "user_input_request", requestId: "q", questions: [{ question: "Which one?", options: [{ label: "A" }, { label: "B" }] }] }],
+  };
+  const t3 = await fakeT3({
+    onRequest(f, ws) {
+      if (f.tag === "orchestration.subscribeShell") {
+        ws.send(JSON.stringify({ _tag: "Chunk", requestId: f.id, values: [{ kind: "snapshot", snapshot: {
+          projects: [{ id: "p1", title: "test", workspaceRoot: dir }], threads: [thread("one", { pendingRuntimeRequest: { id: "q", kind: "user_input" } })],
+        } }] }));
+      } else if (f.tag === "orchestration.getThreadProjection" || f.tag === "orchestration.getTurnItem") {
+        asked.push(f.tag);
+        exit(ws, f.id, f.tag.endsWith("getTurnItem") ? { item: { output: "ℹ tests 1\nℹ fail 0\n" } } : projection);
+      } else if (f.tag === "server.getConfig") fail(ws, f.id, "not allowed");
+    },
+    onHttp: (url) => { asked.push(url.pathname); return null; },
+  });
+  const old = { T3_CLI: process.env.T3_CLI, T3_URL: process.env.T3_URL };
+  t.after(() => {
+    for (const [k, v] of Object.entries(old)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    t3.close();
+    removeDir(dir);
+  });
+  writeFileSync(cli, `#!${process.execPath}
+if (process.argv[4] === "issue") console.log(JSON.stringify({ token: "good", sessionId: "test", expiresAt: new Date(Date.now()+3600000).toISOString() }));
+`, { mode: 0o755 });
+  process.env.T3_CLI = cli;
+  process.env.T3_URL = t3.base;
+  writeFileSync(file, JSON.stringify({ projects: [dir], agents: { t3: true } }));
+  assert.deepEqual(await request({ version: 1, action: "read", agent: "t3", id: "t3:one" }, file, dir),
+    { ok: true, report: { text: "All done!", progress: "Looking again.", question: "Which one? Options: A / B." } });
+  assert.deepEqual(asked, ["orchestration.getThreadProjection"]);
 });
