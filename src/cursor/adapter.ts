@@ -47,7 +47,7 @@ export type Options = {
 const hash = (s: string) => createHash("sha256").update(s).digest("hex");
 const UNKNOWN: Receipt = { ok: false, unknown: true, error: "I can't tell whether Cursor received that. 10 & 2 won't send it again." };
 const OPEN = "It's open in Cursor, which 10 & 2 can't send to yet. Say it there, or close it there and ask again.";
-const NO_ASK = "Cursor runs edits without asking when 10 & 2 runs it, so this computer's settings don't allow it. Run `10and2 agents` on this computer and raise the permission ceiling to accept edits or higher (or update `maxRuntimeMode` in connector.json).";
+const NO_ASK = "Cursor runs edits without asking when 10 & 2 runs it, so this computer's settings don't allow it. Raise `maxRuntimeMode` to `auto-accept-edits` or higher in its policy file to allow it.";
 const MODELS_MS = 6 * 3600_000;
 
 /** `seen`: which read of the chat it was made from (`CursorChat.seen`). */

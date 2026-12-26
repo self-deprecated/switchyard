@@ -402,7 +402,7 @@ test("new work: plan profiles start in plan mode; more than the ceiling is refus
   assert.deepEqual({ a: fake.last("thread/start").approvalPolicy, s: fake.last("thread/start").sandbox }, { a: "untrusted", s: "read-only" });
   const full: LaunchProfile = { name: "Full", workspace: "root", runtimeMode: "full-access", interactionMode: "default" };
   assert.deepEqual(await adapter.execute({ kind: "start_work", placeId: place, message: "x", profile: full }, "full"),
-    { ok: false, error: "The Full profile (full-access) asks for more access than this machine allows (permission ceiling: auto). Run `10and2 agents` on this computer or raise `maxRuntimeMode` in connector.json." });
+    { ok: false, error: "The Full profile (full-access) asks for more access than this machine allows (permission ceiling: auto). Raise `maxRuntimeMode` in this computer's policy file to allow it." });
   assert.equal(fake.count("thread/start"), 1);
 });
 

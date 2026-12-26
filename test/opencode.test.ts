@@ -339,7 +339,7 @@ test("new work starts in 10 & 2's own server, or in a terminal open in that proj
   assert.equal(there.body.agent, "plan"); assert.equal(there.body.title, undefined, "no title: OpenCode names it");
   assert.equal(fake.writes().find((w) => w.path.endsWith("/prompt_async"))!.body.agent, "plan");
   // Refused in words: more than the ceiling, and a model (it lists none to 10 & 2 yet).
-  assert.equal(await h.adapter.check({ kind: "start_work", placeId: place, message: "x", profile: { ...profile, runtimeMode: "full-access" } }), "The Normal profile (full-access) asks for more access than this machine allows (permission ceiling: auto). Run `10and2 agents` on this computer or raise `maxRuntimeMode` in connector.json.");
+  assert.equal(await h.adapter.check({ kind: "start_work", placeId: place, message: "x", profile: { ...profile, runtimeMode: "full-access" } }), "The Normal profile (full-access) asks for more access than this machine allows (permission ceiling: auto). Raise `maxRuntimeMode` in this computer's policy file to allow it.");
   assert.deepEqual(h.adapter.places()[0]!.models, []);
   assert.equal(await h.adapter.check({ kind: "start_work", placeId: place, message: "x", profile, model: "anthropic/claude-opus-5-5" }), "OpenCode can't start on a chosen model through 10 & 2 yet.");
 });
@@ -603,7 +603,7 @@ test("on Windows the plugin serves OpenCode on 127.0.0.1 behind a token (elsewhe
       Object.defineProperty(process, "platform", { ...real, value: platform });
       if (serve) g.Bun.serve = (o: object) => { const s = serve.call(g.Bun, o); served.push(s); return s; }; else g.Bun = bun.Bun;
       // The shipped file's source, a fresh module for each platform: Bun keeps one module per file, whatever its URL's
-      // query, and its first import of a file under a /tmp as full as Lattice's took 0.4 s (it reads the folder).
+      // query, and its first import of a file under a /tmp with many files took 0.4 s (it reads the folder).
       const source = `${readFileSync(pluginSource(), "utf8")}\n// ${platform}\n`;
       const { TenAndTwo } = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`);
       assert.notDeepEqual(await TenAndTwo({ client, directory: dir, worktree: dir, project: { id: "prj_1" } }), {}, "it started");

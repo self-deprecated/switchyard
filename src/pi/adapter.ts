@@ -78,9 +78,9 @@ const UNKNOWN: Receipt = { ok: false, unknown: true, error: "I can't tell whethe
 const NO_STEERING = "It's open in Pi, and this computer doesn't let 10 & 2 send to open sessions.";
 const NO_ANSWERING = "It's waiting for an answer in Pi, and this computer doesn't let 10 & 2 answer.";
 const OTHER_DIALOG = "It's waiting for an answer in Pi that 10 & 2 can't give. Answer it in Pi.";
-const NO_FULL_ACCESS_START = "Pi runs its tools without asking, so this computer's settings don't allow starting it. Run `10and2 agents` on this computer and set the permission ceiling to full access (or set `maxRuntimeMode` to `full-access` in connector.json).";
-const NO_FULL_ACCESS_CONTINUE = "Pi runs its tools without asking, so this computer's settings don't allow continuing it while it's closed. Run `10and2 agents` on this computer and set the permission ceiling to full access (or set `maxRuntimeMode` to `full-access` in connector.json).";
-const NO_EXTENSION = "10 & 2 can't tell whether that session is open in Pi. Running 10and2 pi install on this computer fixes that.";
+const NO_FULL_ACCESS_START = "Pi runs its tools without asking, so this computer's settings don't allow starting it. Set `maxRuntimeMode` to `full-access` in its policy file to allow it.";
+const NO_FULL_ACCESS_CONTINUE = "Pi runs its tools without asking, so this computer's settings don't allow continuing it while it's closed. Set `maxRuntimeMode` to `full-access` in its policy file to allow it.";
+const NO_EXTENSION = "10 & 2 can't tell whether that session is open in Pi. Installing 10 & 2's Pi extension on this computer fixes that.";
 const UNREACHABLE = "10 & 2 couldn't reach that session. Is it still open?";
 
 type Row = { session: PiSession | null; cwd: string; live: Live | null; item: WorkItem };
@@ -682,7 +682,7 @@ export class PiAdapter implements Adapter {
       if (!String(r.error ?? "").startsWith("unknown type")) return this.store.finish(key, { ok: false, error: "Pi couldn't stop that session." });
       const owned = this.store.run(id);
       if (!owned || owned.pid === null || pidState(owned.pid, owned.procStart) !== "verified") {
-        return this.store.finish(key, { ok: false, error: "Update 10 & 2's Pi extension (`10and2 pi install`) to stop open Pi sessions." });
+        return this.store.finish(key, { ok: false, error: "Update 10 & 2's Pi extension to stop open Pi sessions." });
       }
     }
     const run = this.store.run(id);

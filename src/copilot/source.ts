@@ -116,7 +116,7 @@ export class CopilotSource implements Source {
     try { state = copilotExtensionStatus(this.dir).state; } catch { return null; }
     if (state === "installed" || state === "outdated") return "Restarting Copilot there lets 10 & 2 reach it.";
     if (state === "foreign") return null;
-    return "Running 10and2 copilot install on this computer, then restarting Copilot, lets 10 & 2 reach it.";
+    return "Installing 10 & 2's Copilot extension on this computer, then restarting Copilot, lets 10 & 2 reach it.";
   }
 
   launch(runtime: RuntimeMode, plan: boolean): Settings {

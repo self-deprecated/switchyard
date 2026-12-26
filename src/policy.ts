@@ -581,7 +581,7 @@ export function ceilingRefusal(policy: Policy, profile: Pick<LaunchProfile, "nam
   const ceiling = narrowed ? own : policy.maxRuntimeMode;
   const who = narrowed && (agentName || agent) ? ` for ${agentName ?? agent}` : "";
   const setting = narrowed && agent ? `agents.${agent}.maxRuntimeMode` : "maxRuntimeMode";
-  return `The ${profile.name} profile (${profile.runtimeMode}) asks for more access than this machine allows${who} (permission ceiling: ${ceiling}). Run \`10and2 agents\` on this computer or raise \`${setting}\` in connector.json.`;
+  return `The ${profile.name} profile (${profile.runtimeMode}) asks for more access than this machine allows${who} (permission ceiling: ${ceiling}). Raise \`${setting}\` in this computer's policy file to allow it.`;
 }
 
 /** Unlike a settings file, a missing field here leaves the local choice alone. */

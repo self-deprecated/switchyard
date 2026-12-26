@@ -431,7 +431,7 @@ test("ceilingRefusal explains what happened and tells the user how to raise the 
   const msg = ceilingRefusal(machine, { name: "Build", runtimeMode: "full-access" });
   assert.match(msg, /Build profile \(full-access\)/);
   assert.match(msg, /permission ceiling: approval-required/);
-  assert.match(msg, /10and2 agents/);
+  assert.match(msg, /policy file/);
   assert.match(msg, /maxRuntimeMode/);
 
   const agentCapped = parsePolicy(JSON.stringify({ ...base, maxRuntimeMode: "full-access", agents: { codex: { maxRuntimeMode: "auto" } } }));

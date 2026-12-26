@@ -203,7 +203,7 @@ export class OpenCodeAdapter implements Adapter {
     const plugin = await openCodePluginStatus(this.opts.configDir ?? defaultConfigDir()).catch(() => null);
     await this.scan(true);
     if (this.v2) this.opts.log("opencode: on OpenCode 2, only sessions started by 10 & 2 are available");
-    else if (plugin && !plugin.installed) this.opts.log("opencode: 10and2's plugin isn't installed, so sessions open in OpenCode can't be reached (10and2 opencode install)");
+    else if (plugin && !plugin.installed) this.opts.log("opencode: 10and2's plugin isn't installed, so sessions open in OpenCode can't be reached");
     if (this.closed || this.closing) throw new Error("OpenCode adapter is closed");
     this.loaded = true;
     // The initial scan may have announced its rows before the connector could list them.
@@ -504,7 +504,7 @@ export class OpenCodeAdapter implements Adapter {
     if (this.closing || this.closed) return;
     const wanted = new Map<string, (name: string | null) => boolean>([
       // Not its -shm: reading the database changes that, and macOS reports it (Linux doesn't), so each read would start
-      // the next, about four a second for good (Quartz, 21 November). OpenCode's own writes change the -wal.
+      // the next, about four a second for good (measured on macOS). OpenCode's own writes change the -wal.
       [dirname(this.dbPath), (name) => !name || (name.startsWith(basename(this.dbPath)) && !name.endsWith("-shm"))],
       [this.liveDir, (name) => !name || name.endsWith(".json")],
     ]);

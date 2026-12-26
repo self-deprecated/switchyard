@@ -205,11 +205,11 @@ function claudeEnv(configDir: string, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv
  * Why the hooks can't be added here, or null. Without Git Bash, Claude Code on Windows runs hooks in PowerShell, where
  * a question hook that fails (10and2 not on that Claude's PATH, or uninstalled) denies Claude's question instead of
  * leaving it to the terminal. Nearly everyone there has Git for Windows, so the hooks are left out rather than shaped
- * for PowerShell (Jordan, 20 November: a doctor check, kept simple).
+ * for PowerShell (a check, kept simple).
  */
 export function hooksUnavailable(configDir: string, env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string | null {
   return platform === "win32" && !gitBash(claudeEnv(configDir, env), platform)
-    ? "Claude Code runs these hooks in Git Bash, which isn't on this computer. Install Git for Windows (git-scm.com), then run 10and2 hooks install."
+    ? "Claude Code runs these hooks in Git Bash, which isn't on this computer. Install Git for Windows (git-scm.com), then install the hooks again."
     : null;
 }
 
