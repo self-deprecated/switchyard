@@ -265,7 +265,7 @@ export class AcpAdapter implements Adapter {
         this.models = [...list].sort((a, b) => Number(b.modelId === current) - Number(a.modelId === current))
           .filter((m) => !seen.has(m.modelId) && seen.add(m.modelId)).map((m) => ({ id: m.modelId, name: m.name }));
         if (client.agentCapabilities?.sessionCapabilities?.close) await client.request("session/close", { sessionId: s.sessionId }).catch(() => {});
-      } finally { clearTimeout(timer); client.stop(); }
+      } finally { clearTimeout(timer); void client.stop(); }
     } catch (e) {
       failed = true;
       if (!this.closing) this.opts.log(`${this.name}: couldn't read ${this.source.name}'s models (${describe(e)}); new work starts on its own`);

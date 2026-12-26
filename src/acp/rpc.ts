@@ -134,10 +134,17 @@ export class AcpClient {
     return String(r?.stopReason ?? "end_turn");
   }
 
-  stop() {
-    try { this.child.stdin!.end(); } catch { /* gone */ }
+  /**
+   * Lets the agent end by closing its input, resolving once it has exited. One that's still there after 2 s gets SIGTERM,
+   * and after 5 s SIGKILL (on Windows either ends it at once).
+   */
+  async stop(): Promise<void> {
     const child = this.child;
-    setTimeout(() => { if (child.exitCode === null && child.signalCode === null) child.kill(); }, 2000).unref();
+    try { child.stdin!.end(); } catch { /* gone */ }
+    if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
+    const timers = [setTimeout(() => child.kill(), 2000), setTimeout(() => child.kill("SIGKILL"), 5000)];
+    await new Promise<void>((resolve) => child.once("exit", () => resolve()));
+    for (const t of timers) clearTimeout(t);
   }
   /**
    * Ends the agent now, resolving once it has exited (on Windows, the folder it runs in can't be removed until then).
