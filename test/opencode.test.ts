@@ -8,6 +8,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFile, readFileSync, 
 import { DatabaseSync, StatementSync } from "node:sqlite";
 import { createServer } from "node:net";
 import { createServer as createHttpServer } from "node:http";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -901,6 +902,141 @@ test("a `ps` that ended while this process was frozen past its timeout is still 
   const found = processes();
   setTimeout(() => freeze(3200), 25);
   assert.deepEqual((await found).map((p) => p.pid), [process.ppid]);
+});
+
+/** Makes a fake OpenCode hang: what it's asked from now on is kept in `open`, unanswered, until `resume`; `lost` leaves those unanswered for good. */
+function hang(fake: Awaited<ReturnType<ReturnType<typeof harness>["tui"]>>) {
+  const [answer] = fake.server.listeners("request") as ((req: IncomingMessage, res: ServerResponse) => void)[];
+  const open: [IncomingMessage, ServerResponse][] = [];
+  fake.server.removeAllListeners("request");
+  fake.server.on("request", (req, res) => { open.push([req, res]); });
+  return { open, resume: (lost = false) => {
+    fake.server.removeAllListeners("request"); fake.server.on("request", answer!);
+    if (!lost) for (const [req, res] of open) answer!(req, res);
+  } };
+}
+const question = (id: string, sessionID: string) => ({ id, sessionID, questions: [{ question: "Which one?", header: "Pick", options: [{ label: "Alpha", description: "a" }, { label: "Beta", description: "b" }] }] });
+
+test("an OpenCode that answers nothing is waited for once; other folders go on without it, and it counts as soon as it answers", async (t) => {
+  const h = harness(t), other = join(h.root, "other");
+  mkdirSync(join(other, ".git"), { recursive: true });
+  const here = h.db.finished(h.cwd), there = h.db.finished(other, "Pick one", "Asked.", { title: "There" });
+  const good = await h.tui(h.cwd, 0), stuck = await h.tui(other, 1);
+  stuck.state.questions = [question("que_1", there)];
+  const status = async () => (await h.adapter.list()).find((i) => i.id === there)!.status;
+  await h.adapter.start();
+  assert.equal(await status(), "waiting");
+  const held = hang(stuck);
+  assert.equal(await status(), "completed", "waited for, then left out: only what the database says is known");
+  await until(() => held.open.length === 4); // The scan's three questions, and the one left open.
+  for (let i = 0; i < 5; i++) assert.equal(await status(), "completed");
+  assert.deepEqual(await h.adapter.execute({ kind: "settle", itemId: there }, "settle"), { ok: true });
+  assert.deepEqual(await h.adapter.execute(follow(here, "Carry on"), "here"), { ok: true });
+  assert.equal(good.writes().length, 1);
+  assert.equal(held.open.length, 4, "nothing more is asked of it, or waited for");
+  // Back: its question is told of at once, with nothing listed.
+  const urgent: string[] = [];
+  h.adapter.watch((ids, now) => { if (now) urgent.push(...ids); });
+  held.resume();
+  await until(() => urgent.includes(there));
+  assert.equal(await status(), "waiting");
+  assert.deepEqual(await h.adapter.execute(follow(there, "Beta"), "answer"), { ok: true });
+  assert.deepEqual(stuck.writes().map((w) => [w.path, w.body]), [["/question/que_1/reply", { answers: [["Beta"]] }]]);
+});
+
+test("a send or a stop always asks the silent OpenCode that has the session, by its folder or as one it ran, and never goes past it", async (t) => {
+  const h = harness(t), other = join(h.root, "other"), third = join(h.root, "third");
+  for (const d of [other, third]) mkdirSync(join(d, ".git"), { recursive: true });
+  const mine = h.db.finished(other, "One", "Done.", { title: "Mine" }), ran = h.db.finished(third, "Two", "Done.", { title: "Ran" });
+  const stuck = await h.tui(other, 1, { announce: { sessions: { [ran]: Date.now() } } });
+  let held = hang(stuck);
+  await h.adapter.start();
+  for (const [id, act] of [[mine, follow(mine, "Go on")], [ran, follow(ran, "Go on")], [ran, { kind: "stop", itemId: ran }]] as [string, Action][]) {
+    // It answers again, but the question left open to it is lost: only being asked again finds it.
+    held.resume(true);
+    if (act.kind === "stop") stuck.state.status = { [id]: { type: "busy" } };
+    assert.deepEqual(await h.adapter.execute(act, `${act.kind}-${id}`), { ok: true });
+    assert.equal(stuck.writes().at(-1)!.path, `/session/${id}/${act.kind === "stop" ? "abort" : "prompt_async"}`);
+    held = hang(stuck);
+    await h.adapter.list();
+  }
+  // Still silent: asked and waited for before each one, with today's answer.
+  await until(() => held.open.length === 4);
+  assert.match((await h.adapter.check({ kind: "stop", itemId: ran })) ?? "", /isn't running/);
+  assert.equal(held.open.length, 7);
+  assert.equal(h.serve.log().length, 0, "10 & 2's own server was never started for them");
+});
+
+test("two sends at once each wait for the silent OpenCode that has their own session", async (t) => {
+  const h = harness(t), dirs = ["one", "two"].map((n) => join(h.root, n));
+  const ids = dirs.map((d) => { mkdirSync(join(d, ".git"), { recursive: true }); return h.db.finished(d, "Go", "Done.", { title: d }); });
+  const fakes = [await h.tui(dirs[0], 0), await h.tui(dirs[1], 1)], held = fakes.map(hang);
+  await h.adapter.start();
+  for (const f of held) f.resume(true);
+  assert.deepEqual(await Promise.all(ids.map((id, i) => h.adapter.execute(follow(id, "Go on"), `k${i}`))), [{ ok: true }, { ok: true }]);
+  assert.deepEqual(fakes.map((f) => f.writes().length), [1, 1]);
+});
+
+test("closing never waits for a silent OpenCode, and leaves no question open to it", async (t) => {
+  const h = harness(t);
+  h.db.finished(h.cwd);
+  const held = hang(await h.tui());
+  await h.adapter.start();
+  await until(() => held.open.length === 4);
+  const last = held.open.at(-1)![1];
+  assert.equal(last.destroyed, false);
+  await h.adapter.close();
+  await until(() => last.destroyed);
+});
+
+test("an OpenCode suspended, resumed, suspended again and killed shows as it did each time, then and once its pid is another program's", { skip: WINDOWS && "no signals to suspend it with", timeout: 60_000 }, async (t) => {
+  const h = harness(t), other = join(h.root, "other"), port = await freePort(), config = join(h.root, "tui.json"), log = join(h.root, "tui.log");
+  mkdirSync(join(other, ".git"), { recursive: true });
+  const there = h.db.finished(other);
+  writeFileSync(config, JSON.stringify({ db: h.db.path, log, status: { [there]: { type: "busy" } } })); writeFileSync(log, "");
+  const [bin, ...args] = nodeCommand(FAKE_OPENCODE);
+  const tui = spawn(bin!, [...args, "serve", "--port", String(port)], { env: { ...process.env, FAKE_OPENCODE: config }, stdio: ["ignore", "pipe", "inherit"] });
+  t.after(() => { tui.kill("SIGKILL"); });
+  await new Promise((r) => tui.stdout!.once("data", r));
+  writeFileSync(join(h.live, `${tui.pid}-0.json`), JSON.stringify({ v: 1, pid: tui.pid, kind: "tui", url: `http://127.0.0.1:${port}`, auth: "Bearer x", directory: other, startedAt: Date.now(), sessions: {} }));
+  const status = async () => (await h.adapter.list())[0]!.status;
+  await h.adapter.start();
+  for (let round = 0; round < 2; round++) {
+    assert.equal(await status(), "running");
+    tui.kill("SIGSTOP");
+    for (let i = 0; i < 3; i++) assert.equal(await status(), "completed");
+    tui.kill("SIGCONT");
+    await until(async () => await status() === "running");
+  }
+  tui.kill("SIGSTOP");
+  assert.equal(await status(), "completed");
+  tui.kill("SIGKILL");
+  await new Promise((r) => tui.once("exit", r));
+  assert.equal(await status(), "completed");
+  // Its pid is another program's now, and nothing listens where it said.
+  writeFileSync(join(h.live, `${tui.pid}-0.json`), JSON.stringify({ v: 1, pid: process.pid, kind: "tui", url: `http://127.0.0.1:${port}`, auth: "Bearer x", directory: other, startedAt: Date.now(), sessions: {} }));
+  assert.equal(await status(), "completed");
+  assert.equal(await h.adapter.check(follow(there, "x")), null);
+});
+
+test("a terminal on a port that answers nothing is asked for its health once, and is refused as unreachable until it answers", { skip: WINDOWS && "no ps there" }, async (t) => {
+  const h = harness(t), bin = join(h.root, "bin"), other = join(h.root, "other");
+  mkdirSync(bin); mkdirSync(other);
+  const mine = h.db.finished(h.cwd);
+  const fake = fakeOpenCode(h.db.path), port = await fake.listen(0), held = hang(fake), path = process.env.PATH;
+  // A `ps` that knows only this one: what else runs on this computer is never looked at.
+  writeFileSync(join(bin, "ps"), `#!/bin/sh\necho "${process.ppid} opencode ${h.cwd} --port ${port}"\n`); chmodSync(join(bin, "ps"), 0o755);
+  process.env.PATH = `${bin}:${path}`;
+  const adapter = new OpenCodeAdapter({ ...h.options, scanProcesses: true });
+  t.after(async () => { process.env.PATH = path; await adapter.close(); await fake.close(); });
+  await adapter.start();
+  for (let i = 0; i < 5; i++) assert.equal((await adapter.list()).length, 1);
+  assert.deepEqual(held.open.map(([req]) => req.url), ["/global/health", "/global/health"], "once, and the question left open");
+  assert.match((await adapter.check(follow(mine, "x"))) ?? "", /can't reach/);
+  held.resume();
+  await until(() => !adapter.refusals()[mine]);
+  assert.deepEqual(await adapter.execute(follow(mine, "Go on"), "k"), { ok: true });
+  assert.equal(fake.writes().length, 1);
 });
 
 test("OpenCode 2 starts and interrupts Driver's own turn, leaving other sessions alone", async (t) => {
