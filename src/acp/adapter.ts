@@ -16,7 +16,7 @@ import { talk, type Question } from "../pi/bridge.ts";
 import { answersFor } from "../claude/adapter.ts";
 import type { ThreadDocContext } from "../documents.ts";
 import { addWorktree, firstAsk, folderOf, gitRoot, isThere, lastActive, seenFolders, whenEnded, type Held } from "../work.ts";
-import { Store } from "../claude/store.ts";
+import { isOverlay, Store } from "../claude/store.ts";
 import { pidListing, pidState, procStart, runsAsked } from "../claude/registry.ts";
 import { Waits, type Lister, type Proof, type Rests } from "../listing.ts";
 import { ended } from "../command.ts";
@@ -60,6 +60,11 @@ export interface Source {
   dirs(): string[];
   /** Sessions changed since `sinceMs`, and those in `also` whenever they changed: every one read again, but for `which`. */
   sessions(sinceMs: number, also: Set<string>, which?: Which): Found[];
+  /**
+   * One session `sessions` gave before, as it would give it now, without a look at the others: the same `Found` when its files
+   * are as they were. Null when it wouldn't be given, or only a look at them all can tell.
+   */
+  again(f: Found, sinceMs: number, also: Set<string>): Found | null;
   /** One session, wherever it is (new work's, once the agent has named it). */
   find(id: string, purpose?: "setup"): Found | null;
   /** Which of these are open in the agent itself now (a terminal, an editor), apart from Driver's own runs (`own` pids). */
@@ -218,9 +223,9 @@ export class AcpAdapter implements Adapter {
     if (this.closed) return undefined;
     const { listing } = this.source, pids = pidListing();
     if (!listing && !pids) return undefined;
-    const runs = this.store.runs(), asked = pids ? runsAsked(runs) : [];
+    const runs = this.store.runs(), asked = pids ? runsAsked(runs) : [], seen = seenFolders(this.opts.policy);
     const waits = [asked.length ? pids!.ready(asked) : undefined,
-      listing?.ready(() => this.sessions(this.cutoff(), new Set(runs.filter((r) => r.pid).map((r) => r.sessionId)), true).some((f) => this.source.asks!(f)))].filter((w) => !!w);
+      listing?.ready(() => this.sessions(this.cutoff(), new Set(runs.filter((r) => r.pid).map((r) => r.sessionId)), true).some((f) => f.started && seen(f.cwd) && this.source.asks!(f)))].filter((w) => !!w);
     return waits.length ? Promise.all(waits) : undefined;
   }
   /**
@@ -274,23 +279,60 @@ export class AcpAdapter implements Adapter {
   /**
    * `look`, for reads and file events: the same scan, but a session whose files haven't changed isn't read again, nor its
    * row made again while all else it's made from is as it was. A computer can keep thousands, and a running one writes
-   * many times a second. Checks and actions, and the rescan every 30 s, read everything.
+   * many times a second. What sends, stops or starts anything, and the rescan every 30 s, read everything.
    */
-  private cutoff() { return this.now() - (this.opts.days ?? 14) * 86_400_000; }
-  private sessions(cutoff: number, running: Set<string>, look: boolean, seen = seenFolders(this.opts.policy)): Found[] {
-    const { only } = this.opts;
-    return this.source.sessions(cutoff, running, only ? { only } : { look }).filter((f) => f.started && seen(f.cwd));
-  }
   private scan(look = false): void {
     if (this.closed) return;
     this.scannedAt = Date.now();
-    const policy = this.opts.policy, agent = this.source.agent;
-    const runs = this.store.runs();
+    const running = this.running(), cutoff = this.cutoff(), seen = seenFolders(this.opts.policy);
+    const records = this.store.version(), prior = this.rows;
+    const next = this.rowsOf(this.sessions(cutoff, new Set(running.keys()), look), running, cutoff, seen, look && records === this.records);
+    this.rows = next; this.records = records; this.holders = new Set(this.source.holders);
+    this.refreshPlaces(seen);
+    if (!this.closing) this.watchPaths(new Set(this.source.dirs()));
+    this.announce([...next].filter(([id, row]) => prior.get(id) !== row), [...this.keys.keys()].filter((id) => !next.has(id)));
+  }
+  private cutoff() { return this.now() - (this.opts.days ?? 14) * 86_400_000; }
+  private sessions(cutoff: number, running: Set<string>, look: boolean): Found[] {
+    const { only } = this.opts; return this.source.sessions(cutoff, running, only ? { only } : { look });
+  }
+  /** Driver's runs still going, by session, once those that have ended are dropped. */
+  private running(): Map<string, number> {
     // A run that ended while the connector wasn't watching (it restarted meanwhile) ended by now, near enough.
-    for (const run of runs) if (run.pid && pidState(run.pid, run.procStart) === "dead") { this.ran(run.sessionId, this.now()); this.store.ended(run.sessionId, run.pid); }
-    const running = new Map(this.store.runs().filter((r) => r.pid).map((r) => [r.sessionId, r.pid!]));
-    const cutoff = this.cutoff(), records = this.store.version(), seen = seenFolders(policy), prior = this.rows, kept = look && records === this.records ? prior : null;
-    const found = this.sessions(cutoff, new Set(running.keys()), look, seen);
+    for (const run of this.store.runs()) if (run.pid && pidState(run.pid, run.procStart) === "dead") { this.ran(run.sessionId, this.now()); this.store.ended(run.sessionId, run.pid); }
+    return new Map(this.store.runs().filter((r) => r.pid).map((r) => [r.sessionId, r.pid!]));
+  }
+  /**
+   * Before an action that sends nothing (`isOverlay`): what a full scan would say of its session, from a look at that one,
+   * or at everything when it isn't listed or that can't tell. The others are looked at once after, however many actions
+   * come in a row.
+   */
+  private lookAt(id: string) {
+    let told = false;
+    try { told = this.one(id); } catch { /* The look at everything says what still fails. */ }
+    if (!told) this.scan(true);
+    this.schedule();
+  }
+  /** Looks at one listed session alone, and makes its row again if anything it's made from has changed; false when it can't. */
+  private one(id: string): boolean {
+    const was = this.rows.get(id), running = this.running();
+    if (!was || this.store.version() !== this.records) return false;
+    const cutoff = this.cutoff(), f = this.source.again(was.found, cutoff, new Set(running.keys()));
+    const row = f && this.rowsOf([f], running, cutoff, seenFolders(this.opts.policy), true).get(id);
+    if (!row) return false;
+    this.rows.set(id, row); this.heldToo(); this.announce([[id, row]]);
+    return true;
+  }
+  /** Just after such an action was written: its session's row and notice, as a full scan would have them. */
+  private written(id: string) {
+    const seen = seenFolders(this.opts.policy), row = this.rowsOf([this.rows.get(id)!.found], this.running(), this.cutoff(), seen, false).get(id);
+    if (row) this.rows.set(id, row); else { this.rows.delete(id); this.refreshPlaces(seen); }
+    this.heldToo();
+    this.announce(row ? [[id, row]] : [], row ? [] : [id]);
+  }
+  /** The rows of these sessions, of those that are listed. `keep`: one is kept while all it's made from is as it was. */
+  private rowsOf(sessions: Found[], running: Map<string, number>, cutoff: number, seen: ReturnType<typeof seenFolders>, keep: boolean): Map<string, Row> {
+    const policy = this.opts.policy, agent = this.source.agent, found = sessions.filter((f) => f.started && seen(f.cwd));
     const open = this.source.open(found, new Set(running.values()));
     const lives = this.source.live?.() ?? new Map<string, Reach>();
     const next = new Map<string, Row>();
@@ -302,7 +344,7 @@ export class AcpAdapter implements Adapter {
       const live = running.has(f.id) ? null : lives.get(f.id) ?? null;
       const elsewhere = !running.has(f.id) && !(ranAt !== null && f.mtimeMs <= ranAt + 3000);
       const p = f.projection, isOpen = !!live || (open.has(f.id) && elsewhere), unsure = !isOpen && elsewhere && !!this.source.unsure?.has(f.id);
-      const was = kept?.get(f.id);
+      const was = keep ? this.rows.get(f.id) : undefined;
       if (was?.found === f && !was.live && !live && was.open === isOpen && was.unsure === unsure && was.item.group === seen(f.cwd)!.group
         && !(was.item.snoozedUntil && Date.parse(was.item.snoozedUntil) <= this.now()) && Date.parse(was.item.updatedAt) >= cutoff) { next.set(f.id, was); continue; }
       const overlay = this.store.overlay(f.id);
@@ -327,25 +369,28 @@ export class AcpAdapter implements Adapter {
       };
       next.set(f.id, { found: f, open: isOpen, unsure, live, item });
     }
-    this.rows = next; this.records = records;
-    const roots = new Set([...next.values()].flatMap((row) => seen(row.found.cwd)?.root ?? []));
+    return next;
+  }
+  private refreshPlaces(seen: ReturnType<typeof seenFolders>) {
+    const roots = new Set([...this.rows.values()].flatMap((row) => seen(row.found.cwd)?.root ?? []));
     this.roots.clear();
     // A visible subfolder must not grant a launch into its hidden repository parent.
     for (const root of roots) if (seen(root)) this.roots.set(hash(root).slice(0, 12), root);
-    for (const root of registeredPlaces(policy)) {
+    for (const root of registeredPlaces(this.opts.policy)) {
       const id = hash(root).slice(0, 12);
       if (!this.roots.has(id)) this.roots.set(id, root);
     }
+  }
+  /** Tells the listeners which of these rows changed in a way they show, and which sessions are `gone`. */
+  private announce(rows: [string, Row][], gone: string[] = []) {
     const changed: string[] = []; let urgent = false;
-    for (const [id, row] of next) {
-      if (prior.get(id) === row) continue;
+    for (const [id, row] of rows) {
       const w = row.item, reply = row.found.projection.replies[0];
       const key = JSON.stringify([w.status, w.title, w.settled, w.snoozedUntil, w.questionId, w.lastRunAt, row.open, row.unsure, reply?.messageId, reply?.text]);
       if (this.keys.get(id) !== key) { changed.push(id); urgent ||= w.pendingQuestion && this.questions.get(id) !== w.questionId; }
       this.keys.set(id, key); this.questions.set(id, w.questionId ?? null);
     }
-    for (const id of this.keys.keys()) if (!next.has(id)) { changed.push(id); this.keys.delete(id); this.questions.delete(id); }
-    if (!this.closing) this.watchPaths(new Set(this.source.dirs()));
+    for (const id of gone) { changed.push(id); this.keys.delete(id); this.questions.delete(id); }
     this.watchHeld();
     if (changed.length) for (const listener of this.listeners) listener(changed, urgent);
   }
@@ -411,9 +456,13 @@ export class AcpAdapter implements Adapter {
     this.listeners.add(onChange); this.watchHeld();
     return () => { this.listeners.delete(onChange); this.watchHeld(); };
   }
+  /** What has a session open (`Source.holders`), as the last look at everything found it and any at one session since. */
+  private holders = new Set<number>();
+  /** After a look at one session, whose holders are all that `open` just found. */
+  private heldToo() { for (const pid of this.source.holders ?? []) this.holders.add(pid); }
   /** The same as Claude's, for what has a session open and for Driver's own runs. */
   private watchHeld() {
-    whenEnded(this.schedule, this.closing || !this.listeners.size ? [] : [...[...this.source.holders ?? []].map((pid): Held => [pid, null]),
+    whenEnded(this.schedule, this.closing || !this.listeners.size ? [] : [...[...this.holders].map((pid): Held => [pid, null]),
       ...[...this.rows.values()].flatMap((r): Held[] => r.live ? [[r.live.pid, null]] : []),
       ...this.store.runs().flatMap((r): Held[] => r.pid ? [[r.pid, r.procStart]] : [])]);
   }
@@ -422,9 +471,12 @@ export class AcpAdapter implements Adapter {
   private preflight(action: Action, proof: Proof | null = null): string | null {
     const name = this.source.name, agent = this.source.agent;
     if (this.closed || this.closing || !this.loaded) return `${name} sessions aren't loaded right now.`;
-    // A terminal opened a moment ago counts: words sent to its session would split it. /proc takes milliseconds to read.
-    if (process.platform === "linux" && (action.kind === "follow_up" || action.kind === "stop" || action.kind === "start_work")) readAnew();
-    this.scan();
+    if (isOverlay(action)) this.lookAt(action.itemId);
+    else {
+      // A terminal opened a moment ago counts: words sent to its session would split it. /proc takes milliseconds to read.
+      if (process.platform === "linux") readAnew();
+      this.scan();
+    }
     const policy = this.opts.policy;
     if (!policy[agent]) return `${name} sessions are disabled on this machine.`;
     if (!allows(policy, action.kind, agent)) return "This machine's local policy doesn't allow that action.";
@@ -494,10 +546,10 @@ export class AcpAdapter implements Adapter {
     if (reserved) return reserved;
     const changed = this.preflight(action, proof);
     if (changed) return { ok: false, error: changed };
-    if (action.kind !== "follow_up" && action.kind !== "start_work" && action.kind !== "stop") {
-      const receipt = this.store.completeOverlay(key, digest, action.itemId, action.kind, new Date(this.now()).toISOString(), action.kind === "snooze" ? action.until : undefined);
+    if (isOverlay(action)) {
+      const { receipt, version } = this.store.overlaid(this.records, key, digest, action, this.now());
       if (!receipt) return this.execute(action, key);
-      this.scan(); return receipt;
+      this.records = version; this.written(action.itemId); return receipt;
     }
     if (action.kind === "stop") return this.tracked(this.stopSession(action.itemId, key, digest));
     if (action.kind === "follow_up") {

@@ -67,14 +67,16 @@ export class AntigravitySource implements Source {
   private rows(fresh = false): Row[] {
     const path = join(this.dir, "conversation_summaries.db");
     if (!existsSync(path)) return this.known = [];
-    let db: DatabaseSync | undefined;
+    try { return this.known = this.query(path); } catch (e) { if (fresh) throw e; return this.known; }
+  }
+  private query(path: string, id?: string): Row[] {
+    const db = new DatabaseSync(path, { readOnly: true });
     try {
-      db = new DatabaseSync(path, { readOnly: true });
       db.exec("PRAGMA busy_timeout = 200");
       const sql = `SELECT conversation_id id, title, workspace_uris folders, last_modified_time changed, status, step_count steps,
         parent_conversation_id parent FROM conversation_summaries`;
-      return this.known = db.prepare(sql).all() as Row[];
-    } catch (e) { if (fresh) throw e; return this.known; } finally { db?.close(); }
+      return (id === undefined ? db.prepare(sql).all() : db.prepare(`${sql} WHERE conversation_id = ?`).all(id)) as Row[];
+    } finally { db.close(); }
   }
   /** Whether the newest step waits on the user; asked only while something has the conversation open. */
   private waiting(id: string): boolean {
@@ -103,17 +105,31 @@ export class AntigravitySource implements Source {
     const rows = this.rows(), out: Found[] = [];
     for (const row of rows) {
       if (only && row.id !== only) continue;
-      const held = uuid.test(row.id) && this.wal(row.id);
-      if (time(row.changed) < sinceMs && !also.has(row.id) && !held) continue;
-      const said = JSON.stringify(row), stamp = stampOf(statOf(join(this.logs(row.id), "transcript.jsonl"))), was = this.last.get(row.id);
-      // While it's open, what it waits on is in its own database, which is asked each time; and once more when it closes.
-      const same = look && !held && was?.row === said && !was.found?.question && unchanged(was.stamp, stamp), found = same ? was!.found : this.read(row);
-      if (!same && !only) { if (this.readers.get(row.id)?.whole) this.last.set(row.id, { row: said, stamp, found }); else this.last.delete(row.id); }
+      const found = this.one(row, sinceMs, also, !!look, !only);
       if (found) out.push(found);
     }
     const known = new Set(rows.map((r) => r.id));
     for (const kept of [this.readers, this.last]) for (const id of kept.keys()) if (!known.has(id)) kept.delete(id);
     return out;
+  }
+  // Each conversation has a row and a transcript of its own, whatever the others do.
+  again(f: Found, sinceMs: number, also: Set<string>): Found | null {
+    const path = join(this.dir, "conversation_summaries.db");
+    if (!existsSync(path)) return null;
+    let row: Row | undefined;
+    try { [row] = this.query(path, f.id); } catch { row = this.known.find((r) => r.id === f.id); }
+    return row ? this.one(row, sinceMs, also, true, true) : null;
+  }
+  /** A conversation, if it's to be listed. `keep`: what it gave is remembered, for a `look`. */
+  private one(row: Row, sinceMs: number, also: Set<string>, look: boolean, keep: boolean): Found | null {
+    const held = uuid.test(row.id) && this.wal(row.id);
+    if (time(row.changed) < sinceMs && !also.has(row.id) && !held) return null;
+    const said = JSON.stringify(row), stamp = stampOf(statOf(join(this.logs(row.id), "transcript.jsonl"))), was = this.last.get(row.id);
+    // While it's open, what it waits on is in its own database, which is asked each time; and once more when it closes.
+    if (look && !held && was?.row === said && !was.found?.question && unchanged(was.stamp, stamp)) return was.found;
+    const found = this.read(row);
+    if (keep) { if (this.readers.get(row.id)?.whole) this.last.set(row.id, { row: said, stamp, found }); else this.last.delete(row.id); }
+    return found;
   }
   find(id: string, purpose?: "setup"): Found | null {
     const row = uuid.test(id) ? this.rows(purpose === "setup").find((r) => r.id === id) : undefined;

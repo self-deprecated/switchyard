@@ -69,26 +69,33 @@ export class CopilotSource implements Source {
     const out: Found[] = [];
     // Added up by hand: with thousands of sessions, `join` takes as long as looking at them.
     const state = this.state + sep;
-    for (const id of ids) {
-      const dir = state + id, folder = statOf(dir), events = statOf(`${dir}${sep}events.jsonl`);
-      // Open now, or written lately (its events, or its lock).
-      let recent = also.has(id) || (!!folder && !!events && Math.max(folder.mtimeMs, events.mtimeMs) >= sinceMs);
-      // A lock made or removed changes its folder.
-      if (!recent && !this.readers.has(id)) {
-        const stamp = stampOf(folder);
-        if (look && unchanged(this.unlocked.get(id), stamp)) continue;
-        try { recent = readdirSync(dir).some((f) => /^inuse\.\d+\.lock$/.test(f)); } catch { continue; }
-        if (!recent && !only) this.unlocked.set(id, stamp);
-      }
-      if (!recent) continue;
-      const stamp = stampOf(folder, events, statOf(`${dir}${sep}workspace.yaml`)), was = this.last.get(id), same = look && unchanged(was?.stamp, stamp), found = same ? was!.found : this.read(id);
-      if (!same && !only) { if (this.readers.get(id)!.whole) this.last.set(id, { stamp, found }); else this.last.delete(id); }
-      if (found) out.push(found);
-    }
+    for (const id of ids) { const found = this.one(id, state + id, sinceMs, also, !!look, !only); if (found) out.push(found); }
     if (only) return out;
     const there = new Set(ids);
     for (const kept of [this.readers, this.last, this.unlocked]) for (const id of kept.keys()) if (!there.has(id)) kept.delete(id);
     return out;
+  }
+  // Each session has a folder of its own, whatever the others do.
+  again(f: Found, sinceMs: number, also: Set<string>): Found | null { return this.one(f.id, join(this.state, f.id), sinceMs, also, true, true); }
+  /** The session in `dir`, if it's to be listed. `keep`: what it gave is remembered, for a `look`. */
+  private one(id: string, dir: string, sinceMs: number, also: Set<string>, look: boolean, keep: boolean): Found | null {
+    const folder = statOf(dir), events = statOf(`${dir}${sep}events.jsonl`);
+    if (!folder) return null;
+    // Open now, or written lately (its events, or its lock).
+    let recent = also.has(id) || (!!events && Math.max(folder.mtimeMs, events.mtimeMs) >= sinceMs);
+    // A lock made or removed changes its folder. One held for longer than that still lists it, read before or not.
+    if (!recent) {
+      const stamp = stampOf(folder);
+      if (look && unchanged(this.unlocked.get(id), stamp)) return null;
+      try { recent = readdirSync(dir).some((f) => /^inuse\.\d+\.lock$/.test(f)); } catch { return null; }
+      if (!recent && keep) this.unlocked.set(id, stamp);
+    }
+    if (!recent) return null;
+    const stamp = stampOf(folder, events, statOf(`${dir}${sep}workspace.yaml`)), was = this.last.get(id);
+    if (look && unchanged(was?.stamp, stamp)) return was!.found;
+    const found = this.read(id);
+    if (keep) { if (this.readers.get(id)!.whole) this.last.set(id, { stamp, found }); else this.last.delete(id); }
+    return found;
   }
   find(id: string, purpose?: "setup"): Found | null { return uuid.test(id) ? this.read(id, purpose) : null; }
 
