@@ -4,11 +4,13 @@
 //             {_tag:"Interrupt", requestId} · {_tag:"Ping"}
 //   T3 → us:  {_tag:"Exit", requestId, exit:{_tag:"Success", value} | {_tag:"Failure", cause}}
 //             {_tag:"Chunk", requestId, values:[…]} · {_tag:"Pong"} · {_tag:"Ping"}
+import type { Socket } from "node:net";
 import { WebSocket } from "ws";
 
 /** The orchestration protocol this client speaks; T3 refuses the upgrade (426) on a mismatch. */
 export const ORCHESTRATION_PROTOCOL = 2;
 
+/** T3 answered with a failure. `tag`: T3's own, or "Unauthorized" (no such session) or "Unavailable" (a 5xx: it isn't ready). */
 export class RpcError extends Error {
   readonly tag: string | null;
   constructor(message: string, tag: string | null) {
@@ -41,16 +43,19 @@ export function describeFailure(cause: unknown): { message: string; tag: string 
 
 export class RpcClient {
   private readonly ws: WebSocket;
+  private readonly socket: Socket;
   private nextId = 0;
   private readonly pending = new Map<number, Pending>();
   private readonly streams = new Map<number, StreamHandler>();
   private readonly ping: NodeJS.Timeout;
   private lastFrameAt = Date.now();
+  private lastReceived = 0;
   private closedError: Error | null = null;
   private readonly closeListeners: ((e: Error) => void)[] = [];
 
-  private constructor(ws: WebSocket, signal?: AbortSignal) {
+  private constructor(ws: WebSocket, socket: Socket, signal?: AbortSignal) {
     this.ws = ws;
+    this.socket = socket;
     // Terminated, not closed: a T3 that stopped answering wouldn't answer the close either, and ws waits 30 s for it.
     signal?.addEventListener("abort", () => {
       this.fail(signal.reason);
@@ -59,8 +64,11 @@ export class RpcClient {
     ws.on("message", (data) => this.onFrame(String(data)));
     ws.on("close", (code) => this.fail(new Error(`T3 socket closed (${code})`)));
     ws.on("error", (err) => this.fail(err));
-    // T3 answers pings; a socket that stays silent for 35 s is dead even if TCP hasn't noticed.
+    // T3 answers pings; a socket that stays silent for 35 s is dead even if TCP hasn't noticed. One still bringing a long
+    // message isn't silent: on a slow link 5000 threads take longer than that, and the answer to a ping waits behind them.
     this.ping = setInterval(() => {
+      if (this.received !== this.lastReceived) this.lastFrameAt = Date.now();
+      this.lastReceived = this.received;
       if (Date.now() - this.lastFrameAt > 35_000) {
         this.fail(new Error("T3 stopped responding"));
         this.ws.terminate();
@@ -77,18 +85,23 @@ export class RpcClient {
       headers: { authorization: `Bearer ${bearer}` },
       signal,
     });
-    if (!res.ok) throw new RpcError(`T3 refused a socket ticket (HTTP ${res.status})`, res.status === 401 ? "Unauthorized" : null);
+    if (!res.ok) throw new RpcError(`T3 refused a socket ticket (HTTP ${res.status})`, res.status === 401 ? "Unauthorized" : res.status >= 500 ? "Unavailable" : null);
     const { ticket } = (await res.json()) as { ticket: string };
     const url = new URL("/ws", baseUrl.replace(/^http/, "ws"));
     url.searchParams.set("wsTicket", ticket);
     url.searchParams.set("orchestrationProtocol", String(ORCHESTRATION_PROTOCOL));
     const ws = new WebSocket(url, { handshakeTimeout: 10_000, maxPayload: 64 << 20, signal });
-    await new Promise<void>((resolve, reject) => {
-      ws.once("open", () => resolve());
-      ws.once("unexpected-response", (_req, r) => reject(new RpcError(`T3 refused the socket (HTTP ${r.statusCode})`, null)));
+    const socket = await new Promise<Socket>((resolve, reject) => {
+      ws.once("upgrade", (r) => ws.once("open", () => resolve(r.socket)));
+      ws.once("unexpected-response", (_req, r) => reject(new RpcError(`T3 refused the socket (HTTP ${r.statusCode})`, r.statusCode! >= 500 ? "Unavailable" : null)));
       ws.once("error", reject);
     });
-    return new RpcClient(ws, signal);
+    return new RpcClient(ws, socket, signal);
+  }
+
+  /** Bytes T3 has sent on this socket so far, those of a message still arriving too. */
+  get received(): number {
+    return this.socket.bytesRead;
   }
 
   onClose(listener: (e: Error) => void) {
