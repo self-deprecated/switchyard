@@ -12,14 +12,14 @@ import type { ChildProcess } from "node:child_process";
 import type { Action, Adapter, CodingModel, FirstAsk, PastReply, Place, Receipt, Report, WorkItem } from "../contract.ts";
 import { allows, ceilingFor, ceilingRefusal, registeredPlaces, steers, visible, withinCeiling } from "../policy.ts";
 import type { Policy, RuntimeMode } from "../policy.ts";
-import { Store } from "../claude/store.ts";
+import { isOverlay, Store } from "../claude/store.ts";
 import { pidState, procStart, sessionId } from "../claude/registry.ts";
 import { spawnCommand } from "../command.ts";
 import type { ThreadDocContext } from "../documents.ts";
 import { addWorktree, firstAsk, folderOf, gitRoot, group, lastActive, seenFolders, type Stamp } from "../work.ts";
 import { CursorChat, PROMPT_CHARS } from "./chat.ts";
 import { bucketOf, cursorConfigDir, cursorDataDir } from "./paths.ts";
-import { openChats } from "./open.ts";
+import { chatOpen, openChats } from "./open.ts";
 import { chatSettings, createChat, listModels, runArgs } from "./cli.ts";
 import { CursorEditor, cursorHookStatus, type EditorChat } from "./editor.ts";
 
@@ -149,19 +149,18 @@ export class CursorAdapter implements Adapter {
   /**
    * `look`, for reads and file events: the same scan, but a chat whose files haven't changed isn't read again, nor its row
    * made again while all else it's made from is as it was. A computer can keep thousands, and a running one writes many
-   * times a second. Checks and actions, and the rescan every 30 s, read everything.
+   * times a second. What sends, stops or starts anything, and the rescan every 30 s, read everything.
    */
   private scan(look = false): void {
     if (this.closed) return;
     this.scannedAt = Date.now();
-    const policy = this.opts.policy;
-    for (const run of this.store.runs()) if (run.pid && pidState(run.pid, run.procStart) === "dead") this.store.ended(run.sessionId, run.pid);
+    const policy = this.opts.policy; this.dropEnded();
     const runs = new Set(this.store.runs().map((r) => r.sessionId)), records = this.store.version(), folders = seenFolders(policy);
     // A one-shot call (`only`) never looks twice: it reads its one chat whenever it's asked.
     const { only } = this.opts, prior = this.rows; look &&= !only;
     const kept = look && records === this.records ? prior : null;
     const open = this.opts.openChats?.(this.chatsDir) ?? openChats(this.chatsDir, undefined, only);
-    const cutoff = this.now() - (this.opts.days ?? 14) * 86_400_000;
+    const cutoff = this.cutoff();
     const wanted = new Set<string>([this.configDir, this.chatsDir]);
     const seen = new Set<string>();
     let buckets: string[] = [];
@@ -185,31 +184,9 @@ export class CursorAdapter implements Adapter {
     for (const id of this.chats.keys()) if (!seen.has(id)) this.chats.delete(id);
     const next = new Map<string, Row>();
     for (const [id, chat] of this.chats) {
-      const m = chat.meta, cwd = m?.cwd;
-      // A subagent's chat belongs to its parent's turn; one with nothing said yet isn't work.
-      if (!policy.cursor || !m || m.isSubagent || !cwd || !folders(cwd)) continue;
-      const was = kept?.get(id);
-      if (was?.chat && was.chat === chat && was.seen === chat.seen && chat.seen && !runs.has(id) && was.open === open.has(id) && was.item.group === folders(cwd)!.group
-        && !(was.item.snoozedUntil && Date.parse(was.item.snoozedUntil) <= this.now()) && Date.parse(was.item.updatedAt) >= cutoff) { next.set(id, was); wanted.add(chat.dir); continue; }
-      // The chat is filed under its folder's hash: one filed elsewhere isn't where its meta says.
-      if (basename(join(chat.dir, "..")) !== bucketOf(cwd)) continue;
-      const overlay = this.store.overlay(id);
-      if (overlay.archived) continue;
-      const run = this.store.run(id), held = open.has(id), p = chat.projection;
-      if (!m.hasConversation && !run && !held) continue;
-      const updatedAt = new Date(m.updatedAtMs ?? m.createdAtMs).toISOString();
-      if (!held && !run && Date.parse(updatedAt) < cutoff) continue;
-      const lastRunAt = p.status === "completed" || p.status === "failed" || p.status === "cancelled" ? p.replies[0]?.at ?? updatedAt : null;
-      const newer = (at: string | null) => !!at && !!lastRunAt && lastRunAt > at;
-      const running = (held || !!run?.pid) && p.open;
-      const title = m.title ?? (chat.first ? shortTitle(chat.first) : null) ?? `a Cursor chat in ${group(cwd)}`;
-      const item: WorkItem = {
-        id, title, group: group(cwd), status: running ? "running" : p.open ? "idle" : p.status,
-        updatedAt, settled: !!overlay.settledAt && !newer(overlay.settledAt), settledAt: overlay.settledAt,
-        snoozedUntil: overlay.snoozedUntil && Date.parse(overlay.snoozedUntil) > this.now() && !newer(overlay.snoozedAt) ? overlay.snoozedUntil : null,
-        parentId: null, pendingQuestion: false, questionId: null, lastRunAt, wroteAt: p.prompt ? updatedAt : null, createdAt: new Date(m.createdAtMs).toISOString(),
-      };
-      next.set(id, { chat, seen: chat.seen, cwd, open: held && !run, item });
+      const row = this.rowOf(chat, open.has(id), runs.has(id), cutoff, folders, kept?.get(id));
+      if (!row) continue;
+      next.set(id, row);
       // Its folder: Cursor rewrites meta.json there as the chat changes, and its WAL comes and goes as it's opened.
       wanted.add(chat.dir);
     }
@@ -219,23 +196,96 @@ export class CursorAdapter implements Adapter {
     }
     for (const dir of this.editor.dirs()) if (existsSync(dir)) wanted.add(dir);
     this.rows = next; this.records = records;
-    const roots = new Set([...next.values()].flatMap((row) => folders(row.cwd)?.root ?? []));
+    this.refreshPlaces(folders);
+    if (!this.closing) this.watchPaths(wanted);
+    this.announce([...next].filter(([id, row]) => prior.get(id) !== row), [...this.keys.keys()].filter((id) => !next.has(id)));
+  }
+  private cutoff() { return this.now() - (this.opts.days ?? 14) * 86_400_000; }
+  private dropEnded() { for (const run of this.store.runs()) if (run.pid && pidState(run.pid, run.procStart) === "dead") this.store.ended(run.sessionId, run.pid); }
+  /**
+   * Before an action that sends nothing (`isOverlay`): what a full scan would say of its chat, from a look at that one, or
+   * at everything when it isn't listed or that can't tell. The others are looked at once after, however many actions come
+   * in a row.
+   */
+  private lookAt(id: string) {
+    let told = false;
+    try { told = this.one(id); } catch { /* The look at everything says what still fails. */ }
+    if (!told) this.scan(true);
+    this.schedule();
+  }
+  /** Looks at one listed chat alone, and makes its row again if anything it's made from has changed; false when it can't. */
+  private one(id: string): boolean {
+    this.dropEnded();
+    const was = this.rows.get(id), cutoff = this.cutoff();
+    if (!was || !this.opts.policy.cursor || this.store.version() !== this.records) return false;
+    let row: Row | null;
+    if (was.editor) {
+      if (statSync(was.editor.path).mtimeMs < cutoff) return false;
+      was.editor.read(); row = this.editorRow(was.editor);
+    } else {
+      const { chat } = was, held = this.held(chat), ours = !!this.store.run(id);
+      if (statSync(join(chat.dir, "meta.json")).mtimeMs < cutoff && !held && !ours) return false;
+      if (!chat.unchanged()) chat.read(this.dataDir);
+      row = this.rowOf(chat, held, ours, cutoff, seenFolders(this.opts.policy), was);
+    }
+    if (!row) return false;
+    this.rows.set(id, row); this.announce([[id, row]]);
+    return true;
+  }
+  /** Just after such an action was written: its chat's row and notice, as a full scan would have them. */
+  private written(id: string) {
+    const was = this.rows.get(id)!, folders = seenFolders(this.opts.policy);
+    const row = was.editor ? this.editorRow(was.editor) : this.rowOf(was.chat, this.held(was.chat), !!this.store.run(id), this.cutoff(), folders);
+    if (row) this.rows.set(id, row); else { this.rows.delete(id); this.refreshPlaces(folders); }
+    this.announce(row ? [[id, row]] : [], row ? [] : [id]);
+  }
+  private held(chat: CursorChat) { return this.opts.openChats?.(this.chatsDir).has(chat.id) ?? chatOpen(chat.dir); }
+  /** A CLI chat's row, or null for one 10 & 2 doesn't list. `held`: a Cursor has it open; `ours`: 10 & 2 runs it. `was`: the one it had, kept while all it's made from is as it was. */
+  private rowOf(chat: CursorChat, held: boolean, ours: boolean, cutoff: number, folders: ReturnType<typeof seenFolders>, was?: Row): Row | null {
+    const { id, meta: m } = chat, cwd = m?.cwd;
+    // A subagent's chat belongs to its parent's turn; one with nothing said yet isn't work.
+    if (!this.opts.policy.cursor || !m || m.isSubagent || !cwd || !folders(cwd)) return null;
+    if (was?.chat && was.chat === chat && was.seen === chat.seen && chat.seen && !ours && was.open === held && was.item.group === folders(cwd)!.group
+      && !(was.item.snoozedUntil && Date.parse(was.item.snoozedUntil) <= this.now()) && Date.parse(was.item.updatedAt) >= cutoff) return was;
+    // The chat is filed under its folder's hash: one filed elsewhere isn't where its meta says.
+    if (basename(join(chat.dir, "..")) !== bucketOf(cwd)) return null;
+    const overlay = this.store.overlay(id);
+    if (overlay.archived) return null;
+    const run = ours ? this.store.run(id) : undefined, p = chat.projection;
+    if (!m.hasConversation && !run && !held) return null;
+    const updatedAt = new Date(m.updatedAtMs ?? m.createdAtMs).toISOString();
+    if (!held && !run && Date.parse(updatedAt) < cutoff) return null;
+    const lastRunAt = p.status === "completed" || p.status === "failed" || p.status === "cancelled" ? p.replies[0]?.at ?? updatedAt : null;
+    const newer = (at: string | null) => !!at && !!lastRunAt && lastRunAt > at;
+    const running = (held || !!run?.pid) && p.open;
+    const title = m.title ?? (chat.first ? shortTitle(chat.first) : null) ?? `a Cursor chat in ${group(cwd)}`;
+    const item: WorkItem = {
+      id, title, group: group(cwd), status: running ? "running" : p.open ? "idle" : p.status,
+      updatedAt, settled: !!overlay.settledAt && !newer(overlay.settledAt), settledAt: overlay.settledAt,
+      snoozedUntil: overlay.snoozedUntil && Date.parse(overlay.snoozedUntil) > this.now() && !newer(overlay.snoozedAt) ? overlay.snoozedUntil : null,
+      parentId: null, pendingQuestion: false, questionId: null, lastRunAt, wroteAt: p.prompt ? updatedAt : null, createdAt: new Date(m.createdAtMs).toISOString(),
+    };
+    return { chat, seen: chat.seen, cwd, open: held && !run, item };
+  }
+  private refreshPlaces(folders: ReturnType<typeof seenFolders>) {
+    const roots = new Set([...this.rows.values()].flatMap((row) => folders(row.cwd)?.root ?? []));
     this.roots.clear();
     for (const root of roots) if (folders(root)) this.roots.set(hash(root).slice(0, 12), root);
-    for (const root of registeredPlaces(policy)) {
+    for (const root of registeredPlaces(this.opts.policy)) {
       const id = hash(root).slice(0, 12);
       if (!this.roots.has(id)) this.roots.set(id, root);
     }
+  }
+  /** Tells the listeners which of these rows changed in a way they show, and which chats are `gone`. */
+  private announce(rows: [string, Row][], gone: string[] = []) {
     const changed: string[] = [];
-    for (const [id, row] of next) {
-      if (prior.get(id) === row) continue;
+    for (const [id, row] of rows) {
       const w = row.item, reply = projectionOf(row).replies[0];
       const key = JSON.stringify([w.status, w.title, w.settled, w.snoozedUntil, w.lastRunAt, row.open, reply?.messageId]);
       if (this.keys.get(id) !== key) changed.push(id);
       this.keys.set(id, key);
     }
-    for (const id of this.keys.keys()) if (!next.has(id)) { changed.push(id); this.keys.delete(id); }
-    if (!this.closing) this.watchPaths(wanted);
+    for (const id of gone) { changed.push(id); this.keys.delete(id); }
     if (changed.length) for (const listener of this.listeners) listener(changed, false);
   }
   /** A chat of the editor's: open there by nature, and reached only while its hook waits. */
@@ -323,7 +373,7 @@ export class CursorAdapter implements Adapter {
   async check(action: Action): Promise<string | null> { return this.preflight(action); }
   private preflight(action: Action): string | null {
     if (this.closed || this.closing || !this.loaded) return "Cursor chats aren't loaded right now.";
-    this.scan();
+    if (isOverlay(action)) this.lookAt(action.itemId); else this.scan();
     const policy = this.opts.policy;
     if (!policy.cursor) return "Cursor chats are disabled on this machine.";
     if (!allows(policy, action.kind, "cursor")) return "This machine's local policy doesn't allow that action.";
@@ -373,10 +423,10 @@ export class CursorAdapter implements Adapter {
     if (prior) return prior;
     const why = this.preflight(action);
     if (why) return { ok: false, error: why };
-    if (action.kind !== "follow_up" && action.kind !== "start_work" && action.kind !== "stop") {
-      const receipt = this.store.completeOverlay(key, digest, action.itemId, action.kind, new Date(this.now()).toISOString(), action.kind === "snooze" ? action.until : undefined);
+    if (isOverlay(action)) {
+      const { receipt, version } = this.store.overlaid(this.records, key, digest, action, this.now());
       if (!receipt) return this.repeat(key, digest) ?? { ok: false, error: "That operation key was already used." };
-      this.scan(); return receipt;
+      this.records = version; this.written(action.itemId); return receipt;
     }
     if (action.kind === "stop") return this.tracked(this.stopChat(action.itemId, key, digest));
     if (action.kind === "follow_up") {

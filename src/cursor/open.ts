@@ -25,6 +25,9 @@ function lookRunning(platform: NodeJS.Platform): boolean {
 /** A command line that's Cursor's agent (its launcher, or the Node it runs, both under a `cursor-agent` folder or named so). */
 export const isCursor = (command: string) => /(?:^|[/\\\s])cursor-agent(?:[/\\\s]|$)/.test(command);
 
+/** Whether Cursor has the chat in `dir` open, as `openChats` tells. */
+export const chatOpen = (dir: string, running: () => boolean = cursorRunning) => existsSync(join(dir, "store.db-wal")) && running();
+
 /** Chat ids under `chatsDir` (`<bucket>/<id>/store.db-wal`) that Cursor has open; with `only`, whether that one is. */
 export function openChats(chatsDir: string, running: () => boolean = cursorRunning, only?: string): Set<string> {
   const out = new Set<string>();
