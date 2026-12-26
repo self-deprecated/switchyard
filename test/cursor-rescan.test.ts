@@ -12,7 +12,7 @@ import { openChats } from "../src/cursor/open.ts";
 import { bucketOf, transcriptPaths } from "../src/cursor/paths.ts";
 import type { Policy } from "../src/policy.ts";
 import { nodeCommand, removeDir } from "./fixtures/platform.ts";
-import { acts, ago, away, countsScans, DAY, follows, git, lost, meanwhile, observed, pause, QUIET, quiet, refused, seeded, settle, shown, silent, stillAt, traced } from "./fixtures/rescan.ts";
+import { acts, ago, away, counting, countsScans, DAY, follows, git, lost, meanwhile, observed, pause, QUIET, quiet, refused, seeded, settle, shown, silent, stillAt, ticking, traced } from "./fixtures/rescan.ts";
 
 /** Every chat read, by its folder. */
 const log: string[] = [];
@@ -93,6 +93,24 @@ test("an action that sends nothing looks at its own chat, and one that sends has
   meanwhile(x.a, () => x.beside.store.apply(four.id, "settle", at)); assert.deepEqual(await x.a.execute({ kind: "snooze", itemId: one.id, until: at }, "k1"), { ok: true }); x.look(); assert.equal(x.a.rows.get(four.id).item.settled, true); x.same();
   x.rest(); x.clock.now += 1000; x.a.scan(); const ids = [one.id, ...[...x.a.rows.keys()].filter((i) => i !== one.id)];
   await countsScans(x.a, ids, () => x.clock.now, [{ kind: "follow_up", itemId: one.id, message: "Go on." }, { kind: "stop", itemId: one.id }, { kind: "start_work", placeId: "none", message: "Go.", profile: { name: "n", runtimeMode: "full-access", workspace: "root", interactionMode: "default" } } as any], 1);
+});
+
+test("the end of a run of our own is told in 20 ms, once, and anything else as ever, no more often looked at", async (t) => {
+  const quiet = silent(t), x = await six(t), [one, two, three, four, five] = x.s, n = counting(x.a), heard = () => x.heard.splice(0), item = (c: Chat) => x.a.rows.get(c.id).item, none = () => { n.full = n.whole = n.one = 0; };
+  clearInterval(x.a.rescan); x.a.scan(); const event = (c: Chat) => quiet.listeners.get(c.dir)!("change", "meta.json"), told = (...c: Chat[]) => [{ ids: c.map((c) => c.id).sort(), urgent: false }];
+  ticking(t, x.a, (pass) => {
+    const run = (c: Chat) => { assert.ok(x.a.store.begin(`k-${c.id}`, "h", c.id)); x.a.store.started(c.id, process.pid, null); x.say(c, "Yours."); event(c); pass(300); heard(); none(); assert.equal(item(c).status, "running"); };
+    run(one); x.say(one, "Yours.", "Mine."); x.a.over(one.id, process.pid); pass(19); assert.deepEqual(heard(), []); pass(1); assert.deepEqual(heard(), told(one)); assert.equal(item(one).status, "completed"); assert.deepEqual(n, { full: 0, whole: 0, one: 1 });
+    pass(229); assert.equal(n.whole, 0); pass(1); assert.equal(n.whole, 1); assert.deepEqual(heard(), []); x.same(); pass(300);
+    // If something else was written to the records meanwhile, it ended with no reply, or a Cursor has it open, the look at
+    // everything tells it.
+    run(two); x.beside.store.apply(three.id, "settle", new Date(x.clock.now + 60_000).toISOString()); x.say(two, "Yours.", "Mine."); x.a.over(two.id, process.pid); pass(249); assert.deepEqual(heard(), []); pass(1); assert.deepEqual(heard(), told(two, three)); x.same(); pass(300);
+    run(four); x.a.over(four.id, process.pid); pass(249); assert.deepEqual(heard(), []); assert.equal(item(four).status, "running"); pass(1); assert.deepEqual(heard(), told(four)); assert.equal(item(four).status, "idle"); x.same(); pass(300);
+    // A chat in Cursor itself: at its own time, and at today's rate while it streams.
+    x.say(five, "In a terminal?", "Yes."); event(five); pass(249); assert.deepEqual(heard(), []); pass(1); assert.deepEqual(heard(), told(five)); pass(300); none();
+    for (let ms = 0; ms < 5000; ms += 100) { x.say(five, `Word ${ms}.`); event(five); pass(100); }
+    assert.equal(n.one + n.full, 0); assert.ok(n.whole >= 16 && n.whole <= 17, `${n.whole} looks`);
+  });
 });
 
 test("a file the system refused for a moment is read at the next look", async (t) => {
