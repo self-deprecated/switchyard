@@ -563,7 +563,7 @@ test("reconnects when Codex's daemon restarts, and reads everything again", asyn
   assert.deepEqual((await adapter.list()).map((i) => i.id), [id]);
 });
 
-test("the first load reads several threads' turns at once, at most 8, each thread once", async (t) => {
+test("the first load reads several threads' turns at once, at most 4, each thread once", async (t) => {
   let atOnce = 0, peak = 0;
   const { fake, adapter } = await setup(t, { before: (fake, cwd) => {
     for (let i = 0; i < 40; i++) fake.thread(cwd, { reply: `Answer ${i}` });
@@ -572,7 +572,7 @@ test("the first load reads several threads' turns at once, at most 8, each threa
       return { data: fake.threads.get(p.threadId)!.turns };
     };
   } });
-  assert.equal(peak, 8);
+  assert.equal(peak, 4);
   assert.equal(fake.count("thread/turns/list"), 40);
   assert.ok((await adapter.list()).every((i) => i.status === "completed"));
 });
@@ -591,11 +591,11 @@ test("a connection lost midway through the first load stops it, and the next one
   } });
   assert.equal(adapter.isLoaded, false, "a load cut short isn't one");
   const before = asked.length;
-  assert.ok(before < 20 + 8, `nothing more is asked once it's lost (${before})`);
+  assert.ok(before < 20 + 4, `nothing more is asked once it's lost (${before})`);
   await fake.listen();
   await until(() => adapter.connected(), 5000 * SLOW);
   assert.equal(new Set(asked).size, 40);
-  assert.ok(asked.length <= 40 + 8, `only what was being read is read again (${asked.length})`);
+  assert.ok(asked.length <= 40 + 4, `only what was being read is read again (${asked.length})`);
   assert.ok((await adapter.list()).every((i) => i.status === "completed"));
 });
 
@@ -629,22 +629,22 @@ test("a daemon that slows down is read one thread at a time again, and a read th
   // One call answered at a time: 30 quickly, then each past what counts as quick.
   let last: Promise<unknown> = Promise.resolve(), answered = 0;
   const { adapter } = await setup(t, { before: (fake, cwd) => {
-    for (let i = 0; i < 42; i++) fake.thread(cwd);
+    for (let i = 0; i < 38; i++) fake.thread(cwd);
     fake.handlers["thread/turns/list"] = async (p) => {
       await (last = last.then(() => pause(answered++ < 30 ? 1 : 300)));
       return { data: fake.threads.get(p.threadId)!.turns };
     };
   } });
   assert.equal(adapter.isLoaded, true);
-  assert.equal(asked.length, 42);
-  assert.equal(asked[0]!.beside, 0, "the first is asked alone");
-  assert.equal(Math.max(...asked.map((a) => a.beside)), 7, "it widens while answers are quick");
+  assert.equal(asked.length, 38);
+  assert.equal(asked[1]!.beside, 0, "the first is answered before another is asked");
+  assert.equal(Math.max(...asked.map((a) => a.beside)), 3, "it widens while answers are quick");
   assert.deepEqual(asked.slice(-3).map((a) => a.beside), [0, 0, 0], "and narrows when they aren't");
-  // Eight in turn at 20 s each is the longest the last of them waits when each alone would be in time.
-  for (const a of asked) assert.ok(a.ms >= (a.beside ? 160_000 : 20_000), JSON.stringify(a));
+  // Four in turn at 20 s each is the longest the last of them waits when each alone would be in time.
+  for (const a of asked) assert.ok(a.ms >= (a.beside ? 80_000 : 20_000), JSON.stringify(a));
 });
 
-test("after a burst, the changed threads' turns are read several at once, never more than 8 with a load going on", async (t) => {
+test("after a burst, the changed threads' turns are read several at once, never more than 4 with a load going on", async (t) => {
   const ids: string[] = [];
   let atOnce = 0, peak = 0;
   const { fake, adapter } = await setup(t, { before: (fake, cwd) => {
@@ -657,7 +657,7 @@ test("after a burst, the changed threads' turns are read several at once, never 
   peak = 0;
   for (const id of ids) { fake.begin(id, "Go"); fake.finish(id, `Done ${id}.`); }
   await until(async () => (await adapter.list()).every((i) => adapter.personWrites(i.id).length === 2));
-  assert.equal(peak, 8);
+  assert.equal(peak, 4);
   // A load and a burst's reads together: one lot after the other.
   peak = 0;
   for (const id of ids) { fake.threads.get(id)!.updatedAt += 5; (adapter as any).stale.add(id); }
@@ -665,7 +665,7 @@ test("after a burst, the changed threads' turns are read several at once, never 
   await pause(140);
   await (adapter as any).refresh();
   await until(() => !(adapter as any).turnsTimer && atOnce === 0);
-  assert.equal(peak, 8);
+  assert.equal(peak, 4);
 });
 
 test("a burst of notifications makes the rows again a few times, not once each, and reads what's settled in one query a time", async (t) => {

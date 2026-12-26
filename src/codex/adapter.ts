@@ -130,10 +130,12 @@ const NO_ANSWERS = "Codex is asking a question, and this computer doesn't let 10
 const NOT_CONNECTED = "Codex isn't connected right now.";
 const NO_SUCH_MODEL = "Codex doesn't offer that model now.";
 /**
- * The most threads' turns read at once. Codex's daemon answers calls side by side (measured on 0.180.0, small and
- * 30 MB sessions): 8 at once take a fifth to a seventh of the time of one by one. 16 cost its CPU more than they gain.
+ * The most threads' turns read at once. Codex's daemon answers calls side by side (measured on 0.180.0), but gains by it
+ * only as the session's history is kept. New sessions (paginated): 4 at once take about half the time of one by one for
+ * up to twice the daemon's CPU, and 8 are no quicker for three times it. Older ones (legacy): 4 take about a fifth of the
+ * time and 8 less still, for no more CPU.
  */
-const TURNS_AT_ONCE = 8;
+const TURNS_AT_ONCE = 4;
 /** An answer slower than this has the reads go one by one again: a daemon that's behind mustn't hold up a send too. */
 const QUICK_MS = 250;
 /** How long one read of a thread's turns may take on its own. */
