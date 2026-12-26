@@ -365,6 +365,9 @@ export type ProjectCheck = {
   (policy: Policy, root: string): boolean;
   /** A synchronous read of project visibility. May run again if a shared parent moved. */
   batch?: <T>(read: (check: ProjectCheck) => T) => T;
+  /** The checkout above each folder and whether it's there (work.ts `gitRoot`, `isThere`), as this view found them. */
+  roots?: Map<string, string | null>;
+  there?: Map<string, boolean>;
 };
 
 /** With every project allowed we only need to know whether the path resolves. A deleted
@@ -492,20 +495,25 @@ function sibling(folder: string, parents: Parents, follow = true): string | unde
   } catch { /* use real() */ }
 }
 
-/** Fresh for each synchronous view. Only results for the same policy may be shared. */
-export function viewCheck(owner: Policy): ProjectCheck {
+/**
+ * Fresh for each synchronous view. Only results for the same policy may be shared. It looks at a folder once, however many
+ * rows are in it: on a network or sleeping disk each look takes milliseconds, and nothing else runs meanwhile. A check
+ * before a send, stop, answer or start is never given a view's: it uses `visible`, which looks each time.
+ */
+export function viewCheck(owner: Policy, platform: NodeJS.Platform = process.platform): ProjectCheck {
   const roots = owner.projects;
   const checked = new Map<string, boolean>();
   const lookup = (parents?: Parents): ProjectCheck => (policy, root) => {
-    if (policy !== owner) return visible(policy, root);
+    if (policy !== owner) return visible(policy, root, platform);
     let ok = checked.get(root);
     if (ok === undefined) {
-      ok = permittedFolder(roots, root, process.platform, parents);
+      ok = permittedFolder(roots, root, platform, parents);
       checked.set(root, ok);
     }
     return ok;
   };
   const check = lookup();
+  check.roots = new Map(); check.there = new Map();
   // Bun's native resolver can change the spelling of a leaf, including its case on macOS.
   // Under Node's permission model let realpath enforce its own check on the entire input.
   if (roots !== "*" && !process.versions.bun && !process.permission && (process.platform === "darwin" || process.platform === "win32")) {

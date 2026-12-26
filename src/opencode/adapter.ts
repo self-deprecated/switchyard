@@ -8,13 +8,13 @@ import type { FSWatcher } from "node:fs";
 import { basename, dirname, join, win32 } from "node:path";
 import { createHash } from "node:crypto";
 import type { Action, ActionKind, Adapter, FirstAsk, PastReply, Place, Receipt, Report, WorkItem } from "../contract.ts";
-import { allows, answers, ceilingFor, ceilingRefusal, registeredPlaces, steers, visible, withinCeiling } from "../policy.ts";
-import type { Policy, RuntimeMode } from "../policy.ts";
+import { allows, answers, ceilingFor, ceilingRefusal, registeredPlaces, steers, viewCheck, visible, withinCeiling } from "../policy.ts";
+import type { Policy, ProjectCheck, RuntimeMode } from "../policy.ts";
 import { Store } from "../claude/store.ts";
 import { Tested } from "../checks.ts";
 import { t3Cwd } from "../claude/transcript.ts";
 import type { ThreadDocContext } from "../documents.ts";
-import { addWorktree, firstAsk, folderOf, gitRoot, group, lastActive } from "../work.ts";
+import { addWorktree, firstAsk, folderOf, gitRoot, group, isThere, lastActive } from "../work.ts";
 import { ANSWERED, choicesOf, promptRefusal } from "../util.ts";
 import { childAncestors, dbPathFor, iso, isRunSession, messages, newUserMessages, nothingKept, projectRoots, questionsOf, runSteps, sessions, userMessageIds, view, withDb } from "./db.ts";
 import type { Asked, Kept, SessionRow, View } from "./db.ts";
@@ -368,10 +368,10 @@ export class OpenCodeAdapter implements Adapter {
       const anc = ancestors.get(p.sessionId);
       if (anc && !subPendingByRoot.has(anc.rootId)) subPendingByRoot.set(anc.rootId, p);
     }
-    const next = new Map<string, Row>();
+    const next = new Map<string, Row>(), check = viewCheck(this.opts.policy);
     const linux = process.platform === "linux" && this.opts.scanProcesses !== false;
     for (const s of rows) {
-      if (!this.opts.policy.opencode || !visible(this.opts.policy, s.directory) || t3Cwd(s.directory)) continue;
+      if (!this.opts.policy.opencode || !check(this.opts.policy, s.directory) || t3Cwd(s.directory)) continue;
       // `opencode run` is a script's run, not the user's own session, unless Driver made it.
       if (isRunSession(s) && !this.store.startedByDriver(s.id)) continue;
       const overlay = this.store.overlay(s.id);
@@ -395,7 +395,7 @@ export class OpenCodeAdapter implements Adapter {
       const updatedAt = new Date(s.updatedAt).toISOString();
       const newer = (at: string | null) => !!at && !!v.lastRunAt && v.lastRunAt > at;
       const item: WorkItem = {
-        id: s.id, title: untitled(s.title) ? `an OpenCode session in ${group(s.directory)}` : s.title, group: group(s.directory), status, updatedAt,
+        id: s.id, title: untitled(s.title) ? `an OpenCode session in ${group(s.directory, check)}` : s.title, group: group(s.directory, check), status, updatedAt,
         settled: !!overlay.settledAt && !newer(overlay.settledAt), settledAt: overlay.settledAt,
         snoozedUntil: overlay.snoozedUntil && Date.parse(overlay.snoozedUntil) > this.now() && !waiting && !newer(overlay.snoozedAt) ? overlay.snoozedUntil : null,
         parentId: null, pendingQuestion: waiting, questionId: pending?.id ?? (waiting ? v.asking?.partId ?? null : null), lastRunAt: v.lastRunAt, wroteAt: v.wroteAt,
@@ -406,7 +406,7 @@ export class OpenCodeAdapter implements Adapter {
       next.set(s.id, { s, v, item, holder, runner, pending, unreachable, subagents: subBusy?.titles ?? [] });
     }
     for (const id of this.cache.keys()) if (!rows.some((s) => s.id === id)) { this.cache.delete(id); this.tested.forget(id); }
-    this.rows = next; this.refreshPlaces();
+    this.rows = next; this.refreshPlaces(check);
     const changed: string[] = []; let urgent = false;
     for (const [id, row] of next) {
       const w = row.item;
@@ -472,12 +472,12 @@ export class OpenCodeAdapter implements Adapter {
     for (const key of this.streamTried.keys()) if (!wanted.has(key)) this.streamTried.delete(key);
   }
 
-  private refreshPlaces() {
+  private refreshPlaces(check = viewCheck(this.opts.policy)) {
     this.roots.clear();
     for (const dir of [...[...this.rows.values()].map((r) => r.s.directory), ...this.projectDirs]) {
-      if (t3Cwd(dir) || !existsSync(dir)) continue;
-      const root = gitRoot(dir);
-      if (root && visible(this.opts.policy, root) && !t3Cwd(root)) this.roots.set(hash(root).slice(0, 12), root);
+      if (t3Cwd(dir) || !isThere(dir, check)) continue;
+      const root = gitRoot(dir, check);
+      if (root && check(this.opts.policy, root) && !t3Cwd(root)) this.roots.set(hash(root).slice(0, 12), root);
     }
     for (const root of registeredPlaces(this.opts.policy)) {
       if (t3Cwd(root)) continue;
@@ -491,11 +491,11 @@ export class OpenCodeAdapter implements Adapter {
     const row = kind === "follow_up" ? this.rows.get(id) : undefined;
     return row && !row.pending && (!row.holder || row.holder.via === "serve") ? row.s.directory : null;
   }
-  places(): Place[] {
+  places(check: ProjectCheck = visible): Place[] {
     if (!this.loaded || this.closed || !this.opts.policy.opencode || !allows(this.opts.policy, "start_work", "opencode")) return [];
-    const roots = [...this.roots].filter(([, root]) => visible(this.opts.policy, root));
+    const roots = [...this.roots].filter(([, root]) => check(this.opts.policy, root));
     if (!roots.length) return [];
-    const latest = lastActive([...this.rows.values()].map((r) => ({ cwd: r.s.directory, at: r.item.updatedAt })));
+    const latest = lastActive([...this.rows.values()].map((r) => ({ cwd: r.s.directory, at: r.item.updatedAt })), undefined, check);
     const counts = new Map<string, number>();
     for (const [, root] of roots) counts.set(basename(root), (counts.get(basename(root)) ?? 0) + 1);
     return roots.map(([id, root]) => ({ id, name: basename(root) + ((counts.get(basename(root)) ?? 0) > 1 ? ` (${id})` : ""), folder: folderOf(root),
@@ -516,10 +516,10 @@ export class OpenCodeAdapter implements Adapter {
     if (!row || !visible(this.opts.policy, row.s.directory)) throw new Error("That session isn't visible to 10 & 2.");
     return row;
   }
-  docContext(id: string): ThreadDocContext | null {
+  docContext(id: string, check: ProjectCheck = visible): ThreadDocContext | null {
     const row = this.rows.get(id);
-    if (!row || !visible(this.opts.policy, row.s.directory)) return null;
-    return { agent: "opencode", cwd: row.s.directory, projectRoot: gitRoot(row.s.directory) ?? row.s.directory };
+    if (!row || !check(this.opts.policy, row.s.directory)) return null;
+    return { agent: "opencode", cwd: row.s.directory, projectRoot: gitRoot(row.s.directory, check) ?? row.s.directory };
   }
   async report(id: string, purpose?: "setup"): Promise<Report> {
     if (purpose === "setup") {

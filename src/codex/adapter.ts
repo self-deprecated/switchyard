@@ -664,7 +664,7 @@ export class CodexAdapter implements Adapter {
       const overlay = overlays.get(t.id) ?? NO_OVERLAY;
       if (overlay.archived) continue;
       let project = groups.get(t.cwd);
-      if (project === undefined) groups.set(t.cwd, project = group(t.cwd));
+      if (project === undefined) groups.set(t.cwd, project = group(t.cwd, seen));
       const turns = this.turns.get(t.id)?.turns ?? [];
       const finished = turns.find((x) => x.status !== "inProgress");
       const lastRunAt = iso(finished?.completedAt ?? null);
@@ -741,7 +741,7 @@ export class CodexAdapter implements Adapter {
     if (!allows(this.opts.policy, "start_work", "codex")) return;
     // Threads' folders first, so a place is named as the user spelled it rather than as Codex's trust list keeps it.
     for (const cwd of new Set([...[...rows.values()].map((r) => r.thread.cwd), ...this.trustedFolders()])) {
-      const root = gitRoot(cwd);
+      const root = gitRoot(cwd, seen);
       if (!root || !seen(this.opts.policy, root) || t3Cwd(root)) continue;
       const id = hash(this.placeKey(root)).slice(0, 12);
       if (!roots.has(id)) roots.set(id, root);
@@ -757,11 +757,11 @@ export class CodexAdapter implements Adapter {
     if (kind === "start_work") return this.roots.get(id) ?? null;
     return kind === "follow_up" ? this.rows.get(id)?.thread.cwd ?? null : null;
   }
-  places(): Place[] {
+  places(check: ProjectCheck = visible): Place[] {
     if (!this.loaded || this.closed || !this.opts.policy.codex || !allows(this.opts.policy, "start_work", "codex")) return [];
-    const roots = [...this.roots].filter(([, root]) => visible(this.opts.policy, root));
+    const roots = [...this.roots].filter(([, root]) => check(this.opts.policy, root));
     if (!roots.length) return [];
-    const latest = lastActive([...this.rows.values()].map((r) => ({ cwd: r.thread.cwd, at: r.item.updatedAt })), (root) => this.placeKey(root));
+    const latest = lastActive([...this.rows.values()].map((r) => ({ cwd: r.thread.cwd, at: r.item.updatedAt })), (root) => this.placeKey(root), check);
     const counts = new Map<string, number>();
     for (const [, root] of roots) counts.set(basename(root), (counts.get(basename(root)) ?? 0) + 1);
     return roots.map(([id, root]) => ({ id, name: basename(root) + ((counts.get(basename(root)) ?? 0) > 1 ? ` (${id})` : ""), folder: folderOf(root),
@@ -801,10 +801,10 @@ export class CodexAdapter implements Adapter {
     if (!row || !visible(this.opts.policy, row.thread.cwd)) throw new Error("That session isn't visible to 10 & 2.");
     return row;
   }
-  docContext(id: string): ThreadDocContext | null {
+  docContext(id: string, check: ProjectCheck = visible): ThreadDocContext | null {
     const row = this.rows.get(id);
-    if (!row || !visible(this.opts.policy, row.thread.cwd)) return null;
-    return { agent: "codex", cwd: row.thread.cwd, projectRoot: gitRoot(row.thread.cwd) ?? row.thread.cwd };
+    if (!row || !check(this.opts.policy, row.thread.cwd)) return null;
+    return { agent: "codex", cwd: row.thread.cwd, projectRoot: gitRoot(row.thread.cwd, check) ?? row.thread.cwd };
   }
   async report(id: string, purpose?: "setup"): Promise<Report> {
     this.row(id);
