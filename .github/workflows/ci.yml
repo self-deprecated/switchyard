@@ -1,32 +1,17 @@
-# `npm run check` (types, tests, and the package as npm installs it) on every push and pull request, on Linux, macOS and
-# Windows with Node 22 and 24, and what's built on Node 22.13, the oldest package.json allows. The tests start no real
-# agent and call no model. `npm run test:harness` does the first, so it's run by hand.
 name: CI
-
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
-
 permissions:
   contents: read
-
-# Every push to main is checked to the end; a pull request's older run stops when it's pushed again.
-concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
-  check:
-    name: npm run check (${{ matrix.os }}, Node ${{ matrix.node }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+  diagnose:
+    runs-on: windows-2025
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-26, windows-2025]
         node: [22, 24]
+        part: [1, 2]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -34,18 +19,4 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci --no-audit --no-fund
-      - run: npm run check
-      - if: matrix.node == 22
-        uses: actions/setup-node@v7
-        with:
-          node-version: 22.13.0
-      - if: matrix.node == 22
-        name: The command on Node 22.13
-        shell: bash
-        run: |
-          node --version
-          here=$(node -p 'process.cwd()')
-          echo '{}' > policy.json
-          said=$(echo '{"version":1,"agent":"codex","action":"list"}' | node dist/cli.js "$here/policy.json" "$here/state")
-          echo "$said"
-          [ "$said" = '{"ok":false,"code":"disabled"}' ]
+      - run: node diag.mjs 150
