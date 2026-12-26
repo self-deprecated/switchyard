@@ -14,9 +14,9 @@ import { basename, isAbsolute, join, resolve } from "node:path";
 import { Duplex } from "node:stream";
 import type { Action, ActionKind, Adapter, Checks, FirstAsk, ItemStatus, CodingModel, PastReply, Place, Receipt, Report, WorkItem } from "../contract.ts";
 import { checksIn, receipts, stepsOf, Tested, type OwnChecks, type Step } from "../checks.ts";
-import { allows, answers, ceilingFor, ceilingRefusal, registeredPlaces, RUNTIME_MODES, steers, visible, withinCeiling } from "../policy.ts";
-import type { Policy, RuntimeMode } from "../policy.ts";
-import { Store } from "../claude/store.ts";
+import { allows, answers, ceilingFor, ceilingRefusal, registeredPlaces, RUNTIME_MODES, steers, viewCheck, visible, withinCeiling } from "../policy.ts";
+import type { Policy, ProjectCheck, RuntimeMode } from "../policy.ts";
+import { NO_OVERLAY, Store } from "../claude/store.ts";
 import { t3Cwd } from "../claude/transcript.ts";
 import { titleFrom } from "../t3/adapter.ts";
 import type { ThreadDocContext } from "../documents.ts";
@@ -129,6 +129,17 @@ const NO_STEERING = "It's open in Codex, and this computer doesn't let 10 & 2 se
 const NO_ANSWERS = "Codex is asking a question, and this computer doesn't let 10 & 2 answer them. Answer it in Codex.";
 const NOT_CONNECTED = "Codex isn't connected right now.";
 const NO_SUCH_MODEL = "Codex doesn't offer that model now.";
+/**
+ * The most threads' turns read at once. Codex's daemon answers calls side by side (measured on 0.180.0), but gains by it
+ * only as the session's history is kept. New sessions (paginated): 4 at once take about half the time of one by one for
+ * up to twice the daemon's CPU, and 8 are no quicker for three times it. Older ones (legacy): 4 take about a fifth of the
+ * time and 8 less still, for no more CPU.
+ */
+const TURNS_AT_ONCE = 4;
+/** An answer slower than this has the reads go one by one again: a daemon that's behind mustn't hold up a send too. */
+const QUICK_MS = 250;
+/** How long one read of a thread's turns may take on its own. */
+const TURNS_MS = 20_000;
 /** How often Codex's models are read again besides at each connect. */
 const MODELS_MS = 3600_000;
 const REUSED = "That operation key was already used for different words or settings.";
@@ -272,8 +283,13 @@ export class CodexAdapter implements Adapter {
   private readonly held = new Map<string, Held>();
   /** Threads this connection subscribed to (`thread/resume`), and why: a question to watch, or a write. */
   private readonly subscribed = new Map<string, Set<string>>();
-  private rows = new Map<string, Row>();
-  private readonly roots = new Map<string, string>();
+  /** What the last rebuild made of the threads. Read through `rows` and `roots`, which first do one that's due. */
+  private readonly built = { rows: new Map<string, Row>(), roots: new Map<string, string>() };
+  private due: NodeJS.Immediate | null = null;
+  /** Threads whose state a notification changed since the last rebuild: told even if it's back to what it was. */
+  private readonly moved = new Set<string>();
+  private get rows() { this.flush(); return this.built.rows; }
+  private get roots() { this.flush(); return this.built.roots; }
   private readonly keys = new Map<string, string>();
   private readonly questions = new Map<string, string | null>();
   private readonly listeners = new Set<(ids: string[], urgent: boolean) => void>();
@@ -508,25 +524,59 @@ export class CodexAdapter implements Adapter {
     for (const [id, t] of seen) this.threads.set(id, t);
     for (const id of [...this.threads.keys()]) if (!seen.has(id)) this.threads.delete(id);
     for (const id of [...this.turns.keys()]) if (!this.threads.has(id)) this.turns.delete(id);
-    for (const t of this.threads.values()) {
-      const cached = this.turns.get(t.id);
-      if ((!this.opts.only || t.id === this.opts.only) && this.listed(t) && (!cached || cached.at !== t.updatedAt || cached.status !== t.status.type)) await this.readTurns(t.id);
-    }
+    await this.readMany(this.unread());
     const first = !this.loaded;
     this.loaded = true;
     this.recompute(first);
     for (const row of this.rows.values()) if ((!this.opts.only || row.thread.id === this.opts.only) && this.waitingFlag(row.thread)) void this.watchQuestion(row.thread.id);
   }
-  private turnSummaries(rpc: CodexRpc, id: string) {
-    return rpc.request<any>("thread/turns/list", { threadId: id, limit: 3, sortDirection: "desc", itemsView: "summary" });
+  /** Listed threads whose turns aren't read as they are now: each looked at only when it's next, as it may change meanwhile. */
+  private *unread(): Generator<string> {
+    for (const t of this.threads.values()) {
+      const cached = this.turns.get(t.id);
+      if ((!this.opts.only || t.id === this.opts.only) && this.listed(t) && (!cached || cached.at !== t.updatedAt || cached.status !== t.status.type)) yield t.id;
+    }
+  }
+  /** The reads of several threads' turns, one lot after another, so that `TURNS_AT_ONCE` is the most there are. */
+  private reads: Promise<void> = Promise.resolve();
+  private readMany(ids: Iterator<string>): Promise<void> {
+    const run = this.reads.then(() => this.readSome(ids));
+    this.reads = run.catch(() => {});
+    return run;
+  }
+  /**
+   * One at first, one more with each quick answer, and one again after a slow one. A read with others beside it may be
+   * answered after all of them, so it has as long as they'd have one by one: a daemon that would answer each in time on
+   * its own never runs out of it here. A lost connection ends the lot: nothing more is asked.
+   */
+  private async readSome(ids: Iterator<string>) {
+    const reading = new Set<Promise<void>>();
+    let width = 1;
+    for (;;) {
+      while (reading.size < width) {
+        const { value: id, done } = ids.next();
+        if (done) break;
+        const from = performance.now();
+        const one: Promise<void> = this.readTurns(id, width === 1 ? TURNS_MS : TURNS_MS * TURNS_AT_ONCE).then(() => {
+          reading.delete(one);
+          width = performance.now() - from < QUICK_MS ? Math.min(width + 1, TURNS_AT_ONCE) : 1;
+        });
+        reading.add(one);
+      }
+      if (!reading.size) return;
+      await Promise.race(reading);
+    }
+  }
+  private turnSummaries(rpc: CodexRpc, id: string, timeoutMs = TURNS_MS) {
+    return rpc.request<any>("thread/turns/list", { threadId: id, limit: 3, sortDirection: "desc", itemsView: "summary" }, timeoutMs);
   }
   /** The newest turns of a thread, kept for its status, reply and last run. A thread with no turns yet has none. */
-  private async readTurns(id: string) {
+  private async readTurns(id: string, timeoutMs?: number) {
     const rpc = this.rpc, t = this.threads.get(id);
     if (!rpc || !t) return;
     let turns: Turn[] = [];
     try {
-      const r = await this.turnSummaries(rpc, id);
+      const r = await this.turnSummaries(rpc, id, timeoutMs);
       turns = r?.data ?? [];
     } catch (e) {
       if (e instanceof ConnectionError) throw e;
@@ -541,52 +591,80 @@ export class CodexAdapter implements Adapter {
     this.turnsTimer = setTimeout(async () => {
       this.turnsTimer = null;
       const ids = [...this.stale]; this.stale.clear();
-      try { for (const id of ids) if (this.threads.has(id)) await this.readTurns(id); } catch { /* reconnect rereads */ }
+      try { await this.readMany(ids.values()); } catch { /* reconnect rereads */ }
       this.recompute();
     }, 150);
     this.turnsTimer.unref();
   }
 
   /** Whether a thread is the user's own Codex work that Driver lists: not T3 Code's, not an internal one, in a visible folder. */
-  private listed(t: Thread): boolean {
+  private listed(t: Thread, seen: ProjectCheck = visible): boolean {
     if (!this.opts.policy.codex || t.ephemeral || !t.cwd || typeof t.id !== "string") return false;
     if (t.threadSource === "thread_title" || t.parentThreadId) return false;
     if (typeof t.source === "object" && t.source !== null && ("subAgent" in t.source || "subagent" in t.source)) return false;
     // T3 Code runs its own app-server, so its threads carry its name as originator; its worktrees are under ~/.t3 or
     // a workspace's t3-* folders. T3's adapter lists those.
     if (/^t3\b/i.test(t.originator ?? "") || t3Cwd(t.cwd)) return false;
-    return visible(this.opts.policy, t.cwd);
+    return seen(this.opts.policy, t.cwd);
+  }
+  /** What a thread's own status says of its item: Codex loading or unloading it says nothing. */
+  private stateOf(t: Thread): string {
+    return this.waitingFlag(t) ?? (t.status.type === "active" || t.status.type === "systemError" ? t.status.type : "still");
   }
   private waitingFlag(t: Thread): string | null {
     const flags = t.status.type === "active" ? t.status.activeFlags ?? [] : [];
     return flags.includes("waitingOnUserInput") ? "question" : flags.includes("waitingOnApproval") ? "approval" : null;
   }
 
+  /**
+   * The rows made again once this turn of the event loop has taken in everything that arrived with it: each rebuild goes
+   * through every thread, so a burst of notifications would otherwise hold the loop for one apiece. `moved`:
+   * the threads whose state this changed, told then as a rebuild for each would have.
+   */
+  private soon(...moved: string[]) {
+    if (this.closed) return;
+    for (const id of moved) this.moved.add(id);
+    this.due ??= setImmediate(() => this.flush());
+  }
+  /** The threads a subagent works for, nearest first. */
+  private ancestors(t: Thread): string[] {
+    const up: string[] = [];
+    for (let cur = parentOf(t); cur && cur !== t.id && !up.includes(cur);) {
+      up.push(cur);
+      const p = this.threads.get(cur);
+      cur = p ? parentOf(p) : null;
+    }
+    return up;
+  }
+  /** A rebuild that's due, done now. As in a notification's own handler (rpc.ts), its failure leaves the last rows. */
+  private flush() {
+    if (!this.due) return;
+    try { this.recompute(); } catch (e) { this.opts.log(`codex: couldn't update the threads (${(e as Error).message})`); }
+  }
   private recompute(connectionChanged = false) {
+    if (this.due) { clearImmediate(this.due); this.due = null; }
     if (this.closed) return;
     const cutoff = (this.now() - (this.opts.days ?? 14) * 86_400_000) / 1000;
     // Active subagents keep their ancestor thread running even when the parent's own turn is idle.
     const activeSubagents = new Map<string, Thread[]>();
     for (const t of this.threads.values()) {
       if (t.status.type !== "active") continue;
-      let cur = parentOf(t);
-      const visited = new Set<string>([t.id]);
-      while (cur && !visited.has(cur)) {
-        visited.add(cur);
-        const list = activeSubagents.get(cur) ?? [];
+      for (const up of this.ancestors(t)) {
+        const list = activeSubagents.get(up) ?? [];
         list.push(t);
-        activeSubagents.set(cur, list);
-        const p = this.threads.get(cur);
-        cur = p ? parentOf(p) : null;
+        activeSubagents.set(up, list);
       }
     }
-    const next = new Map<string, Row>();
+    // Many threads share a folder: each is looked up once a rebuild, and nothing is kept for the next.
+    const next = new Map<string, Row>(), seen = viewCheck(this.opts.policy), groups = new Map<string, string>(), overlays = this.store.overlays();
     for (const t of this.threads.values()) {
-      if (!this.listed(t)) continue;
+      if (!this.listed(t, seen)) continue;
       const subagents = activeSubagents.get(t.id) ?? [];
       if (t.status.type === "notLoaded" && !subagents.length && t.updatedAt < cutoff) continue;
-      const overlay = this.store.overlay(t.id);
+      const overlay = overlays.get(t.id) ?? NO_OVERLAY;
       if (overlay.archived) continue;
+      let project = groups.get(t.cwd);
+      if (project === undefined) groups.set(t.cwd, project = group(t.cwd));
       const turns = this.turns.get(t.id)?.turns ?? [];
       const finished = turns.find((x) => x.status !== "inProgress");
       const lastRunAt = iso(finished?.completedAt ?? null);
@@ -599,7 +677,7 @@ export class CodexAdapter implements Adapter {
       const newer = (at: string | null) => !!at && !!lastRunAt && lastRunAt > at;
       const wrote = turns.flatMap((x) => x.items.filter((i) => i.type === "userMessage").map((i) => i.startedAtMs ?? 0)).sort((a, b) => b - a)[0];
       const item: WorkItem = {
-        id: t.id, title: t.name?.trim() || (t.preview?.trim() ? titleFrom(t.preview) : `a Codex session in ${group(t.cwd)}`), group: group(t.cwd),
+        id: t.id, title: t.name?.trim() || (t.preview?.trim() ? titleFrom(t.preview) : `a Codex session in ${project}`), group: project,
         status, updatedAt: iso(t.updatedAt) ?? new Date(this.now()).toISOString(),
         settled: !!overlay.settledAt && !newer(overlay.settledAt), settledAt: overlay.settledAt,
         snoozedUntil: overlay.snoozedUntil && Date.parse(overlay.snoozedUntil) > this.now() && !pending && !newer(overlay.snoozedAt) ? overlay.snoozedUntil : null,
@@ -609,8 +687,8 @@ export class CodexAdapter implements Adapter {
       };
       next.set(t.id, { thread: t, item, turns, subagents });
     }
-    this.rows = next;
-    this.refreshPlaces();
+    this.built.rows = next;
+    this.refreshPlaces(seen);
     const changed: string[] = []; let urgent = false;
     for (const [id, row] of next) {
       const w = row.item, reply = this.lastReply(row.turns);
@@ -618,10 +696,11 @@ export class CodexAdapter implements Adapter {
       if (this.keys.get(id) !== key) {
         changed.push(id);
         urgent ||= w.pendingQuestion && this.questions.get(id) !== w.questionId;
-      }
+      } else if (this.moved.has(id)) changed.push(id);
       this.keys.set(id, key); this.questions.set(id, w.questionId ?? null);
     }
     for (const id of [...this.keys.keys()]) if (!next.has(id)) { changed.push(id); this.keys.delete(id); this.questions.delete(id); }
+    this.moved.clear();
     if (connectionChanged || changed.length) for (const l of this.listeners) l(changed, urgent);
   }
   private lastReply(turns: Turn[]): { turn: Turn; item: Item } | null {
@@ -656,20 +735,21 @@ export class CodexAdapter implements Adapter {
   }
   /** A project folder as a place's key: on Windows a folder is the same whatever its case (Codex lower-cases those it trusts). */
   private placeKey(root: string) { return this.platform === "win32" ? root.toLowerCase() : root; }
-  private refreshPlaces() {
-    this.roots.clear();
+  private refreshPlaces(seen: ProjectCheck) {
+    const { rows, roots } = this.built;
+    roots.clear();
     if (!allows(this.opts.policy, "start_work", "codex")) return;
     // Threads' folders first, so a place is named as the user spelled it rather than as Codex's trust list keeps it.
-    for (const cwd of [...[...this.rows.values()].map((r) => r.thread.cwd), ...this.trustedFolders()]) {
+    for (const cwd of new Set([...[...rows.values()].map((r) => r.thread.cwd), ...this.trustedFolders()])) {
       const root = gitRoot(cwd);
-      if (!root || !visible(this.opts.policy, root) || t3Cwd(root)) continue;
+      if (!root || !seen(this.opts.policy, root) || t3Cwd(root)) continue;
       const id = hash(this.placeKey(root)).slice(0, 12);
-      if (!this.roots.has(id)) this.roots.set(id, root);
+      if (!roots.has(id)) roots.set(id, root);
     }
     for (const root of registeredPlaces(this.opts.policy)) {
       if (t3Cwd(root)) continue;
       const id = hash(this.placeKey(root)).slice(0, 12);
-      if (!this.roots.has(id)) this.roots.set(id, root);
+      if (!roots.has(id)) roots.set(id, root);
     }
   }
   /** Where a process 10 & 2 starts for this would work: new work's project, or any session's folder, since every turn runs in Codex's daemon, which this connector may have started (local.ts). */
@@ -834,7 +914,7 @@ export class CodexAdapter implements Adapter {
         if (p?.thread?.id) {
           this.threads.set(p.thread.id, p.thread);
           if (!p.thread.ephemeral) this.touch(p.thread.id);
-          if (parentOf(p.thread) && p.thread.status?.type === "active") this.recompute();
+          if (parentOf(p.thread) && p.thread.status?.type === "active") this.soon(...this.ancestors(p.thread));
         }
         return;
       case "thread/status/changed": {
@@ -842,12 +922,14 @@ export class CodexAdapter implements Adapter {
         if (!t || !p.status) { if (id && p.status?.type !== "notLoaded") void this.refresh(); return; }
         if (t.ephemeral) {
           this.threads.set(id!, { ...t, status: p.status });
-          if (parentOf(t)) this.recompute();
+          if (parentOf(t)) this.soon(...(this.stateOf(t) !== this.stateOf(this.threads.get(id!)!) ? this.ancestors(t) : []));
           return;
         }
-        const was = this.waitingFlag(t);
-        this.threads.set(id!, { ...t, status: p.status, updatedAt: p.status.type === "active" ? Math.max(t.updatedAt, Math.floor(this.now() / 1000)) : t.updatedAt });
-        const now = this.waitingFlag(this.threads.get(id!)!);
+        const next: Thread = { ...t, status: p.status, updatedAt: p.status.type === "active" ? Math.max(t.updatedAt, Math.floor(this.now() / 1000)) : t.updatedAt };
+        const was = this.waitingFlag(t), now = this.waitingFlag(next);
+        // A new wait is told against what came before it, so a second in one go is as urgent as the first.
+        if (now && now !== was) this.flush();
+        this.threads.set(id!, next);
         if (now !== was) this.unreadable.delete(id!);
         if (now && !was) void this.watchQuestion(id!);
         if (!now) {
@@ -857,21 +939,26 @@ export class CodexAdapter implements Adapter {
           if (was) void this.release(id!, "question");
         }
         this.touch(id!);
-        this.recompute();
+        // Waiting on the user is told at once; the rest with whatever else arrived.
+        if (now && now !== was) this.recompute(); else this.soon(...(this.stateOf(t) !== this.stateOf(next) ? [id!, ...this.ancestors(t)] : []));
         return;
       }
       case "thread/name/updated":
-        if (id && this.threads.has(id)) { this.threads.set(id, { ...this.threads.get(id)!, name: p.threadName ?? null }); this.recompute(); }
+        if (id && this.threads.has(id)) {
+          const t = this.threads.get(id)!, name = p.threadName ?? null;
+          this.threads.set(id, { ...t, name });
+          this.soon(...(name !== t.name ? [id] : []));
+        }
         return;
       case "thread/archived":
-        if (id) { this.threads.delete(id); this.held.delete(id); this.tested.forget(id); this.recompute(); }
+        if (id) { this.threads.delete(id); this.held.delete(id); this.tested.forget(id); this.soon(id); }
         return;
       case "thread/unarchived":
         void this.refresh();
         return;
       case "serverRequest/resolved": {
         const h = id ? this.held.get(id) : undefined;
-        if (h && h.id === p.requestId && h.rpc === this.rpc) { this.held.delete(id!); this.resolved.get(id!)?.(); this.recompute(); }
+        if (h && h.id === p.requestId && h.rpc === this.rpc) { this.held.delete(id!); this.resolved.get(id!)?.(); this.soon(id!); }
         return;
       }
       case "turn/completed": case "turn/started":
@@ -893,6 +980,7 @@ export class CodexAdapter implements Adapter {
     // and nothing else is either: whoever started the thread (its terminal) answers those.
     const threadId = r.params?.threadId ?? r.params?.conversationId;
     if ((r.method === QUESTION || APPROVALS.has(r.method)) && typeof threadId === "string") {
+      this.flush();
       this.held.set(threadId, { rpc, id: r.id, method: r.method, params: r.params });
       this.recompute();
     }
@@ -1211,6 +1299,7 @@ export class CodexAdapter implements Adapter {
   async close(): Promise<void> {
     if (this.closed) return;
     await Promise.allSettled([...this.writes]);
+    this.flush();
     this.closed = true; this.loaded = false;
     if (this.retryTimer) clearTimeout(this.retryTimer);
     if (this.refreshTimer) clearInterval(this.refreshTimer);
