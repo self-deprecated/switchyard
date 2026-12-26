@@ -55,8 +55,9 @@ export async function request(input: Request, policyFile: string, state: string)
       directory, policy, ledger, log: () => {},
       // Prefer the CLI matching the running server after a T3 upgrade.
       t3Cli: agent === "t3" ? process.env.T3_CLI ?? which("t3-running") ?? "t3" : undefined,
-      // Not for a send: its checks see every session, as the connector's do.
-      only: request.action === "read" ? request.id.slice(agent.length + 1) : undefined,
+      // Not for a send to Gemini: a later line can change a file's id, so only reading them all finds every copy.
+      only: request.action === "read" || (request.action === "send" && agent !== "gemini") ? request.id.slice(agent.length + 1) : undefined,
+      exact: request.action === "send",
     });
     try {
       await start();

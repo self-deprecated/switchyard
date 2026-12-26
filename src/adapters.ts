@@ -33,10 +33,12 @@ export type AdapterOptions = {
   extra?: LocalAdapter[];
   entryScript?: string;
   /**
-   * The one session a one-shot read is for, by its agent's own id: the others are left unread where they can be, so
-   * they're missing or half told. Never for a list or a send. T3 Code and VS Code read as they always do.
+   * The one session a one-shot call is for, by its agent's own id: the others are left unread where they can be, so
+   * they're missing or half told. Never for a list. T3 Code and VS Code read as they always do.
    */
   only?: string;
+  /** With `only`, for a send: a file's name never says it isn't the session's (Pi's can be a copy under another's). */
+  exact?: boolean;
   hooks?: { path?: string; configDir: string };
   onHolds?: (agent: "t3" | "claude", held: HeldSummary[]) => void;
   onUnheld?: () => void;
@@ -66,7 +68,7 @@ export function createAdapters(opts: AdapterOptions) {
   const coding = [
     t3, claude,
     policy.codex && new CodexAdapter({ ...settings("codex"), codexHome: defaultCodexHome(), client: opts.client }),
-    policy.pi && new PiAdapter({ ...settings("pi"), agentDir: piAgentDir(), entryScript }),
+    policy.pi && new PiAdapter({ ...settings("pi"), exact: opts.exact, agentDir: piAgentDir(), entryScript }),
     policy.opencode && new OpenCodeAdapter(settings("opencode")),
     policy.gemini && acp(new GeminiSource()),
     policy.copilot && acp(new CopilotSource({ vscode: !policy.vscode })),

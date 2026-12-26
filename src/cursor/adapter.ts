@@ -25,7 +25,7 @@ import { CursorEditor, cursorHookStatus, type EditorChat } from "./editor.ts";
 
 export type Options = {
   policy: Policy; db: string; stateDir: string; log: (m: string) => void; now?: () => number;
-  /** A one-shot read's session: no other chat is read (adapters.ts `AdapterOptions`). */
+  /** A one-shot call's session: no other chat is read (adapters.ts `AdapterOptions`). */
   only?: string;
   /** Cursor's config folder (chats) and data folder (transcripts); both ~/.cursor unless moved. */
   configDir?: string;

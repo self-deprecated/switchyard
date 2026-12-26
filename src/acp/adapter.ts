@@ -78,7 +78,7 @@ export type Reach = { status: "idle" | "busy" | "waiting"; questions: Question[]
 
 export type Options = {
   policy: Policy; source: Source; db: string; stateDir: string; log: (m: string) => void; now?: () => number;
-  /** A one-shot read's session: `Source.sessions` is asked for no other (adapters.ts `AdapterOptions`). */
+  /** A one-shot call's session: `Source.sessions` is asked for no other (adapters.ts `AdapterOptions`). */
   only?: string;
   /** How long inactive sessions remain in the briefing. Open ones are always included. */
   days?: number;

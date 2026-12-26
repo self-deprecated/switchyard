@@ -27,8 +27,10 @@ export type Options = {
   policy: Policy; db: string; stateDir: string; log: (m: string) => void; now?: () => number;
   /** Pi's agent folder ($PI_CODING_AGENT_DIR, else ~/.pi/agent). */
   agentDir?: string;
-  /** A one-shot read's session: no other is read past its header (adapters.ts `AdapterOptions`). */
+  /** A one-shot call's session: no other is read past its header (adapters.ts `AdapterOptions`). */
   only?: string;
+  /** With `only`: every file's header is read, whatever its name, so each copy of the session is found (a send's). */
+  exact?: boolean;
   /** Where Pi keeps sessions ($PI_CODING_AGENT_SESSION_DIR, the `sessionDir` setting, else <agentDir>/sessions). */
   sessionsDir?: string;
   /** How long inactive sessions remain in the briefing. Open ones are always included. */
@@ -199,7 +201,7 @@ export class PiAdapter implements Adapter {
       // `<timestamp>_<id>.jsonl`: the timestamp has no underscore.
       const name = basename(path, ".jsonl"), id = name.slice(name.indexOf("_") + 1);
       // Another session's by a name of Pi's own form. A copy's ("<id> copy") or any other says less: its header is read.
-      if (only && !id.startsWith(only) && PI_NAME.test(name)) continue;
+      if (only && !this.opts.exact && !id.startsWith(only) && PI_NAME.test(name)) continue;
       try {
         const st = statSync(path, { bigint: true });
         if (Number(st.mtimeMs) < cutoff && !live.has(id) && !this.store.run(id)) continue;
@@ -208,9 +210,11 @@ export class PiAdapter implements Adapter {
       paths.add(path);
     }
     // An open session's file can be somewhere else (`--session-dir`); it's read wherever it is.
-    for (const l of live.values()) if ((!only || l.sessionId === only) && l.sessionFile && existsSync(l.sessionFile)) paths.add(l.sessionFile);
+    for (const l of live.values()) if ((!only || this.opts.exact || l.sessionId === only) && l.sessionFile && existsSync(l.sessionFile)) paths.add(l.sessionFile);
     for (const path of this.readers.keys()) if (!paths.has(path)) this.readers.delete(path);
     for (const path of this.skipped.keys()) if (!existsSync(path)) this.skipped.delete(path);
+    /** Another session's by the id in its header, so it's read no further. */
+    const other = (s: PiSession) => only !== undefined && s.id !== null && s.id !== only;
     const candidates = new Map<string, PiSession>();
     for (const path of paths) {
       let reader = this.readers.get(path);
@@ -222,15 +226,17 @@ export class PiAdapter implements Adapter {
           try { this.skipped.set(path, statSync(path, { bigint: true }).ino); } catch { /* gone: the next scan drops it */ }
           continue;
         }
-        if (only && reader.id !== null && reader.id !== only) continue;
-      }
-      this.readers.set(path, reader); reader.read();
+      } else if (other(reader)) reader.read(HEAD_BYTES); // replaced since, perhaps
+      this.readers.set(path, reader);
+      if (other(reader)) continue;
+      reader.read();
       if (!reader.id || !piSessionId(reader.id)) continue;
       const prior = candidates.get(reader.id);
       if (!prior || reader.mtime > prior.mtime) candidates.set(reader.id, reader);
     }
-    // Too old, hidden, open with no file yet, or in a file named for another: only reading them all says which.
-    if (only && !candidates.has(only)) { this.wide = true; return this.scan(); }
+    // Too old, hidden, open with no file yet, or in a file named for another: only reading them all says which. Unless
+    // every header was read.
+    if (only && !this.opts.exact && !candidates.has(only)) { this.wide = true; return this.scan(); }
     const ids = new Set<string>([...candidates.keys(), ...live.keys()]);
     const next = new Map<string, Row>();
     for (const id of ids) {

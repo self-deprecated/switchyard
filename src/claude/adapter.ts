@@ -35,7 +35,7 @@ export type Options = {
   configDir?: string; policy: Policy; db: string; stateDir: string; log: (m: string) => void; now?: () => number;
   /** How to run Claude Code: `claude` on PATH, or a program and its first arguments (`[node, fake.mjs]` in tests). */
   claudeCommand?: string[];
-  /** A one-shot read's session: no other transcript is opened (adapters.ts `AdapterOptions`). */
+  /** A one-shot call's session: no other transcript is opened (adapters.ts `AdapterOptions`). */
   only?: string;
   /** How long inactive sessions remain in the briefing. Live holders are always included. */
   days?: number;
