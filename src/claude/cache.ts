@@ -94,6 +94,8 @@ export class Cache {
         // Grown past what decides whether it's listed: decided again, on exactly that much.
         if (!state.head && now.size >= this.head) return null;
         const transcript = Transcript.restore(path, state, fd, log, own);
+        // As `read` has it, which this may not need: of a session's transcripts in several folders, the newest counts.
+        transcript.mtime = fstatSync(fd).mtime.toISOString();
         transcript.file = now; transcript.seen = { file: fileOf(now), to, sample };
         this.kept.set(path, { file, to, stub: state.stub });
         return transcript;
