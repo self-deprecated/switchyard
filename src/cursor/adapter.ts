@@ -6,7 +6,7 @@
 // editor's own chats are listed too once 10 & 2's hook is installed there (editor.ts), and take words once they're done.
 import { watch, existsSync, readdirSync, statSync, mkdirSync, openSync, closeSync, unlinkSync } from "node:fs";
 import type { FSWatcher } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { basename, join, resolve, sep } from "node:path";
 import { createHash } from "node:crypto";
 import type { ChildProcess } from "node:child_process";
 import type { Action, Adapter, CodingModel, FirstAsk, PastReply, Place, Receipt, Report, WorkItem } from "../contract.ts";
@@ -16,7 +16,7 @@ import { Store } from "../claude/store.ts";
 import { pidState, procStart, sessionId } from "../claude/registry.ts";
 import { spawnCommand } from "../command.ts";
 import type { ThreadDocContext } from "../documents.ts";
-import { addWorktree, firstAsk, folderOf, gitRoot, group, lastActive } from "../work.ts";
+import { addWorktree, firstAsk, folderOf, gitRoot, group, lastActive, seenFolders, type Stamp } from "../work.ts";
 import { CursorChat, PROMPT_CHARS } from "./chat.ts";
 import { bucketOf, cursorConfigDir, cursorDataDir } from "./paths.ts";
 import { openChats } from "./open.ts";
@@ -50,7 +50,8 @@ const OPEN = "It's open in Cursor, which 10 & 2 can't send to yet. Say it there,
 const NO_ASK = "Cursor runs edits without asking when 10 & 2 runs it, so this computer's settings don't allow it. Run `10and2 agents` on this computer and raise the permission ceiling to accept edits or higher (or update `maxRuntimeMode` in connector.json).";
 const MODELS_MS = 6 * 3600_000;
 
-type Row = { chat: CursorChat; editor?: undefined; cwd: string; open: boolean; item: WorkItem } | { chat?: undefined; editor: EditorChat; cwd: string; open: boolean; item: WorkItem };
+/** `seen`: which read of the chat it was made from (`CursorChat.seen`). */
+type Row = { chat: CursorChat; seen: Stamp | null; editor?: undefined; cwd: string; open: boolean; item: WorkItem } | { chat?: undefined; editor: EditorChat; cwd: string; open: boolean; item: WorkItem };
 const WORKING = "It's still working in Cursor, which takes nothing from 10 & 2 until it's done. Ask again then, or say it there.";
 const UNREACHED = "10 & 2 can't reach that chat in Cursor now. Say something in it there first.";
 /** The replies and asks a chat holds, whichever way it was read. */
@@ -89,6 +90,8 @@ export class CursorAdapter implements Adapter {
   private writes = new Set<Promise<Receipt>>();
   private models: CodingModel[] = [];
   private scannedAt = 0;
+  /** 10 & 2's own records as the rows were last made from them (`Store.version`). */
+  private records = "";
 
   constructor(opts: Options) {
     this.opts = opts; this.now = opts.now ?? Date.now;
@@ -138,17 +141,26 @@ export class CursorAdapter implements Adapter {
 
   private schedule = () => {
     if (this.closed || this.closing || this.debounce) return;
-    this.debounce = setTimeout(() => { this.debounce = null; this.safeScan(); }, 250); this.debounce.unref();
+    this.debounce = setTimeout(() => { this.debounce = null; this.safeScan(true); }, 250); this.debounce.unref();
   };
-  private fresh() { if (Date.now() - this.scannedAt >= (this.opts.readCacheMs ?? 1000)) this.scan(); }
-  private safeScan() { if (!this.closed) { try { this.scan(); } catch { this.opts.log("cursor: local scan failed; will retry"); } } }
+  private fresh() { if (Date.now() - this.scannedAt >= (this.opts.readCacheMs ?? 1000)) this.scan(true); }
+  private safeScan(look = false) { if (!this.closed) { try { this.scan(look); } catch { this.opts.log("cursor: local scan failed; will retry"); } } }
 
-  private scan(): void {
+  /**
+   * `look`, for reads and file events: the same scan, but a chat whose files haven't changed isn't read again, nor its row
+   * made again while all else it's made from is as it was. A computer can keep thousands, and a running one writes many
+   * times a second. Checks and actions, and the rescan every 30 s, read everything.
+   */
+  private scan(look = false): void {
     if (this.closed) return;
     this.scannedAt = Date.now();
     const policy = this.opts.policy;
     for (const run of this.store.runs()) if (run.pid && pidState(run.pid, run.procStart) === "dead") this.store.ended(run.sessionId, run.pid);
-    const open = this.opts.openChats?.(this.chatsDir) ?? openChats(this.chatsDir, undefined, this.opts.only);
+    const runs = new Set(this.store.runs().map((r) => r.sessionId)), records = this.store.version(), folders = seenFolders(policy);
+    // A one-shot call (`only`) never looks twice: it reads its one chat whenever it's asked.
+    const { only } = this.opts, prior = this.rows; look &&= !only;
+    const kept = look && records === this.records ? prior : null;
+    const open = this.opts.openChats?.(this.chatsDir) ?? openChats(this.chatsDir, undefined, only);
     const cutoff = this.now() - (this.opts.days ?? 14) * 86_400_000;
     const wanted = new Set<string>([this.configDir, this.chatsDir]);
     const seen = new Set<string>();
@@ -160,13 +172,13 @@ export class CursorAdapter implements Adapter {
       try { ids = readdirSync(bucket); } catch { continue; }
       wanted.add(bucket);
       for (const id of ids) {
-        if (!sessionId(id) || (this.opts.only && id !== this.opts.only)) continue;
-        const dir = join(bucket, id);
-        const ours = !!this.store.run(id);
-        try { if (statSync(join(dir, "meta.json")).mtimeMs < cutoff && !open.has(id) && !ours) continue; } catch { if (!ours) continue; }
+        if (!sessionId(id) || (only && id !== only)) continue;
+        // Added up by hand: with thousands of chats, `join` takes as long as looking at them.
+        const dir = bucket + sep + id, ours = runs.has(id);
+        try { if (statSync(`${dir}${sep}meta.json`).mtimeMs < cutoff && !open.has(id) && !ours) continue; } catch { if (!ours) continue; }
         let chat = this.chats.get(id);
         if (!chat || chat.dir !== dir) { chat = new CursorChat(id, dir); this.chats.set(id, chat); }
-        chat.read(this.dataDir);
+        if (!look || !chat.unchanged()) chat.read(this.dataDir);
         seen.add(id);
       }
     }
@@ -175,7 +187,10 @@ export class CursorAdapter implements Adapter {
     for (const [id, chat] of this.chats) {
       const m = chat.meta, cwd = m?.cwd;
       // A subagent's chat belongs to its parent's turn; one with nothing said yet isn't work.
-      if (!policy.cursor || !m || m.isSubagent || !cwd || !visible(policy, cwd)) continue;
+      if (!policy.cursor || !m || m.isSubagent || !cwd || !folders(cwd)) continue;
+      const was = kept?.get(id);
+      if (was?.chat && was.chat === chat && was.seen === chat.seen && chat.seen && !runs.has(id) && was.open === open.has(id) && was.item.group === folders(cwd)!.group
+        && !(was.item.snoozedUntil && Date.parse(was.item.snoozedUntil) <= this.now()) && Date.parse(was.item.updatedAt) >= cutoff) { next.set(id, was); wanted.add(chat.dir); continue; }
       // The chat is filed under its folder's hash: one filed elsewhere isn't where its meta says.
       if (basename(join(chat.dir, "..")) !== bucketOf(cwd)) continue;
       const overlay = this.store.overlay(id);
@@ -194,27 +209,26 @@ export class CursorAdapter implements Adapter {
         snoozedUntil: overlay.snoozedUntil && Date.parse(overlay.snoozedUntil) > this.now() && !newer(overlay.snoozedAt) ? overlay.snoozedUntil : null,
         parentId: null, pendingQuestion: false, questionId: null, lastRunAt, wroteAt: p.prompt ? updatedAt : null, createdAt: new Date(m.createdAtMs).toISOString(),
       };
-      next.set(id, { chat, cwd, open: held && !run, item });
+      next.set(id, { chat, seen: chat.seen, cwd, open: held && !run, item });
       // Its folder: Cursor rewrites meta.json there as the chat changes, and its WAL comes and goes as it's opened.
       wanted.add(chat.dir);
     }
-    for (const chat of policy.cursor ? this.editor.scan(cutoff, this.opts.only) : []) {
+    for (const chat of policy.cursor ? this.editor.scan(cutoff, only) : []) {
       const row = next.has(chat.id) ? null : this.editorRow(chat);
       if (row) next.set(chat.id, row);
     }
     for (const dir of this.editor.dirs()) if (existsSync(dir)) wanted.add(dir);
-    this.rows = next;
+    this.rows = next; this.records = records;
+    const roots = new Set([...next.values()].flatMap((row) => folders(row.cwd)?.root ?? []));
     this.roots.clear();
-    for (const row of next.values()) {
-      const root = gitRoot(row.cwd);
-      if (root && visible(policy, root)) this.roots.set(hash(root).slice(0, 12), root);
-    }
+    for (const root of roots) if (folders(root)) this.roots.set(hash(root).slice(0, 12), root);
     for (const root of registeredPlaces(policy)) {
       const id = hash(root).slice(0, 12);
       if (!this.roots.has(id)) this.roots.set(id, root);
     }
     const changed: string[] = [];
     for (const [id, row] of next) {
+      if (prior.get(id) === row) continue;
       const w = row.item, reply = projectionOf(row).replies[0];
       const key = JSON.stringify([w.status, w.title, w.settled, w.snoozedUntil, w.lastRunAt, row.open, reply?.messageId]);
       if (this.keys.get(id) !== key) changed.push(id);
@@ -237,6 +251,7 @@ export class CursorAdapter implements Adapter {
     } };
   }
   private watchPaths(wanted: Set<string>) {
+    let added = false;
     for (const [path, watcher] of this.watchers) if (!wanted.has(path)) { watcher.close(); this.watchers.delete(path); }
     for (const path of wanted) {
       if (this.watchers.has(path)) continue;
@@ -248,9 +263,15 @@ export class CursorAdapter implements Adapter {
           this.schedule();
         });
         watcher.on("error", () => { watcher.close(); this.watchers.delete(path); this.schedule(); });
-        this.watchers.set(path, watcher);
+        this.watchers.set(path, watcher); added = true;
       } catch { /* the periodic scan covers it */ }
     }
+    // A one-shot call is over before it matters.
+    if (!added || this.opts.only) return;
+    // On macOS a new watch is live only a moment after it's made (pi/adapter.ts): one more look sees what changed meanwhile,
+    // no sooner than that takes, whatever was already due. That one watches nothing new, so it's the last.
+    if (this.debounce) clearTimeout(this.debounce);
+    this.debounce = null; this.schedule();
   }
 
   places(): Place[] {
