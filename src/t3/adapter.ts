@@ -44,6 +44,9 @@ const M = {
 const LAUNCH_SEEN_MS = 5000;
 /** How long a launch waits for T3's settings before starting on the project's own model instead. */
 const SETTINGS_MS = 10_000;
+/** How long `start` waits for a T3 that neither fails nor sends its threads. Claude Code gets as long for its version. */
+const START_MS = 10_000;
+const NOT_CONNECTED = "T3 is not connected right now.";
 const NO_ANSWERS = "T3 Code is asking a question, and this computer doesn't let 10 & 2 answer them. Answer it in T3 Code.";
 const NO_STEERING = "It's still running in T3 Code, and this computer doesn't let 10 & 2 send to a running thread. Try again once it's done.";
 /** How often T3's config is read for the models each project offers, besides at connect and at each launch. */
@@ -1094,6 +1097,9 @@ export class T3Adapter implements Adapter {
   private ready: Promise<void>;
   private markReady!: () => void;
   private failReady!: (e: Error) => void;
+  /** T3 isn't there now, or not in time: what `start` ends on when the threads don't come first. */
+  private readonly absent: Promise<void>;
+  private away!: () => void;
   private closed = false;
   /** The first thread list has arrived. */
   private loaded = false;
@@ -1157,13 +1163,20 @@ export class T3Adapter implements Adapter {
       this.failReady = reject;
     });
     this.ready.catch(() => {}); // start() reports it
+    this.absent = new Promise((resolve) => { this.away = resolve; });
   }
 
+  /**
+   * Ends once the threads are here or T3 is found not to be, as Codex's does: a host's other agents don't wait for T3 to
+   * be opened. It goes on connecting by itself, `isLoaded` false until then, and listeners hear when the threads come.
+   * One request has nothing after `start`, so there it waits for a T3 that's starting (`onceMs`).
+   */
   async start(): Promise<void> {
-    try {
-      await this.connect();
-      await this.ready;
-    } finally { clearTimeout(this.deadline); }
+    const loaded = this.connect().then(() => this.ready);
+    if (this.opts.onceMs === undefined) this.deadline = setTimeout(this.away, START_MS);
+    try { await (this.opts.onceMs === undefined ? Promise.race([loaded, this.absent]) : loaded); }
+    finally { clearTimeout(this.deadline); }
+    if (this.closed) return;
     // Revoking a T3 session doesn't close an open socket (spike finding), so check it ourselves.
     this.authCheck = setInterval(() => void this.checkAuth(), 5 * 60_000);
     this.authCheck.unref();
@@ -1755,7 +1768,7 @@ export class T3Adapter implements Adapter {
   async markRead(itemId: string, watermark: string, idempotencyKey: string): Promise<Receipt | "unsupported"> {
     if (!this.itemVisible(itemId)) return { ok: false, error: "That thread is outside 10 & 2's visible projects." };
     // Until a snapshot has come, it isn't known whether this T3 tracks visits: try again later.
-    if (!this.loaded || !this.client) return { ok: false, error: "T3 is not connected right now." };
+    if (!this.loaded || !this.client) return { ok: false, error: NOT_CONNECTED };
     if (!this.visits) return "unsupported";
     // T3 keeps the later of this and what it has, so a retry or a stale watermark never marks a thread unread.
     return this.dispatch({ type: "thread.visit", commandId: idempotencyKey, threadId: itemId, visitedAt: watermark });
@@ -1964,10 +1977,13 @@ export class T3Adapter implements Adapter {
   }
 
   private requireVisible(id: string) {
+    if (!this.loaded) throw new Error(NOT_CONNECTED);
     if (!this.itemVisible(id)) throw new Error("That thread is outside 10 & 2's visible projects.");
   }
 
   async check(action: Action): Promise<string | null> {
+    // No threads yet says nothing of this one: not that it's hidden, or gone.
+    if (!this.loaded) return NOT_CONNECTED;
     const allowed = action.kind === "start_work" ? this.projectVisible(action.placeId) : this.itemVisible(action.itemId);
     if (!allowed) return "That project is outside 10 & 2's visible projects, or is no longer in T3.";
     // A held command: words that would let it run are refused (only the release path can), as is a tap on an earlier
@@ -2049,7 +2065,7 @@ export class T3Adapter implements Adapter {
    * (T3's Stop button semantics: interrupts the active run, holds its queue, and stops delegated tasks under it).
    */
   private async stopThread(threadId: string, commandId: string): Promise<Receipt> {
-    if (!this.client || !this.loaded) return { ok: false, error: "T3 is not connected right now." };
+    if (!this.client || !this.loaded) return { ok: false, error: NOT_CONNECTED };
     let stoppedGate = false;
     if (this.gates.has(threadId)) {
       stoppedGate = await this.gates.stopWith(threadId, "Stopped from 10 & 2.");
@@ -2129,7 +2145,7 @@ export class T3Adapter implements Adapter {
 
   private async launch(action: Extract<Action, { kind: "start_work" }>, commandId: string): Promise<Receipt> {
     if (this.revoked) return { ok: false, error: "10 & 2's access to T3 was revoked." };
-    if (!this.client || !this.loaded) return { ok: false, error: "T3 is not connected right now." };
+    if (!this.client || !this.loaded) return { ok: false, error: NOT_CONNECTED };
     if (!this.projectInfo.has(action.placeId)) return { ok: false, error: "That project is no longer in T3." };
     let config: T3Config | null = null;
     try { config = await this.readConfig(); } catch (e) {
@@ -2139,7 +2155,7 @@ export class T3Adapter implements Adapter {
     // T3 may have gone, or dropped the project, while its settings were read (or the worktree's start was found):
     // nothing has been sent yet.
     const gone = (): Receipt | null => this.revoked ? { ok: false, error: "10 & 2's access to T3 was revoked." }
-      : !this.client ? { ok: false, error: "T3 is not connected right now." }
+      : !this.client ? { ok: false, error: NOT_CONNECTED }
       : !this.projectInfo.has(action.placeId) ? { ok: false, error: "That project is no longer in T3." } : null;
     const stopped = gone();
     if (stopped) return stopped;
@@ -2196,7 +2212,7 @@ export class T3Adapter implements Adapter {
 
   private async dispatch(command: Record<string, unknown>): Promise<Receipt> {
     if (this.revoked) return { ok: false, error: "10 & 2's access to T3 was revoked." };
-    if (!this.client) return { ok: false, error: "T3 is not connected right now." };
+    if (!this.client) return { ok: false, error: NOT_CONNECTED };
     try {
       await this.client.request(M.dispatchCommand, command);
       return { ok: true };
@@ -2213,6 +2229,7 @@ export class T3Adapter implements Adapter {
 
   async close(): Promise<void> {
     this.closed = true;
+    this.away();
     this.gates.close();
     if (this.authCheck) clearInterval(this.authCheck);
     if (this.configCheck) clearInterval(this.configCheck);
@@ -2320,6 +2337,7 @@ export class T3Adapter implements Adapter {
             else this.failReady(err);
             return;
           }
+          this.away();
           setTimeout(() => void this.connect(), this.retryMs);
           this.retryMs = Math.min(this.retryMs * 2, 30_000);
         });
@@ -2338,6 +2356,7 @@ export class T3Adapter implements Adapter {
           await new Promise((r) => setTimeout(r, issued ? ONCE_RETRY_MS : 1000));
           continue;
         }
+        this.away();
         // T3 isn't running here, and asking again is nearly free: look every second, so it's fresh as soon as T3 is back,
         // and less often once it's closed for longer than a restart. Said once, not each time. Anything else (a slow
         // start, another host, its CLI failing) keeps backing off.
