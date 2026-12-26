@@ -147,6 +147,8 @@ export class OpenCodeAdapter implements Adapter {
   private healthyPorts = new Map<number, { ok: boolean; at: number }>();
   private rescan: NodeJS.Timeout | null = null;
   private debounce: NodeJS.Timeout | null = null;
+  /** Set while the rows go by an answer of the processes' that was used again: the look for when it's too old to. */
+  private recheck: NodeJS.Timeout | null = null;
   private scanning: Promise<void> | null = null;
   private again = false;
   private forceLive = false;
@@ -195,7 +197,9 @@ export class OpenCodeAdapter implements Adapter {
   private async safeScan(live = false) { if (!this.closed) { try { await this.scan(live); } catch { this.opts.log("opencode: local scan failed; will retry"); } } }
   /**
    * One scan at a time; a scan asked for meanwhile runs once more after it. The processes are asked again at most once
-   * a second (a streaming reply writes the database many times a second), or always when `live` (before acting).
+   * a second (a streaming reply writes the database many times a second), or always when `live` (before acting, or once
+   * one said its state changed). A scan that goes by their last answer may be about news that answer is too old to have,
+   * and nothing else need follow: so another look comes once that second is over, unless they're asked before.
    */
   private scan(live = false): Promise<void> {
     this.forceLive ||= live;
@@ -204,8 +208,10 @@ export class OpenCodeAdapter implements Adapter {
       try {
         do {
           this.again = false;
-          const probeNow = this.forceLive || Date.now() - this.liveAt >= (this.opts.readCacheMs ?? 1000);
+          const left = this.liveAt + (this.opts.readCacheMs ?? 1000) - Date.now(), probeNow = this.forceLive || left <= 0;
           this.forceLive = false;
+          if (this.recheck) clearTimeout(this.recheck);
+          this.recheck = probeNow ? null : setTimeout(this.schedule, left); this.recheck?.unref();
           await this.scanOnce(probeNow);
         } while (this.again && !this.closed);
       } finally { this.scanning = null; }
@@ -418,7 +424,7 @@ export class OpenCodeAdapter implements Adapter {
       } catch { /* Not there yet: the periodic rescan finds it. */ }
     }
   }
-  /** Each reachable process's event stream: a change there (busy, idle, a question) rescans at once. */
+  /** Each reachable process's event stream: a change there (busy, idle, a question), or its end, rescans at once. */
   private follow(live: Live) {
     if (this.closing || this.closed) return;
     const wanted = new Map(live.endpoints.map((e) => [endpointKey(e), e]));
@@ -426,9 +432,12 @@ export class OpenCodeAdapter implements Adapter {
     for (const [key, ep] of wanted) {
       if (this.streams.has(key) || Date.now() - (this.streamTried.get(key) ?? 0) < 5000) continue;
       this.streamTried.set(key, Date.now());
+      // Only the process knows what it's doing or asks, so news of that has the next look ask it, however lately one did.
+      const ask = () => { this.forceLive = true; this.schedule(); };
       const stop = events(ep, ep.via === "serve" ? "/global/event" : "/event", (type) => {
-        if (/^(session\.(status|idle|error|created|updated|deleted)|message\.updated|permission\.|question\.)/.test(type)) this.schedule();
-      }, () => { if (this.streams.get(key)?.stop === stop) this.streams.delete(key); });
+        if (/^(session\.(status|idle|error)|permission\.|question\.)/.test(type)) ask();
+        else if (/^(session\.(created|updated|deleted)|message\.updated)/.test(type)) this.schedule();
+      }, () => { if (this.streams.get(key)?.stop === stop) { this.streams.delete(key); ask(); } });
       this.streams.set(key, { stop, endpoint: ep });
     }
     for (const key of this.streamTried.keys()) if (!wanted.has(key)) this.streamTried.delete(key);
@@ -809,6 +818,7 @@ export class OpenCodeAdapter implements Adapter {
   private async stop(): Promise<void> {
     if (this.rescan) clearInterval(this.rescan);
     if (this.debounce) clearTimeout(this.debounce);
+    if (this.recheck) clearTimeout(this.recheck);
     for (const w of this.watchers.values()) w.close(); this.watchers.clear();
     for (const s of this.streams.values()) s.stop(); this.streams.clear();
     await Promise.allSettled([...this.writes]);
