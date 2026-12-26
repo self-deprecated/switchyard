@@ -12,7 +12,7 @@ import { openChats } from "../src/cursor/open.ts";
 import { bucketOf, transcriptPaths } from "../src/cursor/paths.ts";
 import type { Policy } from "../src/policy.ts";
 import { nodeCommand, removeDir } from "./fixtures/platform.ts";
-import { ago, away, DAY, follows, git, lost, observed, pause, refused, seeded, settle, shown, silent, traced } from "./fixtures/rescan.ts";
+import { acts, ago, away, countsScans, DAY, follows, git, lost, meanwhile, observed, pause, QUIET, quiet, refused, seeded, settle, shown, silent, stillAt, traced } from "./fixtures/rescan.ts";
 
 /** Every chat read, by its folder. */
 const log: string[] = [];
@@ -58,7 +58,7 @@ test("a read or an event reads only the chats that changed, and gives what readi
   assert.equal(x.did.full, 0); x.same();
   // Its transcript alone, without its meta.json; and each to the same size and time, within the tick it was last read in.
   x.line(two.path, { type: "turn_ended", status: "error" }); assert.deepEqual(x.looked(), { reads: [two.dir], heard: [{ ids: [two.id], urgent: false }] }); x.same();
-  const at = new Date();
+  const at = new Date(); stillAt(t, at);
   for (const title of ["Title 1", "Title 2"]) { x.meta(two, { title }); utimesSync(join(two.dir, "meta.json"), at, at); x.look(); assert.equal(x.a.rows.get(two.id).item.title, title); x.same(); }
 });
 
@@ -66,11 +66,33 @@ test("a check and an action still read everything, and a read within a second us
   const x = await six(t), one = x.s[0], all = x.s.map((c) => c.dir).sort(); x.deaf(); x.clock.now += 1000;
   const reads = async (go: () => Promise<unknown>) => { log.length = x.did.full = 0; await go(); return [x.did.full, [...new Set(log)].sort()]; };
   assert.deepEqual(await reads(() => x.adapter.check({ kind: "follow_up", itemId: one.id, message: "Go on." })), [1, all]);
-  assert.deepEqual(await reads(() => x.adapter.execute({ kind: "settle", itemId: one.id }, "k1")), [2, all]);
-  assert.equal(x.a.rows.get(one.id).item.settled, true);
+  assert.deepEqual(await reads(() => x.adapter.execute({ kind: "stop", itemId: one.id }, "k1")), [1, all]);
+  await x.adapter.execute({ kind: "settle", itemId: one.id }, "k2");
   x.a.opts.readCacheMs = 60_000; x.look(); x.say(one, "New?", "Newer.");
   assert.equal((await x.adapter.list()).find((i) => i.id === one.id)!.settled, true); assert.equal((await x.adapter.report(one.id)).text, "Synthetic answer.");
   x.a.scannedAt -= 60_000; assert.equal((await x.adapter.report(one.id)).text, "Newer.");
+});
+
+test("an action that sends nothing looks at its own chat, and one that sends has everything read", async (t) => {
+  const x = await six(t), [one, two, three, four] = x.s, check = (id: string) => x.a.check({ kind: "settle", itemId: id }); x.deaf(); x.clock.now += 1000;
+  // Only its own files are read, and it's judged by what they say now. One that's gone, was archived by another process, or
+  // can't be seen now is refused as ever.
+  x.say(one, "On?", "Newest."); x.say(two, "On?", "Later."); log.length = 0;
+  assert.equal(await check(one.id), null); assert.deepEqual([...new Set(log)], [one.dir]); assert.equal(x.a.rows.get(one.id).chat.projection.replies[0].text, "Newest.");
+  rmSync(two.dir, { recursive: true }); assert.match((await check(two.id))!, /isn't visible/); x.same();
+  const at = new Date(x.clock.now + 60_000).toISOString(); x.beside.store.apply(three.id, "archive", at); assert.match((await check(three.id))!, /isn't visible/); x.same();
+  const projects = x.policy.projects; x.policy.projects = []; assert.match((await check(one.id))!, /isn't visible/); x.policy.projects = projects; assert.equal(await check(one.id), null); x.same();
+  // An editor's chat, which has no folder of its own; and one Cursor opens meanwhile.
+  const id = randomUUID(); mkdirSync(join(x.home, "10and2", "chats"), { recursive: true }); x.line(x.editor(id), { e: "ask", at: new Date(x.clock.now).toISOString(), text: "In the editor.", roots: [x.cwd] }); x.look();
+  x.line(x.editor(id), { e: "end", at: new Date(x.clock.now).toISOString(), status: "completed" }); assert.deepEqual(await x.a.execute({ kind: "settle", itemId: id }, "k0"), { ok: true });
+  assert.deepEqual([x.a.rows.get(id).item.status, x.a.rows.get(id).item.settled], ["completed", true]); x.same();
+  writeFileSync(x.wal(one), ""); assert.equal(await check(one.id), null); assert.equal(x.a.rows.get(one.id).open, true); rmSync(x.wal(one)); assert.equal(await check(one.id), null); assert.equal(x.a.rows.get(one.id).open, false); x.same();
+  // Either kind whose file is too old by now.
+  const five = x.s[4]; ago(join(five.dir, "meta.json"), 40 * DAY); assert.match((await check(five.id))!, /isn't visible/); x.same(); ago(x.editor(id), 40 * DAY); assert.match((await check(id))!, /isn't visible/); x.same();
+  // What another process wrote at the same moment is still seen at the next look, whatever this one wrote since.
+  meanwhile(x.a, () => x.beside.store.apply(four.id, "settle", at)); assert.deepEqual(await x.a.execute({ kind: "snooze", itemId: one.id, until: at }, "k1"), { ok: true }); x.look(); assert.equal(x.a.rows.get(four.id).item.settled, true); x.same();
+  x.rest(); x.clock.now += 1000; x.a.scan(); const ids = [one.id, ...[...x.a.rows.keys()].filter((i) => i !== one.id)];
+  await countsScans(x.a, ids, () => x.clock.now, [{ kind: "follow_up", itemId: one.id, message: "Go on." }, { kind: "stop", itemId: one.id }, { kind: "start_work", placeId: "none", message: "Go.", profile: { name: "n", runtimeMode: "full-access", workspace: "root", interactionMode: "default" } } as any], 1);
 });
 
 test("a file the system refused for a moment is read at the next look", async (t) => {
@@ -149,6 +171,7 @@ test("after any changes, all of their events lost, a look leaves nothing for a s
   const editors = [randomUUID(), randomUUID()]; mkdirSync(join(x.home, "10and2", "chats"), { recursive: true }); mkdirSync(join(x.home, "10and2", "waiting"), { recursive: true });
   const waiting = (id: string) => join(x.home, "10and2", "waiting", `${id}.json`);
   await lost(t, x, r, {
+    ...Object.fromEntries(QUIET.map((kind) => [kind, async () => { const id = x.a.rows.size && r.rnd() < 0.8 ? r.pick([...x.a.rows.keys()] as string[]) : there().id; await acts(x.a, quiet(kind, id, x.clock.now) as any, `act-${++k}`, x.heard, r.rnd, `${kind} (RESCAN_SEED=${r.seed})`); }])),
     ...Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`write ${i}`, () => { const c = there(); x.say(c, `p${++k}`, `r${k}`); now(c); }])),
     "mid-turn": () => x.say(there(), `p${++k}`), "transcript only": () => x.line(there().path, { type: "turn_ended", status: r.pick(["success", "error", "aborted"]) }), "meta only": () => x.meta(there(), r.pick([{ title: `Title ${++k}` }, { isSubagent: true }, { isSubagent: false }, { hasConversation: false }, { hasConversation: true }, { cwd: r.pick(cwds) }])),
     corrupt: () => appendFileSync(there().path, "{half a line"), "line end": () => appendFileSync(there().path, "\n"), empty: () => writeFileSync(there().path, ""), "no meta": () => rmSync(join(there().dir, "meta.json"), { force: true }), "corrupt meta": () => writeFileSync(join(there().dir, "meta.json"), "{"),
