@@ -782,7 +782,7 @@ export class ClaudeAdapter implements Adapter {
     // One Claude Code will hold for the user's approval needs no long wait (unless its settings accept every message).
     const held = heldFor(sessionMode, mode);
     const deadline = Date.now() + Math.min(this.opts.acceptanceTimeoutMs ?? 15_000, held ? 3000 : Infinity);
-    while (Date.now() < deadline) {
+    for (let looked = 0; looked < deadline;) { looked = Date.now(); // One look after the deadline: this process may have been frozen past it.
       // A transcript that wasn't there before the message is new: all of it counts.
       if (!lines && (path = this.findTranscript(id))) lines = new TranscriptLines(path);
       for (const r of lines?.read() ?? []) {
@@ -922,7 +922,7 @@ export class ClaudeAdapter implements Adapter {
     // The supervisor starts the session's own process before its first record, so this waits twice as long.
     const deadline = Date.now() + 2 * (this.opts.acceptanceTimeoutMs ?? 15_000);
     let lines: TranscriptLines | null = previous?.path ? new TranscriptLines(previous.path, baseline) : null, path = previous?.path ?? null;
-    while (Date.now() < deadline) {
+    for (let looked = 0; looked < deadline;) { looked = Date.now(); // One look after the deadline: this process may have been frozen past it.
       if (!lines) {
         path = this.findTranscript(short);
         if (path) lines = new TranscriptLines(path);
@@ -1008,7 +1008,7 @@ export class ClaudeAdapter implements Adapter {
     let transcript = transcriptPath ? new TranscriptLines(transcriptPath, baseline) : null, searched = 0;
     let init = false, replay = false, recorded = false;
     const deadline = Date.now() + (this.opts.acceptanceTimeoutMs ?? 15_000);
-    while (Date.now() < deadline) {
+    for (let looked = 0; looked < deadline;) { looked = Date.now(); // One look after the deadline: this process may have been frozen past it.
       for (const r of output.read()) {
         if (r.type === "system" && r.subtype === "init" && r.session_id === id) init = true;
         if (r.type === "user" && r.session_id === id && r.uuid === messageId && typedUser(r) === action.message) replay = true;
