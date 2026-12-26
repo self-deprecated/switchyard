@@ -237,7 +237,8 @@ for (const agent of AGENTS) {
     const projects = x.policy.projects; x.policy.projects = []; assert.match((await check(one))!, /isn't visible/); x.policy.projects = projects; assert.equal(await check(one), null); x.same();
     // What another process wrote at the same moment is still seen at the next look, whatever this one wrote since.
     meanwhile(x.a, () => x.beside.store.apply(four.id, "settle", at)); assert.deepEqual(await x.a.execute({ kind: "snooze", itemId: one.id, until: at }, "k1"), { ok: true }); x.look(); assert.equal(x.a.rows.get(four.id).item.settled, true); x.same();
-    x.rest(); x.a.scan(); x.clock.now += 1000; const ids = [one.id, ...[...x.a.rows.keys()].filter((id) => id !== one.id)];
+    // Past all that was written above, which has the real time, however slow the machine.
+    x.rest(); x.a.scan(); x.clock.now = Date.now() + 1000; const ids = [one.id, ...[...x.a.rows.keys()].filter((id) => id !== one.id)];
     await countsScans(x.a, ids, () => x.clock.now, [{ kind: "follow_up", itemId: one.id, message: "Go on." }, { kind: "stop", itemId: one.id }, { kind: "start_work", placeId: "none", message: "Go.", profile: { name: "n", runtimeMode: "full-access", workspace: "root", interactionMode: "default" } } as any]);
   });
 
