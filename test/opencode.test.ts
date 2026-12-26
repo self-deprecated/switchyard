@@ -3,7 +3,8 @@
 // 127.0.0.1 with a token), and Driver's own `opencode serve` (a fake command on TCP). No real OpenCode, no network.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFile, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { DatabaseSync, StatementSync } from "node:sqlite";
 import { createServer } from "node:net";
 import { createServer as createHttpServer } from "node:http";
@@ -14,7 +15,7 @@ import type { TestContext } from "node:test";
 import { OpenCodeAdapter, answersFor, openCodeCounts, sameFolder } from "../src/opencode/adapter.ts";
 import { installOpenCodePlugin, openCodePluginStatus, uninstallOpenCodePlugin, MARKER, pluginSource } from "../src/opencode/plugin.ts";
 import { reach, sessionRules, serveCeiling, evaluate, wildcard } from "../src/opencode/rules.ts";
-import { alive, call, parseProc, pluginEndpoints } from "../src/opencode/live.ts";
+import { alive, call, parseProc, pluginEndpoints, processes } from "../src/opencode/live.ts";
 import { fromStorage, runSteps, withDb } from "../src/opencode/db.ts";
 import { Serve } from "../src/opencode/serve.ts";
 import type { Rule } from "../src/opencode/rules.ts";
@@ -23,7 +24,7 @@ import type { Action, LaunchProfile } from "../src/contract.ts";
 import { FakeDb } from "./fixtures/opencode/db.ts";
 import { fakeOpenCode, AGENTS } from "./fixtures/opencode/server.ts";
 import { fakeBun } from "./fixtures/opencode/bun.ts";
-import { assertPrivate, nodeCommand, removeDir, SLOW, WINDOWS } from "./fixtures/platform.ts";
+import { assertPrivate, NODE, nodeCommand, removeDir, SLOW, WINDOWS } from "./fixtures/platform.ts";
 import { Local } from "../src/local.ts";
 import { ANSWERED } from "../src/util.ts";
 
@@ -862,6 +863,36 @@ test("stop aborts a busy OpenCode session and refuses an idle one", async (t) =>
   assert.deepEqual(await h.adapter.execute({ kind: "stop", itemId: id }, "stop-busy"), { ok: true });
   assert.equal(fake.writes().at(-1)?.path, `/session/${id}/abort`);
   assert.equal((await h.adapter.list())[0]!.status, "completed");
+});
+
+/** Freezes this process for `ms` in a file's callback, as a slow disk or a sleeping computer does: its timers then run before it reads its sockets. */
+const freeze = (ms: number) => readFile(import.meta.filename, () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms));
+
+test("a reply that came while this process was frozen past the timeout is read, a long one whole; one that never comes still times out", async (t) => {
+  // Its own process, so it answers meanwhile: at once, with as many KB as asked, or never.
+  const server = spawn(NODE, ["-e", `require("node:http").createServer((q, r) => { if (q.url !== "/never") setTimeout(() => r.end(JSON.stringify("x".repeat(1024 * q.url.slice(1)))), 30); })
+    .listen(0, "127.0.0.1", function () { console.log(this.address().port); })`], { stdio: ["ignore", "pipe", "inherit"] });
+  t.after(() => { server.kill(); });
+  const port = await new Promise((r) => server.stdout.once("data", r));
+  const ep = { via: "port", kind: "tui", pid: 1, url: `http://127.0.0.1:${String(port).trim()}`, directory: null, sessions: {}, startedAt: 0 } as const;
+  for (const kb of [1, 8000]) {
+    const reply = call(ep, "GET", `/${kb}`, { timeoutMs: 300 });
+    setTimeout(() => freeze(700), 25);
+    assert.equal((await reply).body.length, kb * 1024);
+  }
+  const never = call(ep, "GET", "/never", { timeoutMs: 300 });
+  setTimeout(() => freeze(700), 25);
+  await assert.rejects(never, /timed out/);
+});
+
+test("a `ps` that ended while this process was frozen past its timeout is still read", { skip: WINDOWS && "no ps there" }, async (t) => {
+  const h = harness(t), bin = join(h.root, "bin"), path = process.env.PATH;
+  mkdirSync(bin); writeFileSync(join(bin, "ps"), `#!/bin/sh\nsleep 0.1\necho "${process.ppid} opencode ${h.cwd}"\n`); chmodSync(join(bin, "ps"), 0o755);
+  t.after(() => { process.env.PATH = path; });
+  process.env.PATH = `${bin}:${path}`;
+  const found = processes();
+  setTimeout(() => freeze(3200), 25);
+  assert.deepEqual((await found).map((p) => p.pid), [process.ppid]);
 });
 
 test("OpenCode 2 starts and interrupts Driver's own turn, leaving other sessions alone", async (t) => {
