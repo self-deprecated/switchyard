@@ -10,14 +10,14 @@ import { createHash } from "node:crypto";
 import type { Action, ActionKind, Adapter, FirstAsk, PastReply, Place, Receipt, Report, WorkItem } from "../contract.ts";
 import { allows, answers, ceilingFor, ceilingRefusal, registeredPlaces, steers, visible, withinCeiling } from "../policy.ts";
 import type { Policy, RuntimeMode } from "../policy.ts";
-import { Store } from "../claude/store.ts";
+import { Store, type Overlay } from "../claude/store.ts";
 import { Tested } from "../checks.ts";
 import { t3Cwd } from "../claude/transcript.ts";
 import type { ThreadDocContext } from "../documents.ts";
 import { addWorktree, firstAsk, folderOf, gitRoot, group, lastActive } from "../work.ts";
 import { ANSWERED, choicesOf, promptRefusal } from "../util.ts";
-import { childAncestors, dbPathFor, iso, isRunSession, messages, newUserMessages, nothingKept, projectRoots, questionsOf, runSteps, sessions, userMessageIds, view, withDb } from "./db.ts";
-import type { Asked, Kept, SessionRow, View } from "./db.ts";
+import { childAncestors, dbPathFor, iso, isRunSession, lastRows, messages, newUserMessages, nothingKept, projectRoots, questionsOf, runSteps, sessions, userMessageIds, view, withDb, writtenAfter } from "./db.ts";
+import type { Asked, Kept, Last, SessionRow, View } from "./db.ts";
 import { driverSessions, readTurnHistory, v2Only } from "./v2.ts";
 import { activeSessions, alive, call, CallError, defaultLiveDir, endpointKey, events, healthy, pluginEndpoints, processes, timedOut } from "./live.ts";
 import type { Endpoint, Proc } from "./live.ts";
@@ -97,6 +97,11 @@ export function answersFor(questions: Asked[], words: string): string[][] {
 }
 /** How long after a session's last change its rows stay in memory, so the next change needn't read them all. */
 const KEEP_ROWS_MS = 10 * 60_000;
+/** How long reads share one listing of processes, as the other agents' do (acp/processes.ts). A send takes its own. */
+const LISTING_MS = 10_000;
+/** While OpenCode writes, every session is read this often, and only the ones with new rows in between (`look`). */
+const WHOLE_MS = 3000;
+const NO_OVERLAY: Overlay = { settledAt: null, snoozedAt: null, snoozedUntil: null, archived: 0 };
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const untitled = (t: string) => !t.trim() || /^New session - \d{4}-\d\d-\d\dT/.test(t);
 function subagentProgress(titles: string[]): string {
@@ -158,6 +163,19 @@ export class OpenCodeAdapter implements Adapter {
   private scanning: Promise<void> | null = null;
   private again = false;
   private forceLive = false;
+  /** What the next scan is for: every session, or only these and (`written`) the ones with new rows. */
+  private whole = false;
+  private asked = new Set<string>();
+  private written = false;
+  /** The newest rows as the last whole scan began. Null for the next to be whole. */
+  private seen: Last | null = null;
+  /** When a narrow scan last read each session. */
+  private readAt = new Map<string, number>();
+  /** When a whole scan last began, the one due after narrow ones, and when something last changed. */
+  private wholeAt = 0;
+  private due: NodeJS.Timeout | null = null;
+  private changedAt = 0;
+  private listed: { at: number; procs: Proc[] } | null = null;
   private liveAt = 0;
   private scannedAt = 0;
   private writes = new Set<Promise<Receipt>>();
@@ -195,30 +213,56 @@ export class OpenCodeAdapter implements Adapter {
   get isLoaded(): boolean { return this.loaded; }
   connected(): boolean { return this.loaded && !this.closed && !this.closing && this.opts.policy.opencode && (existsSync(this.dbPath) || this.roots.size > 0); }
 
-  private schedule = () => {
+  private schedule = (whole = false) => {
     if (this.closed || this.closing || this.debounce) return;
-    this.debounce = setTimeout(() => { this.debounce = null; void this.safeScan(this.v2); }, 250); this.debounce.unref();
+    this.debounce = setTimeout(() => { this.debounce = null; void this.look(whole); }, 250); this.debounce.unref();
   };
-  private async fresh() { if (Date.now() - this.scannedAt >= (this.opts.readCacheMs ?? 1000)) await this.scan(); }
-  private async safeScan(live = false) { if (!this.closed) { try { await this.scan(live); } catch { this.opts.log("opencode: local scan failed; will retry"); } } }
+  /**
+   * Something changed, or a new watch may have missed that it did (`whole`). Every session is read, unless they were a
+   * moment ago: a running turn writes many times a second. Then only those with new rows since are (a turn starts, goes on
+   * and ends with new rows), and the rest is seen when a whole scan is next due: an old row edited or deleted, a rename.
+   */
+  private async look(whole = false): Promise<void> {
+    const now = Date.now(), wait = this.wholeAt + WHOLE_MS - now;
+    this.changedAt = now;
+    if (whole || wait <= 0) {
+      if (this.due) clearTimeout(this.due);
+      this.due = null;
+      return this.safeScan(this.v2);
+    }
+    // Not needed when a list, say, has read them all since the last change.
+    this.due ??= setTimeout(() => { this.due = null; if (this.scannedAt <= this.changedAt) void this.safeScan(); }, wait); this.due.unref();
+    this.written = true;
+    await this.safeScan(this.v2, false);
+  }
+  /** Before a read: of every session, or only of `id`, whose rows are then all looked at. */
+  private async fresh(id?: string) {
+    const old = this.opts.readCacheMs ?? 1000, at = Math.max(this.scannedAt, (id !== undefined && this.readAt.get(id)) || 0);
+    if (Date.now() - at < old) return;
+    if (id !== undefined) this.asked.add(id);
+    await this.scan(false, id === undefined);
+  }
+  private async safeScan(live = false, whole = true) { if (!this.closed) { try { await this.scan(live, whole); } catch { this.opts.log("opencode: local scan failed; will retry"); } } }
   /**
    * One scan at a time; a scan asked for meanwhile runs once more after it. The processes are asked again at most once
    * a second (a streaming reply writes the database many times a second), or always when `live` (before acting, or once
    * one said its state changed). A scan that goes by their last answer may be about news that answer is too old to have,
    * and nothing else need follow: so another look comes once that second is over, unless they're asked before.
    */
-  private scan(live = false): Promise<void> {
-    this.forceLive ||= live;
+  private scan(live = false, whole = true): Promise<void> {
+    this.forceLive ||= live; this.whole ||= whole || this.v2 || !!this.opts.only;
     if (this.scanning) { this.again = true; return this.scanning; }
     this.scanning = (async () => {
       try {
         do {
           this.again = false;
           const left = this.liveAt + (this.opts.readCacheMs ?? 1000) - Date.now(), probeNow = this.forceLive || left <= 0;
-          this.forceLive = false;
+          const some = this.whole ? null : { ids: [...this.asked], written: this.written };
+          if (this.whole) this.wholeAt = Date.now();
+          this.forceLive = this.whole = this.written = false; this.asked.clear();
           if (this.recheck) clearTimeout(this.recheck);
           this.recheck = probeNow ? null : setTimeout(this.schedule, left); this.recheck?.unref();
-          await this.scanOnce(probeNow);
+          await this.scanOnce(probeNow, some);
         } while (this.again && !this.closed);
       } finally { this.scanning = null; this.needed = []; }
     })();
@@ -263,7 +307,13 @@ export class OpenCodeAdapter implements Adapter {
     // OpenCode announcing itself, so it's also known by the mark it was started with.
     const ours = this.serve.pid, mark = this.serve.mark;
     const plugin = pluginEndpoints(this.liveDir).filter((e) => e.pid !== ours && !(mark && e.driverServe === mark));
-    const procs = this.opts.scanProcesses === false ? [] : await processes();
+    // Only for terminals without the plugin. One opened since the listing shows at the next; one closed since is gone. What
+    // a send, a stop or new work waits for (`needed`) is listed anew.
+    if (this.opts.scanProcesses !== false && (this.needed.length || !this.listed || Date.now() - this.listed.at >= LISTING_MS)) {
+      const at = Date.now(), listed = await processes();
+      this.listed = listed && { at, procs: listed };
+    }
+    const procs = (this.listed?.procs ?? []).filter((p) => alive(p.pid));
     const endpoints: Endpoint[] = [...plugin];
     const unreachable: Proc[] = [];
     for (const p of procs) {
@@ -312,22 +362,37 @@ export class OpenCodeAdapter implements Adapter {
     return { endpoints: answering, busy, pending, unreachable };
   }
 
-  private async scanOnce(ask: boolean): Promise<void> {
+  /** What rows are made from in `live`, as text. When each process last ran a session only picks between two that did, which a send does anew. */
+  private static told(live: Live): string {
+    return JSON.stringify([live.endpoints.map((e) => [endpointKey(e), e.kind, e.startedAt, Object.keys(e.sessions).sort()]).sort(), [...live.busy].map(([id, e]) => [id, endpointKey(e)]).sort(),
+      live.pending.map(({ ep, ...p }) => [endpointKey(ep), JSON.stringify(p)]).sort(), live.unreachable.map((p) => [p.pid, p.directory]).sort()]);
+  }
+
+  /** `some`: read only these sessions, and (`written`) those with new rows. It's a whole scan all the same when what runs or asks has changed. */
+  private async scanOnce(ask: boolean, some: { ids: string[]; written: boolean } | null): Promise<void> {
     if (this.closed) return;
     const live = ask ? await this.probe() : this.live;
+    if (live !== this.live && OpenCodeAdapter.told(live) !== OpenCodeAdapter.told(this.live)) some = null;
     if (ask) this.liveAt = Date.now();
     if (this.closed) return;
     const cutoff = this.now() - (this.opts.days ?? 14) * 86_400_000;
     let rows: SessionRow[];
     let ancestors = new Map<string, { rootId: string; title: string }>();
     const views = new Map<string, View>();
+    /** The sessions read; null: all. */
+    let read = null as Set<string> | null, projects = this.projectDirs, last = this.seen;
     try {
       rows = withDb(this.dbPath, (db) => {
         const liveIds = [...new Set([...live.busy.keys(), ...live.pending.map((p) => p.sessionId)])];
         const v2 = v2Only(db);
         if (!v2) ancestors = childAncestors(db, liveIds);
         const rootIds = [...new Set([...liveIds, ...[...ancestors.values()].map((a) => a.rootId)])];
-        const found = v2 ? driverSessions(db, cutoff, liveIds, (id) => this.store.startedByDriver(id), this.opts.only) : sessions(db, cutoff, rootIds, this.opts.only);
+        const written = some && this.seen && !v2 && !this.v2 ? some.written ? writtenAfter(db, this.seen) : [] : null;
+        read = written && new Set([...some!.ids, ...written]);
+        // Before any row is read: one put in meanwhile is then found again next time.
+        if (!read) last = v2 ? null : lastRows(db);
+        const only = read ? [...read] : this.opts.only ? [this.opts.only] : null;
+        const found = v2 ? driverSessions(db, cutoff, liveIds, (id) => this.store.startedByDriver(id), this.opts.only) : sessions(db, cutoff, rootIds, only);
         for (const s of found) {
           const cached = this.cache.get(s.id);
           if (cached?.signature === s.signature) {
@@ -344,7 +409,7 @@ export class OpenCodeAdapter implements Adapter {
           }
           this.cache.set(s.id, { signature: s.signature, v, at: this.now(), kept }); views.set(s.id, v);
         }
-        this.projectDirs = projectRoots(db);
+        projects = projectRoots(db);
         if (v2 !== this.v2) { this.v2 = v2; this.again = this.forceLive = true; }
         return found;
       });
@@ -354,11 +419,13 @@ export class OpenCodeAdapter implements Adapter {
       // Said once while it lasts: a database this version can't read stays so on every rescan.
       if (existsSync(this.dbPath)) { if (why !== this.dbError) this.opts.log(`opencode: couldn't read OpenCode's database (${why}); will retry`); }
       else { this.rows = new Map(); this.refreshPlaces(); }
-      this.dbError = why;
+      this.dbError = why; this.seen = null;
       this.live = live; this.scannedAt = Date.now(); this.watchPaths(); this.follow(live);
       return;
     }
-    this.scannedAt = Date.now();
+    this.seen = last;
+    if (!read) { this.scannedAt = Date.now(); this.readAt.clear(); }
+    else for (const id of read) this.readAt.set(id, Date.now());
     this.dbError = null;
     this.live = live;
     const subBusyByRoot = new Map<string, { ep: Endpoint; titles: string[] }>();
@@ -376,11 +443,16 @@ export class OpenCodeAdapter implements Adapter {
     }
     const next = new Map<string, Row>();
     const linux = process.platform === "linux" && this.opts.scanProcesses !== false;
+    const overlays = read ? null : this.store.overlays();
+    // Each folder's group, or null for one that isn't shown: looked up once a scan, however many sessions it has.
+    const groups = new Map<string, string | null>();
     for (const s of rows) {
-      if (!this.opts.policy.opencode || !visible(this.opts.policy, s.directory) || t3Cwd(s.directory)) continue;
+      let named = groups.get(s.directory);
+      if (named === undefined) groups.set(s.directory, named = this.opts.policy.opencode && visible(this.opts.policy, s.directory) && !t3Cwd(s.directory) ? group(s.directory) : null);
+      if (named === null) continue;
       // `opencode run` is a script's run, not the user's own session, unless Driver made it.
       if (isRunSession(s) && !this.store.startedByDriver(s.id)) continue;
-      const overlay = this.store.overlay(s.id);
+      const overlay = overlays ? overlays.get(s.id) ?? NO_OVERLAY : this.store.overlay(s.id);
       if (overlay.archived) continue;
       const v = views.get(s.id)!;
       const pending = live.pending.find((p) => p.sessionId === s.id) ?? subPendingByRoot.get(s.id) ?? null;
@@ -401,7 +473,7 @@ export class OpenCodeAdapter implements Adapter {
       const updatedAt = new Date(s.updatedAt).toISOString();
       const newer = (at: string | null) => !!at && !!v.lastRunAt && v.lastRunAt > at;
       const item: WorkItem = {
-        id: s.id, title: untitled(s.title) ? `an OpenCode session in ${group(s.directory)}` : s.title, group: group(s.directory), status, updatedAt,
+        id: s.id, title: untitled(s.title) ? `an OpenCode session in ${named}` : s.title, group: named, status, updatedAt,
         settled: !!overlay.settledAt && !newer(overlay.settledAt), settledAt: overlay.settledAt,
         snoozedUntil: overlay.snoozedUntil && Date.parse(overlay.snoozedUntil) > this.now() && !waiting && !newer(overlay.snoozedAt) ? overlay.snoozedUntil : null,
         parentId: null, pendingQuestion: waiting, questionId: pending?.id ?? (waiting ? v.asking?.partId ?? null : null), lastRunAt: v.lastRunAt, wroteAt: v.wroteAt,
@@ -411,8 +483,13 @@ export class OpenCodeAdapter implements Adapter {
       };
       next.set(s.id, { s, v, item, holder, runner, pending, unreachable, subagents: subBusy?.titles ?? [] });
     }
-    for (const id of this.cache.keys()) if (!rows.some((s) => s.id === id)) { this.cache.delete(id); this.tested.forget(id); }
-    this.rows = next; this.refreshPlaces();
+    const found = new Set(rows.map((s) => s.id));
+    for (const id of read ?? this.cache.keys()) if (!found.has(id)) { this.cache.delete(id); this.tested.forget(id); }
+    const moved = !read || String(projects) !== String(this.projectDirs) || [...read].some((id) => this.rows.get(id)?.s.directory !== next.get(id)?.s.directory);
+    if (!read) this.rows = next;
+    else for (const id of read) { const row = next.get(id); if (row) this.rows.set(id, row); else this.rows.delete(id); }
+    this.projectDirs = projects;
+    if (moved) this.refreshPlaces();
     const changed: string[] = []; let urgent = false;
     for (const [id, row] of next) {
       const w = row.item;
@@ -420,7 +497,7 @@ export class OpenCodeAdapter implements Adapter {
       if (this.keys.get(id) !== key) { changed.push(id); urgent ||= w.pendingQuestion && this.questions.get(id) !== w.questionId; }
       this.keys.set(id, key); this.questions.set(id, w.questionId ?? null);
     }
-    for (const id of this.keys.keys()) if (!next.has(id)) { changed.push(id); this.keys.delete(id); this.questions.delete(id); }
+    for (const id of read ?? this.keys.keys()) if (!next.has(id) && this.keys.has(id)) { changed.push(id); this.keys.delete(id); this.questions.delete(id); }
     this.watchPaths(); this.follow(live);
     if (changed.length) for (const listener of this.listeners) listener(changed, urgent);
   }
@@ -460,7 +537,7 @@ export class OpenCodeAdapter implements Adapter {
     // has begun one stream for them all again. What changed after this scan read the database but before that is told by
     // neither, so one more scan follows, no sooner than that takes, whatever was already due: this one has seen to it.
     if (this.debounce) clearTimeout(this.debounce);
-    this.debounce = null; this.schedule();
+    this.debounce = null; this.schedule(true);
   }
   /** Each reachable process's event stream: a change there (busy, idle, a question), or its end, rescans at once. */
   private follow(live: Live) {
@@ -483,7 +560,7 @@ export class OpenCodeAdapter implements Adapter {
 
   private refreshPlaces() {
     this.roots.clear();
-    for (const dir of [...[...this.rows.values()].map((r) => r.s.directory), ...this.projectDirs]) {
+    for (const dir of new Set([...[...this.rows.values()].map((r) => r.s.directory), ...this.projectDirs])) {
       if (t3Cwd(dir) || !existsSync(dir)) continue;
       const root = gitRoot(dir);
       if (root && visible(this.opts.policy, root) && !t3Cwd(root)) this.roots.set(hash(root).slice(0, 12), root);
@@ -545,7 +622,7 @@ export class OpenCodeAdapter implements Adapter {
         return { text: view(msgs, parts, s.agent).reply?.text ?? "", question: null };
       });
     }
-    await this.fresh();
+    await this.fresh(id);
     const r = this.row(id), p = r.pending;
     const question = p?.kind === "question" ? ask(p.questions) : p?.kind === "permission" ? `OpenCode wants to ${wants(p)}.`
       : r.item.pendingQuestion && r.v.asking ? ask(r.v.asking.questions) : null;
@@ -566,9 +643,9 @@ export class OpenCodeAdapter implements Adapter {
       reply: r.v.reply ? { runId: r.v.reply.runId, messageId: r.v.reply.messageId, at: r.v.reply.at } : null,
       ...(checks ? { checks } : unread ? { checksUnread: true as const } : {}), ...(running ? { running, ...(r.v.going ? { runningId: r.v.going } : {}), ...(r.v.wroteAt ? { runningSince: r.v.wroteAt } : {}) } : {}) };
   }
-  async replies(id: string): Promise<PastReply[]> { await this.fresh(); return this.row(id).v.replies.map((r) => ({ ...r })); }
+  async replies(id: string): Promise<PastReply[]> { await this.fresh(id); return this.row(id).v.replies.map((r) => ({ ...r })); }
   /** Every message is read, so it's complete. */
-  async firstAsk(id: string): Promise<FirstAsk | null> { await this.fresh(); const f = this.row(id).v.first; return f ? firstAsk(f.text, f.at, true) : null; }
+  async firstAsk(id: string): Promise<FirstAsk | null> { await this.fresh(id); const f = this.row(id).v.first; return f ? firstAsk(f.text, f.at, true) : null; }
   async markRead(): Promise<"unsupported"> { return "unsupported"; }
   watch(onChange: (ids: string[], urgent: boolean) => void): () => void { this.listeners.add(onChange); return () => { this.listeners.delete(onChange); }; }
 
@@ -865,6 +942,7 @@ export class OpenCodeAdapter implements Adapter {
     if (this.rescan) clearInterval(this.rescan);
     if (this.debounce) clearTimeout(this.debounce);
     if (this.recheck) clearTimeout(this.recheck);
+    if (this.due) clearTimeout(this.due);
     for (const w of this.watchers.values()) w.close(); this.watchers.clear();
     for (const s of this.streams.values()) s.stop(); this.streams.clear();
     for (const open of this.silent.values()) open.abort();

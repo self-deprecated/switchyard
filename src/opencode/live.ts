@@ -136,9 +136,9 @@ export function parseProc(pid: number, args: string, cwd: string | null): Proc |
 /**
  * This user's `opencode` processes. Their working folder is read on Linux only (elsewhere it's unknown, null). None on
  * Windows, which has no `ps`: there only the plugin's processes are reached (as on a Mac, a terminal UI without it is
- * one 10 & 2 can't tell is open).
+ * one 10 & 2 can't tell is open). Null when `ps` couldn't say.
  */
-export function processes(): Promise<Proc[]> {
+export function processes(): Promise<Proc[] | null> {
   const uid = process.getuid?.();
   if (process.platform === "win32" || uid === undefined) return Promise.resolve([]);
   return new Promise((resolvePromise) => {
@@ -146,7 +146,7 @@ export function processes(): Promise<Proc[]> {
     const late = setTimeout(() => ps?.kill(), 3000);
     const ps = execFileCommand("ps", ["-U", String(uid), "-o", "pid=,args="], { maxBuffer: 4 * 1024 * 1024 }, (err, stdout) => {
       clearTimeout(late);
-      if (err && !stdout) return resolvePromise([]);
+      if (err && !stdout) return resolvePromise(null);
       const out: Proc[] = [];
       for (const line of stdout.split("\n")) {
         const m = /^\s*(\d+)\s+(.*)$/.exec(line);
