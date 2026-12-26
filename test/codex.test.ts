@@ -563,6 +563,37 @@ test("reconnects when Codex's daemon restarts, and reads everything again", asyn
   assert.deepEqual((await adapter.list()).map((i) => i.id), [id]);
 });
 
+test("a daemon that's away is looked for every second, after 5 minutes every 10 s, and said once; anything else backs off", async (t) => {
+  const { adapter, logs } = await setup(t, { start: false }), a = adapter as any;
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const tries = async (code: string | undefined, seconds: number, proxy = false) => {
+    let count = 0; logs.length = 0; a.opts.transport = proxy ? "proxy" : "socket"; a.retryMs = 1000; a.missing = 0;
+    a.open = async () => { count++; throw Object.assign(new Error("no"), { code }); };
+    void a.connect();
+    for (let s = 0; s <= seconds; s++) { if (s) t.mock.timers.tick(1000); for (let i = 0; i < 3; i++) await new Promise((r) => setImmediate(r)); }
+    clearTimeout(a.retryTimer); a.retryTimer = null;
+    return { count, said: logs.length };
+  };
+  // At 0 s and each second to 30 s.
+  for (const code of ["ENOENT", "ECONNREFUSED"]) assert.deepEqual(await tries(code, 30), { count: 31, said: 1 }, code);
+  assert.deepEqual(await tries("ENOENT", 30, true), { count: 31, said: 1 }, "no socket's file: Codex's proxy isn't started");
+  // At 0 to 299 s, then 309, 319, 329, 339, 349 and 359.
+  assert.deepEqual(await tries("ENOENT", 360), { count: 306, said: 1 });
+  // At 0, 1, 3, 7 and 15 s.
+  assert.deepEqual(await tries("ECONNREFUSED", 30, true), { count: 5, said: 5 }, "each try starts Codex's proxy");
+  assert.deepEqual(await tries("ECONNRESET", 30), { count: 5, said: 5 }, "it's there, and failing");
+});
+
+test("a daemon that isn't there is known as one, however Codex is reached; a socket file nothing listens on isn't, through its proxy", async (t) => {
+  for (const [transport, file, said] of [["socket", false, /retrying every second/], ["proxy", false, /retrying every second/], ["proxy", true, /retrying in 1s/]] as const) {
+    // Codex is only ever reached through its proxy there, and `ws` can't take a Windows path for a socket.
+    if (transport === "socket" && process.platform === "win32") continue;
+    const { adapter, fake, logs } = await setup(t, { transport, start: false });
+    await fake.stop(); if (file) writeFileSync(fake.socketPath, process.platform === "win32" ? "\\\\.\\pipe\\10and2-test-nobody-listens" : "");
+    await adapter.start(); assert.match(logs[0] ?? "", said, transport); await adapter.close();
+  }
+});
+
 test("the first load reads several threads' turns at once, at most 8, each thread once", async (t) => {
   let atOnce = 0, peak = 0;
   const { fake, adapter } = await setup(t, { before: (fake, cwd) => {
