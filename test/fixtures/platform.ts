@@ -43,10 +43,16 @@ export function assertPrivate(path: string, mode = 0o600) {
 export const SLOW = WINDOWS ? 3 : 1;
 
 /**
- * Removes a test's folder, retrying while a process that just ended still holds a file in it (Windows). One that still runs
- * in the folder has to be waited for first: Node 22 doesn't try again to remove a folder that's in use itself.
+ * Removes a test's folder, retrying for some seconds while a process that's ending still holds a file in it or runs in it
+ * (Windows). Tried again here too: Node 22 gives up at once on a folder that's in use itself, whatever `maxRetries` says.
  */
-export const removeDir = (dir: string) => rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+export function removeDir(dir: string) {
+  for (let tries = 1; ; tries++) {
+    try { return rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+    catch (e) { if ((e as NodeJS.ErrnoException).code !== "EBUSY" || tries === 10) throw e; }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100 * tries);
+  }
+}
 
 /** A fake command, as the adapters take one: run by Node (NODE), since Windows can't start a script by itself. */
 export const nodeCommand = (script: string) => [NODE, script];
