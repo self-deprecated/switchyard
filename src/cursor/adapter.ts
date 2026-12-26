@@ -270,7 +270,7 @@ export class CursorAdapter implements Adapter {
     if (!m.hasConversation && !run && !held) return null;
     const updatedAt = new Date(m.updatedAtMs ?? m.createdAtMs).toISOString();
     if (!held && !run && Date.parse(updatedAt) < cutoff) return null;
-    const lastRunAt = p.status === "completed" || p.status === "failed" || p.status === "cancelled" ? p.replies[0]?.at ?? updatedAt : null;
+    const lastRunAt = p.status === "completed" || p.status === "failed" || p.status === "cancelled" ? p.ranAt : null;
     const newer = (at: string | null) => !!at && !!lastRunAt && lastRunAt > at;
     const running = (held || !!run?.pid) && p.open;
     const title = m.title ?? (chat.first ? shortTitle(chat.first) : null) ?? `a Cursor chat in ${folders(cwd)!.group}`;

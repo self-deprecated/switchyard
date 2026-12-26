@@ -2,7 +2,7 @@
 // (fixtures/cursor/cursor.mjs) for its runs. No real Cursor, no model, no network.
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, statSync, truncateSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -35,11 +35,12 @@ function harness(t: TestContext, o: { ceiling?: RuntimeMode; open?: Set<string>;
   t.after(() => { for (const k of ["FAKE_CURSOR_LOG", "FAKE_CURSOR_FAIL"]) if (prior[k] === undefined) delete process.env[k]; });
   // Every scan asks which chats are open: how many there have been.
   let scans = 0;
-  const adapter = new CursorAdapter({ policy, db: join(state, "cursor.db"), stateDir: state, log: () => {}, configDir: config, dataDir: config,
+  const make = () => new CursorAdapter({ policy, db: join(state, "cursor.db"), stateDir: state, log: () => {}, configDir: config, dataDir: config,
     cursorCommand: nodeCommand(fake), readCacheMs: 0, acceptanceTimeoutMs: o.acceptanceTimeoutMs ?? 10_000, openChats: () => { scans++; return open; }, readModels: o.models ?? false });
+  const adapter = make(), all = [adapter];
   // Closed before its folder is removed: Windows can't remove a folder while a file in it (its cursor.db) is open, and
   // node:test runs none of a test's later after hooks once one fails.
-  t.after(async () => { await adapter.close(); removeDir(root); });
+  t.after(async () => { for (const a of all) await a.close(); removeDir(root); });
   /** A chat as Cursor leaves it: its meta.json, and its transcript's lines. */
   const chat = (lines: object[], meta: Record<string, unknown> = {}, cwd = project) => {
     const id = randomUUID(), dir = join(config, "chats", bucketOf(cwd), id);
@@ -51,7 +52,7 @@ function harness(t: TestContext, o: { ceiling?: RuntimeMode; open?: Set<string>;
     return { id, dir, path };
   };
   const runs = () => { try { return readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
-  return { root, config, project, policy, adapter, chat, open, runs, scans: () => scans };
+  return { root, config, project, policy, adapter, reopen: () => { const a = make(); all.push(a); return a; }, chat, open, runs, scans: () => scans };
 }
 const user = (text: string, at = "Saturday, Nov 21, 2026, 12:38 PM (UTC+1)") => ({ role: "user", message: { content: [{ type: "text", text: `<timestamp>${at}</timestamp>\n<user_query>\n${text}\n</user_query>` }] } });
 const assistant = (text: string, tools: string[] = []) => ({ role: "assistant", message: { content: [...(text ? [{ type: "text", text }] : []), ...tools.map((name) => ({ type: "tool_use", name, input: {} }))] } });
@@ -123,6 +124,9 @@ test("every finished turn's reply is kept, newest first, with the words that sta
   assert.equal(replies[1]!.at, "2026-11-21T11:38:00.000Z", "an older reply has its turn's own time");
   const item = (await h.adapter.list())[0]!;
   assert.equal(item.status, "idle", "an unfinished turn nothing has open is idle");
+  appendFileSync(c.path, JSON.stringify(ended("error")) + "\n");
+  const { status, lastRunAt } = (await h.adapter.list())[0]!;
+  assert.deepEqual([status, lastRunAt], ["failed", new Date(Math.floor(statSync(c.path).mtimeMs)).toISOString()], "a turn that failed ran last, not the one that has the newest reply");
 });
 
 test("a report says when the replies before its own finished, nine at most, each as `replies` has it", async (t) => {
@@ -132,6 +136,55 @@ test("a report says when the replies before its own finished, nine at most, each
   const untimed = h.chat([user("One", ""), assistant("First"), ended(), user("Two", ""), assistant("Second"), ended(), user("Three", ""), assistant("Working")]);
   await h.adapter.start();
   await countsEarlier(h.adapter, one.id, 0); await countsEarlier(h.adapter, three.id, 2); await countsEarlier(h.adapter, many.id, 9); await countsEarlier(h.adapter, untimed.id, 1);
+});
+
+/** Cursor's stamp for a message sent then: its minute, no more. */
+const stamp = (ms: number) => new Date(ms).toLocaleString("en-US", { timeZone: "UTC", weekday: "long", month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" }).replace(/(\d{4}) at /, "$1, ").replace(/\s(?=[AP]M)/, " ") + " (UTC)";
+
+test("a reply that came after the last one heard is never dated before it, though both came within a minute", async (t) => {
+  const h = harness(t), noon = Date.parse("2026-11-21T12:00:00Z"), turn = (words: string, s: number) => [user(words, stamp(noon + s * 1000)), assistant(`Reply ${words}`), ended()];
+  const c = h.chat(turn("O", -600)), now = async (s: number, ...lines: object[]) => {
+    appendFileSync(c.path, lines.map((l) => JSON.stringify(l) + "\n").join(""));
+    writeFileSync(join(c.dir, "meta.json"), JSON.stringify({ createdAtMs: noon - 660_000, updatedAtMs: noon + s * 1000, hasConversation: true, cwd: h.project }));
+    return Object.fromEntries((await h.adapter.replies(c.id)).map((r) => [r.text.at(-1), r.at]));
+  };
+  (h.adapter as any).now = () => noon + 600_000;
+  await h.adapter.start();
+  // A is heard, and followed up within its minute. B comes, unheard, and then C, asked for a minute later.
+  const heard = (await now(20, ...turn("A", -90))).A!;
+  // Its words are there a moment before the chat says it changed.
+  await now(20, ...turn("B", 30)); assert.ok((await now(40)).B! > heard, "B is new as it comes");
+  const at = await now(100, ...turn("C", 70));
+  assert.ok(at.B! > heard, `B, at ${at.B}, is still new once C is there: A was heard at ${heard}`);
+  assert.ok(at.A! <= heard, "and A isn't new again");
+  assert.deepEqual((await h.adapter.report(c.id)).earlier, [at.B, at.A, at.O]);
+});
+
+test("whichever reply was heard, and whenever, one that came later is new until it's heard; one heard is new again only where Cursor can't say", () => {
+  const start = Date.parse("2026-11-21T12:00:00Z"), gaps = [1, 25_000, 70_000], turns = 4, minute = (ms: number) => Math.floor(ms / 60_000);
+  // Cursor says when each was sent; or an older one didn't, for any of them or until it was updated.
+  // Its transcript's own time is right, or a copy's, a day later.
+  for (const untimed of [0, turns, 2]) for (const dated of [true, false]) for (let n = 0; n < gaps.length ** (turns * 2 - 1); n++) {
+    // Each message is sent, and each reply comes, one of the gaps after what was before it.
+    let ms = start; const times = Array.from({ length: turns * 2 }, (_, i) => i ? ms += gaps[Math.floor(n / gaps.length ** (i - 1)) % gaps.length]! : ms);
+    const said = times.map((at, i) => i / 2 < untimed ? "" : stamp(at));
+    // What the chat shows after each, and between the chat's time moving on and the transcript having what came: every reply
+    // so far, the oldest first. Cursor marks the chat changed for a message too.
+    const shown = times.flatMap((updatedAtMs, last) => [last - 1, last].map((last) => {
+      const chat = new CursorChat("c", "/c"); chat.meta = { createdAtMs: start, updatedAtMs, hasConversation: true, isSubagent: false, title: null, cwd: "/p" }; (chat as any).wrote = times[last]! + (dated ? 0 : 86_400_000);
+      for (let i = 0; i <= last; i++) for (const l of i % 2 ? [assistant(`Reply ${i}`), ended()] : [user("Go", said[i]!)]) chat.apply(l);
+      return chat.projection.replies.map((r) => Date.parse(r.at)).reverse();
+    }));
+    shown.forEach((now, i) => {
+      const why = () => `sent and answered at ${times.map((x) => (x - start) / 1000)} s, ${untimed} untimed, ${dated ? "" : "copied"}; shown after ${i / 2}`;
+      assert.ok(now.every((at, k) => !k || at > now[k - 1]!), `in order: ${why()}`);
+      for (const later of shown.slice(i + 1)) now.forEach((heard, k) => {
+        assert.ok(later.slice(k + 1).every((at) => at > heard), `none is hidden by reply ${k}: ${why()}`);
+        const asked = times[k * 2]!, came = times[k * 2 + 1]!;
+        if (!untimed && dated && i === k * 4 + 3 && (k === 0 || minute(asked) !== minute(came))) assert.ok(later[k]! <= heard, `reply ${k} isn't new again: ${why()}`);
+      });
+    });
+  }
 });
 
 test("a chat a process has open is listed as running, and a follow-up to it is refused in words", async (t) => {
@@ -280,6 +333,49 @@ test("settle, snooze and archive are kept here", async (t) => {
   assert.equal((await h.adapter.list())[0]!.settled, true);
   assert.deepEqual(await h.adapter.execute({ kind: "archive", itemId: c.id }, "t2"), { ok: true });
   assert.equal((await h.adapter.list()).length, 0);
+});
+
+test("a chat that's only renamed stays settled, snoozed and heard, in this process and the next; one with a new reply doesn't", async (t) => {
+  // Cursor gives the chat's time as it writes the turn's end, or a moment after; or before the user's hooks, which it waits for.
+  for (const gap of [0, 7, -7, -8000, -61_000]) {
+    const h = harness(t), came = Date.now() - 5000, meta = { createdAtMs: came - 120_000, updatedAtMs: came + gap };
+    const chats = [1, 2].map(() => h.chat([user("Go"), assistant("First"), ended(), user("On"), assistant("Done"), ended()], meta)), [settled, snoozed] = chats as [typeof chats[0], typeof chats[0]];
+    // Half a millisecond in: a file's time has more to it than the chat's.
+    const wrote = (ms: number) => { for (const c of chats) utimesSync(c.path, (ms + 0.5) / 1000, (ms + 0.5) / 1000); }; wrote(came);
+    const change = (more: object) => { for (const c of chats) writeFileSync(join(c.dir, "meta.json"), JSON.stringify({ ...meta, hasConversation: true, cwd: h.project, ...more })); };
+    const said = async (a: CursorAdapter) => { const items = new Map((await a.list()).map((i) => [i.id, i])); return Promise.all(chats.map(async (c) => {
+      const { title, settled, snoozedUntil, lastRunAt } = items.get(c.id)!; return { title, settled, snoozed: !!snoozedUntil, lastRunAt, at: (await a.report(c.id)).reply!.at };
+    })); };
+    change({ title: "Old" }); await h.adapter.start();
+    await h.adapter.execute({ kind: "settle", itemId: settled.id }, "k1"); await h.adapter.execute({ kind: "snooze", itemId: snoozed.id, until: new Date(Date.now() + 3_600_000).toISOString() }, "k2");
+    const was = await said(h.adapter); assert.deepEqual(was.map((c) => [c.settled, c.snoozed]), [[true, false], [false, true]]);
+    // Past a minute it may as well be a copy's time: the chat's own is gone by, until that's later.
+    const time = new Date(gap < -60_000 ? came + gap : came).toISOString(); assert.deepEqual(was.map((c) => [c.lastRunAt, c.at]), [[time, time], [time, time]], `${gap} ms`);
+    const named = was.map((c) => ({ ...c, title: "New", ...(gap < -60_000 ? { lastRunAt: new Date(came).toISOString(), at: new Date(came).toISOString() } : {}) })), later = Date.now() + 60_000; change({ title: "New", updatedAtMs: later });
+    assert.deepEqual(await said(h.adapter), named, `renamed, ${gap} ms`);
+    const next = h.reopen(); await next.start(); assert.deepEqual(await said(next), named, `and restarted, ${gap} ms`);
+    for (const c of chats) appendFileSync(c.path, [user("More"), assistant("New"), ended()].map((l) => JSON.stringify(l) + "\n").join("")); wrote(later + 1000); change({ title: "New", updatedAtMs: later + 1000 });
+    for (const c of await said(next)) assert.deepEqual([c.settled, c.snoozed, c.lastRunAt, c.at], [false, false, new Date(later + 1000).toISOString(), new Date(later + 1000).toISOString()], "a new reply");
+  }
+});
+
+test("a transcript's time that can't be right isn't gone by: the chat's own is, so a new reply is never taken for an old one", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "10and2-cursor-chat-")); t.after(() => removeDir(dir));
+  const cwd = join(dir, "p"), id = randomUUID(), chatDir = join(dir, "chats", bucketOf(cwd), id), path = transcriptPaths(dir, cwd, id)[0]!, noon = Date.parse("2026-11-21T12:00:00Z"), now = noon + 90_000;
+  mkdirSync(chatDir, { recursive: true }); mkdirSync(join(path, ".."), { recursive: true });
+  writeFileSync(join(chatDir, "meta.json"), JSON.stringify({ createdAtMs: noon - 60_000, updatedAtMs: now, hasConversation: true, cwd }));
+  const at = (sent: string, wrote: number) => {
+    writeFileSync(path, [user("Go", sent), assistant("Done"), ended()].map((l) => JSON.stringify(l) + "\n").join("")); utimesSync(path, wrote / 1000, wrote / 1000);
+    const chat = new CursorChat(id, chatDir); chat.read(dir); return Date.parse(chat.projection.replies[0]!.at) - now;
+  };
+  for (const sent of [stamp(noon + 60_000), ""]) {
+    assert.equal(at(sent, now - 86_400_000), 0, "before it was asked: restored, or its clock was behind");
+    assert.equal(at(sent, now + 86_400_000), 0, "long after the chat last changed: copied");
+    assert.equal(at(sent, now - 20_000), -20_000, "one that can be right");
+  }
+  writeFileSync(join(chatDir, "meta.json"), JSON.stringify({ createdAtMs: noon - 60_000, hasConversation: true, cwd }));
+  assert.equal(at("", now - 20_000), -20_000, "a chat that doesn't say when it changed");
+  assert.equal(at("", now - 86_400_000), noon - 60_000 - now, "nor its transcript: when it was made");
 });
 
 test("a chats folder that's removed is let go, and watched again once it's made again", async (t) => {

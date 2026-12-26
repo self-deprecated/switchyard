@@ -3,8 +3,10 @@
 //   {"role":"user"|"assistant","message":{"content":[{"type":"text","text":…},{"type":"tool_use","name":…,"input":…}]}}
 //   {"type":"turn_ended","status":"success"|"error"|"aborted","error"?:…}
 // The lines carry no ids, so a turn is known by its place in the file. The only times are the minute each message was
-// sent, which Cursor puts before the words (`<timestamp>Saturday, Nov 21, 2026, 12:38 PM (UTC+1)</timestamp>`): the newest
-// reply has the chat's own `updatedAtMs`, an older one the time its turn was asked. The conversation itself, in `store.db`, is Cursor's own protobuf and is never read.
+// sent, which Cursor puts before the words (`<timestamp>Saturday, Nov 21, 2026, 12:38 PM (UTC+1)</timestamp>`): the last
+// turn's reply has the time the transcript was last written (`ranAt`), an older one the end of the minute its turn was asked
+// in (`endsOf`).
+// The conversation itself, in `store.db`, is Cursor's own protobuf and is never read.
 import { closeSync, fstatSync, openSync, readFileSync, readSync } from "node:fs";
 import { join, sep } from "node:path";
 import { createHash } from "node:crypto";
@@ -65,9 +67,26 @@ export type Projection = {
   replies: PastReply[];
   /** The newest user words. */
   prompt: string | null;
+  /** When the last turn last did anything: when its reply came, or it failed or was stopped. */
+  ranAt: string;
 };
 
 const hash = (s: string) => createHash("sha256").update(s).digest("hex");
+
+/**
+ * When each turn counts as ended once another has been asked, by when each was (`sentAt`): Cursor doesn't record it. A reply
+ * no later than the last one heard counts as heard, so it's the earliest time that never hides one nobody heard: the end of
+ * the minute its turn was asked in, as whatever was heard before it had come by then. Those of one minute are a millisecond
+ * apart, in order; the first has none before it, so its own minute will do. What it costs: a reply that came in the very
+ * minute it was asked in, and was heard, looks new again once the user writes again, until a later one is heard. A message
+ * without a time (an older Cursor) was sent by the next that has one; with none after it, only when the chat last changed
+ * bounds its reply, which then looks new again with each new reply. Until such a bound has passed, a reply's time can still
+ * move while a later turn runs, so a report's `earlier` may for a moment have one that `replies` no longer gives.
+ */
+function endsOf(sent: (number | null)[], created: number): number[] {
+  let by = Infinity, last = -Infinity;
+  return sent.map((_, i) => by = sent[sent.length - 1 - i] ?? by).reverse().map((at, i) => last = i ? Math.max(at + 60_000, last + 1) : sent[0] ?? created);
+}
 
 export class CursorChat {
   readonly id: string;
@@ -85,6 +104,8 @@ export class CursorChat {
   private edge = Buffer.alloc(0);
   private lines: Line[] = [];
   private cached: Projection | null = null;
+  /** When the transcript was last written, in whole ms. */
+  private wrote = Infinity;
   constructor(id: string, dir: string) { this.id = id; this.dir = dir; }
 
   /** Whether both files are as they were when it was last read, so that reading it again would change nothing. */
@@ -94,7 +115,7 @@ export class CursorChat {
   read(dataDir: string, expectedCwd?: string): void {
     this.seen = null;
     const meta = statOf(join(this.dir, "meta.json"));
-    this.meta = readMeta(this.dir);
+    this.meta = readMeta(this.dir); this.cached = null;
     const cwd = this.meta?.cwd;
     if (!cwd || (expectedCwd !== undefined && (cwd !== expectedCwd || this.meta?.isSubagent))) return;
     if (!this.path) {
@@ -113,7 +134,7 @@ export class CursorChat {
         rewritten = readSync(fd, now, 0, now.length, this.offset - now.length) !== now.length || !now.equals(this.edge);
       }
       if (rewritten) { this.offset = 0; this.tail = Buffer.alloc(0); this.edge = Buffer.alloc(0); this.lines = []; this.first = null; this.cached = null; }
-      this.inode = st.ino;
+      this.inode = st.ino; this.wrote = Number(st.mtimeMs);
       const buffer = Buffer.alloc(this.offset < size ? 64 * 1024 : 0);
       while (this.offset < size) {
         const n = readSync(fd, buffer, 0, Math.min(buffer.length, size - this.offset), this.offset);
@@ -159,7 +180,6 @@ export class CursorChat {
   /** How the newest turn stands, and each finished turn's reply with the words that started it, newest first. */
   get projection(): Projection {
     if (this.cached) return this.cached;
-    const updated = new Date(this.meta?.updatedAtMs ?? this.meta?.createdAtMs ?? 0).toISOString();
     const created = this.meta?.createdAtMs ?? 0;
     type Ask = { n: number; text: string; sent: number | null };
     let status: ItemStatus = "idle", open = false, progress: string | null = null, prompt: Ask | null = null, asks = 0;
@@ -177,14 +197,23 @@ export class CursorChat {
       else if (open) end(l.status === "success" ? "completed" : l.status === "aborted" ? "cancelled" : "failed");
     }
     // Named by which of the user's messages started the turn, which a rewrite keeps, never by a line's place.
-    const replies: PastReply[] = done.reverse().map((d, n) => ({
-      runId: `${this.id}:${d.ask?.n ?? "-"}`, messageId: hash(`${this.id}:${d.ask?.n ?? "-"}:${d.text}`).slice(0, 24),
-      // The newest ended when the chat last changed; an older one at least when it was asked (else in order before it).
-      at: n === 0 ? updated : new Date(Math.min(d.ask?.sent ?? created, Date.parse(updated) - n * 1000)).toISOString(),
-      text: d.text, prompt: d.ask?.text ?? null,
-    }));
+    const ends = endsOf(this.lines.flatMap((l) => (l.k === "u" ? [l.at] : [])), created);
+    // The chat's own time moves on when it's renamed too, so the last turn's is the transcript's: unless that's from before
+    // the turn was asked (restored, or by another clock), or over a minute after the chat last changed (copied). Up to that
+    // it's the turn's end, which Cursor writes only once the user's `stop` hooks are done; after longer ones a rename still
+    // makes the reply new. Without a time of the chat's, it's the transcript's too.
+    const wrote = this.wrote < ((prompt as Ask | null)?.sent ?? created) ? Infinity : this.wrote;
+    const updated = this.meta?.updatedAtMs ?? (wrote < Infinity ? wrote : created), ran = wrote - updated <= 60_000 ? wrote : updated;
+    // An older one is before both: either can be a later turn's end already, that isn't in the transcript yet. Two ms apart,
+    // and one less while a turn is open, so what's written next leaves each after those that were before it.
+    const before = (n: number) => Math.min(ends[n]!, Math.min(wrote, updated) - 2 * (asks - 1 - n) + (open ? 1 : 0));
+    const replies: PastReply[] = done.reverse().map((d) => {
+      const n = d.ask?.n ?? 0;
+      return { runId: `${this.id}:${d.ask?.n ?? "-"}`, messageId: hash(`${this.id}:${d.ask?.n ?? "-"}:${d.text}`).slice(0, 24),
+        at: new Date(n === asks - 1 ? ran : before(n)).toISOString(), text: d.text, prompt: d.ask?.text ?? null };
+    });
     const pr = prompt as Ask | null;
-    this.cached = { status, open, asks, progress: open ? progress : null, replies, prompt: pr?.text ?? null };
+    this.cached = { status, open, asks, progress: open ? progress : null, replies, prompt: pr?.text ?? null, ranAt: new Date(ran).toISOString() };
     return this.cached;
   }
 }
