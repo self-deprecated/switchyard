@@ -9,7 +9,7 @@ import { basename, join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { Action, Adapter, CodingModel, FirstAsk, PastReply, Place, Receipt, Report, WorkItem } from "../contract.ts";
-import { allows, answers, ceilingRefusal, registeredPlaces, steers, visible, withinCeiling, type Policy, type RuntimeMode } from "../policy.ts";
+import { allows, answers, ceilingRefusal, registeredPlaces, steers, viewCheck, visible, withinCeiling, type Policy, type ProjectCheck, type RuntimeMode } from "../policy.ts";
 import type { ThreadDocContext } from "../documents.ts";
 import { answersFor } from "../claude/adapter.ts";
 import { Store } from "../claude/store.ts";
@@ -202,14 +202,14 @@ export class VSCodeAdapter implements Adapter {
   }
 
   private sessions(): Session[] {
-    const found = new Map<string, Session>(), cutoff = this.now() - (this.opts.days ?? 14) * 86_400_000;
+    const found = new Map<string, Session>(), check = viewCheck(this.opts.policy), cutoff = this.now() - (this.opts.days ?? 14) * 86_400_000;
     for (const link of this.links.values()) for (const [uri, s] of link.sessions) {
       const id = idOf(uri), cwd = path(s.workingDirectories?.[0]), own = path(s.project?.uri) ?? cwd;
       if (!id || !cwd || !own || s.provider !== PROVIDER || s._meta?.["vscode.external"] === true || s.status & ARCHIVED) continue;
       if (!(s.status & BUSY) && !(Date.parse(s.modifiedAt) >= cutoff)) continue;
       // A worktree VS Code made for the project is beside it, so it's the project that's shown or not.
       const root = cwd.startsWith(`${own}.worktrees/`) || cwd.startsWith(`${own}.worktrees\\`) ? own : cwd;
-      if (!visible(this.opts.policy, root)) continue;
+      if (!check(this.opts.policy, root)) continue;
       // Windows can share a store: the one running it has it, else the first.
       const prior = found.get(id);
       if (!prior || (!(prior.summary.status & BUSY) && s.status & BUSY)) found.set(id, { id, uri, host: link.host, summary: s, cwd, root });
@@ -218,7 +218,7 @@ export class VSCodeAdapter implements Adapter {
     // doesn't. Nothing is sent by that: a send reads the chat first, and there's no connection to read it on.
     for (const { session: s } of this.rows.values()) {
       const id = s.host.entry.instanceId;
-      if (!this.links.has(id) && this.joining.has(id) && !this.refused.has(id) && visible(this.opts.policy, s.root)) found.set(s.id, s);
+      if (!this.links.has(id) && this.joining.has(id) && !this.refused.has(id) && check(this.opts.policy, s.root)) found.set(s.id, s);
     }
     return [...found.values()];
   }
@@ -241,11 +241,12 @@ export class VSCodeAdapter implements Adapter {
       } catch { return link.chats.get(uri) ?? null; }
     }));
     if (this.closed) return;
-    const next = new Map<string, Row>();
-    sessions.forEach((s, i) => { const chat = chats[i]!, row = chat === "late" ? null : this.row(s, chat); if (row) next.set(s.id, row); });
+    // A new check: what `sessions` saw may have changed while the chats were read.
+    const next = new Map<string, Row>(), check = viewCheck(this.opts.policy);
+    sessions.forEach((s, i) => { const chat = chats[i]!, row = chat === "late" ? null : this.row(s, chat, check); if (row) next.set(s.id, row); });
     this.rows = next;
     this.roots.clear();
-    for (const root of [...[...next.values()].map((r) => gitRoot(r.session.root)), ...registeredPlaces(this.opts.policy)]) if (root && visible(this.opts.policy, root)) this.roots.set(hash(root).slice(0, 12), root);
+    for (const root of [...[...next.values()].map((r) => gitRoot(r.session.root, check)), ...registeredPlaces(this.opts.policy)]) if (root && check(this.opts.policy, root)) this.roots.set(hash(root).slice(0, 12), root);
     const changed: string[] = []; let urgent = false;
     for (const [id, { item, chat }] of next) {
       const key = JSON.stringify([item.status, item.title, item.settled, item.snoozedUntil, item.questionId, item.lastRunAt, chat?.projection.replies[0]?.messageId, chat?.projection.progress]);
@@ -255,14 +256,14 @@ export class VSCodeAdapter implements Adapter {
     for (const id of [...this.keys.keys()]) if (!next.has(id)) { changed.push(id); this.keys.delete(id); this.questions.delete(id); }
     if (changed.length) for (const l of this.listeners) l(changed, urgent);
   }
-  private row(session: Session, chat: Chat | null): Row | null {
+  private row(session: Session, chat: Chat | null, check?: ProjectCheck): Row | null {
     const overlay = this.store.overlay(session.id), s = session.summary, p = chat?.projection;
     if (overlay.archived || p?.status === "idle") return null;
     const lastRunAt = p ? p.lastRunAt : s.modifiedAt, asked = p?.asked ?? null;
     const newer = (at: string | null) => !!at && !!lastRunAt && lastRunAt > at;
-    const title = typeof s.title === "string" && s.title.trim() ? s.title.trim() : `a ${NAME} session in ${group(session.root)}`;
+    const title = typeof s.title === "string" && s.title.trim() ? s.title.trim() : `a ${NAME} session in ${group(session.root, check)}`;
     return { session, chat, item: {
-      id: session.id, title, group: group(session.root), status: p?.status ?? (s.status & BUSY ? "running" : s.status & ERROR ? "failed" : "completed"),
+      id: session.id, title, group: group(session.root, check), status: p?.status ?? (s.status & BUSY ? "running" : s.status & ERROR ? "failed" : "completed"),
       updatedAt: s.modifiedAt, settled: !!overlay.settledAt && !newer(overlay.settledAt), settledAt: overlay.settledAt,
       snoozedUntil: overlay.snoozedUntil && Date.parse(overlay.snoozedUntil) > this.now() && !asked && !newer(overlay.snoozedAt) ? overlay.snoozedUntil : null,
       parentId: null, pendingQuestion: !!asked, questionId: asked ? hash(session.id + asked.id).slice(0, 16) : null, ...(asked ? { questionKind: asked.kind } : {}),
@@ -271,12 +272,12 @@ export class VSCodeAdapter implements Adapter {
   }
 
   async list(): Promise<WorkItem[]> { return [...this.rows.values()].map((r) => ({ ...r.item })); }
-  places(): Place[] {
+  places(check?: ProjectCheck): Place[] {
     if (!this.loaded || this.closed || !allows(this.opts.policy, "start_work", "vscode")) return [];
     // Signed out, or no window open: it could start nothing.
     const link = this.starter();
     if (!link) return [];
-    const names = [...this.roots.values()].map((r) => basename(r)), latest = lastActive([...this.rows.values()].map((r) => ({ cwd: r.session.root, at: r.item.updatedAt })));
+    const names = [...this.roots.values()].map((r) => basename(r)), latest = lastActive([...this.rows.values()].map((r) => ({ cwd: r.session.root, at: r.item.updatedAt })), undefined, check);
     return [...this.roots].map(([id, root]) => ({ id, name: basename(root) + (names.filter((n) => n === basename(root)).length > 1 ? ` (${id})` : ""), folder: folderOf(root),
       activeAt: latest.get(root) ?? null, models: link.models.map((m) => ({ ...m })) }));
   }
@@ -293,9 +294,9 @@ export class VSCodeAdapter implements Adapter {
     const chat = await this.read(link, uri);
     return { row: this.row(row.session, chat) ?? row, chat, link, uri };
   }
-  docContext(id: string): ThreadDocContext | null {
+  docContext(id: string, check: ProjectCheck = visible): ThreadDocContext | null {
     const row = this.rows.get(id);
-    return row && visible(this.opts.policy, row.session.root) ? { agent: "vscode", cwd: row.session.cwd, projectRoot: gitRoot(row.session.cwd) ?? row.session.cwd, sessionDir: null } : null;
+    return row && check(this.opts.policy, row.session.root) ? { agent: "vscode", cwd: row.session.cwd, projectRoot: gitRoot(row.session.cwd, check) ?? row.session.cwd, sessionDir: null } : null;
   }
   async report(id: string): Promise<Report> {
     const { projection: p } = (await this.fresh(id)).chat, last = p.replies[0] ?? null;

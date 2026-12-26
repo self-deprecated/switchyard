@@ -50,6 +50,7 @@ export type LocalAdapter = {
      * text, progress and question are used (request.ts), so an adapter may leave out what costs more to find.
      */
     report(id: string, purpose?: "setup" | "read"): Promise<Report>;
+    /** `check`: what this view has seen of each folder. Without one, as before a send, the adapter looks itself. */
     refusals?(check?: ProjectCheck): Refusals;
     places?(check?: ProjectCheck): Place[];
     /**
@@ -69,7 +70,7 @@ export type LocalAdapter = {
     execute(action: Action, key: string, how?: How): Promise<Receipt>;
     answerHold?(id: string, questionId: string, run: boolean): Promise<Receipt | "unsupported">;
     /** Local paths for linked-document discovery; never sent off this machine. */
-    docContext?(id: string): ThreadDocContext | null;
+    docContext?(id: string, check?: ProjectCheck): ThreadDocContext | null;
     /** Lightweight repository root lookup for project icons during `Local.list()` (avoids per-item policy re-checks). */
     iconRoot?(id: string): string | null;
     /** What it shows for its projects itself, by root: used for every row of that root, whichever adapter lists it. */
@@ -167,19 +168,20 @@ export class Local implements Adapter {
 
   // Cached rows can outlive a folder change until the adapter's next scan. Its
   // document context checks visibility now, including T3's trusted worktrees.
-  private hidden(e: LocalAdapter, id: string) {
+  // `check` is a view's, for its many rows. An action passes none, so it looks itself.
+  private hidden(e: LocalAdapter, id: string, check: ProjectCheck = visible) {
     if (this.blocked.has(this.agent(e))) return true;
     if (!this.blocked.has("projects") || isBuilder(e.prefix)) return false;
-    const ctx = e.adapter.docContext?.(id);
-    return !ctx || !visible(this.policy, ctx.worktreeTrusted ? ctx.projectRoot : ctx.cwd ?? ctx.projectRoot);
+    const ctx = e.adapter.docContext?.(id, check);
+    return !ctx || !check(this.policy, (ctx.worktreeTrusted ? ctx.projectRoot : ctx.cwd ?? ctx.projectRoot) ?? "");
   }
-  private visiblePlaces(e: LocalAdapter, check?: ProjectCheck) {
+  private visiblePlaces(e: LocalAdapter, check: ProjectCheck = visible) {
     if (this.orgBlocksAction("start_work")) return [];
     const places = e.adapter.places?.(check) ?? [];
     if (!this.blocked.has("projects") || isBuilder(e.prefix)) return places;
     if (!this.policy.projects.length) return [];
     // Adapters without workFolder (including T3) filter their own project roots.
-    return places.filter((p) => !e.adapter.workFolder || visible(this.policy, e.adapter.workFolder("start_work", p.id)));
+    return places.filter((p) => !e.adapter.workFolder || check(this.policy, e.adapter.workFolder("start_work", p.id) ?? ""));
   }
   threadBlocked(id: string) {
     if (!this.blocked.size) return false;
@@ -317,7 +319,7 @@ export class Local implements Adapter {
       const prior = plain[n] ? undefined : this.decorated.get(e);
       const source = plain[n] ? undefined : e.adapter.indexedList?.(check, prior?.source);
       if (source && source.nextSnooze < nextSnooze) nextSnooze = source.nextSnooze;
-      const raw = restricted(e) ? plain[n]!.filter((i) => !this.hidden(e, i.id)) : source?.items ?? plain[n]!;
+      const raw = restricted(e) ? plain[n]!.filter((i) => !this.hidden(e, i.id, check)) : source?.items ?? plain[n]!;
       const roots = new Map<string, string | undefined>();
       let iconsMoved = false;
       for (const root of source?.iconRoots ?? []) {
@@ -344,11 +346,11 @@ export class Local implements Adapter {
           const root = e.adapter.iconRoot(i.id);
           if (root) icon = source ? roots.get(root) : iconFor(root);
         } else if (e.adapter.docContext) {
-          const ctx = e.adapter.docContext(i.id);
+          const ctx = e.adapter.docContext(i.id, check);
           const root = ctx?.projectRoot ?? ctx?.cwd;
           if (root) icon = iconFor(root, ctx?.worktreeTrusted);
         }
-        const item = { ...i, id, parentId: i.parentId === null || this.hidden(e, i.parentId) ? null : this.id(e, i.parentId),
+        const item = { ...i, id, parentId: i.parentId === null || this.hidden(e, i.parentId, check) ? null : this.id(e, i.parentId),
           ...(typed ? { typed: source ? Object.freeze(typed) : typed } : {}), ...(icon ? { icon } : {}), testRuns: e.adapter.readsChecks === true };
         // A provider can keep the same rows until its next scan. Expire the snooze on our copy.
         if (!source && item.snoozedUntil) {
@@ -417,12 +419,12 @@ export class Local implements Adapter {
       : item.status === "running" && this.blocked.has("steer") && steers(this.original, agent);
   }
   /** Per item, the allowed actions its work system would refuse right now and why. */
-  refusals(items: WorkItem[] = [], check?: ProjectCheck): Refusals {
+  refusals(items: WorkItem[] = [], check = viewCheck(this.policy)): Refusals {
     const out: Refusals = {};
     for (const e of this.entries) {
       if (e.adapter.isLoaded === false) continue;
       for (const [id, reasons] of Object.entries(e.adapter.refusals?.(check) ?? {})) {
-        if (this.hidden(e, id)) continue;
+        if (this.hidden(e, id, check)) continue;
         const kept = Object.fromEntries(Object.entries(reasons).filter(([kind]) => allows(this.policy, kind as ActionKind)));
         if (Object.keys(kept).length) out[this.id(e, id)] = kept;
       }
@@ -433,7 +435,7 @@ export class Local implements Adapter {
     }
     return out;
   }
-  places(check?: ProjectCheck): Place[] {
+  places(check = viewCheck(this.policy)): Place[] {
     return this.entries.filter((e) => e.adapter.isLoaded !== false).flatMap((e) =>
       this.visiblePlaces(e, check).map((p) => !e.prefix && Object.isFrozen(p) ? p : { ...p, id: this.id(e, p.id) }));
   }

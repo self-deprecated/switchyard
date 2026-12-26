@@ -7,8 +7,8 @@ import type { ChildProcess, SpawnOptions } from "node:child_process";
 import { createConnection, createServer } from "node:net";
 import type { Server } from "node:net";
 import type { Action, ActionKind, Adapter, FirstAsk, CodingModel, PastReply, Place, Receipt, Report, WorkItem } from "../contract.ts";
-import { allows, answers, ceilingFor, ceilingRefusal, registeredPlaces, steers, visible, withinCeiling } from "../policy.ts";
-import type { Policy, RuntimeMode } from "../policy.ts";
+import { allows, answers, ceilingFor, ceilingRefusal, registeredPlaces, steers, viewCheck, visible, withinCeiling } from "../policy.ts";
+import type { Policy, ProjectCheck, RuntimeMode } from "../policy.ts";
 import { type DarwinProcOf, type ImageOf, iso, pidListing, pidsAsked, pidState, procStart, runsAsked, readRegistry, registrySnapshot, sessionId, versionAtLeast, windowsImageListing } from "./registry.ts";
 import { MOVED, Waits, type Proof, type Rests } from "../listing.ts";
 import { modelKey } from "../util.ts";
@@ -524,11 +524,11 @@ export class ClaudeAdapter implements Adapter {
       if (others) others.push(reader); else copies.set(id, [reader]);
     }
     for (const holder of live) if (!copies.has(holder.sessionId)) copies.set(holder.sessionId, [new Transcript("")]);
-    const next = new Map<string, Row>();
-    for (const [id, readers] of copies) { const row = this.rowOf(id, readers, live, cutoff); if (row) next.set(id, row); }
+    const next = new Map<string, Row>(), check = viewCheck(this.opts.policy);
+    for (const [id, readers] of copies) { const row = this.rowOf(id, readers, live, cutoff, check); if (row) next.set(id, row); }
     // A folder that couldn't be listed leaves nothing to compare the next look with.
     this.rows = next; this.copies = copies; this.folders = folders; this.old = old; this.wanted = wanted; this.held = complete ? held : null; this.heldAt = this.now();
-    this.refreshPlaces(); this.releaseAnswered();
+    this.refreshPlaces(check); this.releaseAnswered();
     for (const [path, reader] of this.readers) {
       const id = basename(path, ".jsonl");
       // Archived since the last scan: it's never listed again, so it isn't read or kept again either (`open`).
@@ -565,22 +565,18 @@ export class ClaudeAdapter implements Adapter {
       if (tooOld(st.mtimeMs, path)) return false;
       if (st.size !== reader.offset || st.mtime.toISOString() !== reader.mtime) { const id = basename(path, ".jsonl"); this.readOn(reader, id); written.add(id); }
     }
-    const next = new Map<string, Row>(), groups = new Map<string, string | null>();
     // Each folder is looked at once: its group, or null when it can't be seen.
-    const groupOf = (cwd: string) => {
-      let g = groups.get(cwd);
-      if (g === undefined) groups.set(cwd, g = visible(this.opts.policy, cwd) ? group(cwd) : null);
-      return g;
-    };
+    const next = new Map<string, Row>(), check = viewCheck(this.opts.policy);
+    const groupOf = (cwd: string) => check(this.opts.policy, cwd) ? group(cwd, check) : null;
     for (const [id, readers] of only === undefined ? this.copies : [[only, this.copies.get(only)!] as const]) {
       const row = this.rows.get(id);
       // One not listed can be now: its folder is back, or can be seen.
-      if (!row) { if (this.rowOf(id, readers, live, cutoff)) return false; continue; }
+      if (!row) { if (this.rowOf(id, readers, live, cutoff, check)) return false; continue; }
       if (groupOf(row.cwd) !== row.item.group || row.live.some((l) => groupOf(l.cwd) === null)) return false;
       if (row.item.snoozedUntil && Date.parse(row.item.snoozedUntil) <= this.now()) return false;
       if (!row.live.length && row.item.updatedAt < oldest) return false;
       if (!written.has(id)) continue;
-      const now = this.rowOf(id, readers, live, cutoff);
+      const now = this.rowOf(id, readers, live, cutoff, check);
       // One the cache has only as ruled out (`stub`) must be read whole first.
       if (!now || now.transcript.stub) return false;
       next.set(id, now);
@@ -588,7 +584,7 @@ export class ClaudeAdapter implements Adapter {
     // The cache is left to the next full scan, or `close`: a session that streams would have it written at every look.
     for (const [id, row] of next) this.rows.set(id, row);
     if (only === undefined) {
-      this.lookedAt = began; this.refreshPlaces();
+      this.lookedAt = began; this.refreshPlaces(check);
       if (!this.closing) this.watchPaths();
     }
     this.releaseAnswered();
@@ -596,11 +592,11 @@ export class ClaudeAdapter implements Adapter {
     return true;
   }
   /** A session's row, from the newest of its transcripts and who has it open; null for one 10 & 2 doesn't list. */
-  private rowOf(id: string, readers: Transcript[], live: Live[], cutoff: number): Row | null {
+  private rowOf(id: string, readers: Transcript[], live: Live[], cutoff: number, check: ProjectCheck): Row | null {
     const t = readers.reduce((newest, r) => r.mtime > newest.mtime ? r : newest);
     const holders = live.filter((l) => l.sessionId === id);
     const cwd = t.cwd ?? holders[0]?.cwd;
-    if (!this.opts.policy.claude || !cwd || !visible(this.opts.policy, cwd) || holders.some((l) => !visible(this.opts.policy, l.cwd))) return null;
+    if (!this.opts.policy.claude || !cwd || !check(this.opts.policy, cwd) || holders.some((l) => !check(this.opts.policy, l.cwd))) return null;
     if (t.t3 || t.sidechain || t3Cwd(cwd) || holders.some((l) => t3Cwd(l.cwd))) return null;
     // Only the user's own sessions (a terminal, an IDE, the desktop app) and the ones Driver started. Headless `-p`
     // runs and apps on the Agent SDK (T3 among them) are other programs' work: on Lattice they were 96 of 105.
@@ -617,7 +613,7 @@ export class ClaudeAdapter implements Adapter {
     const questionId = gate ? gate.id : pending ? t.tool?.id ?? hash(id + (liveAt ?? "waiting")) : null;
     const newer = (at: string | null) => !!at && !!t.lastRunAt && t.lastRunAt > at;
     const item: WorkItem = {
-      id, title: t.title ?? holders.find((l) => l.name)?.name ?? `a Claude session in ${group(cwd)}`, group: group(cwd),
+      id, title: t.title ?? holders.find((l) => l.name)?.name ?? `a Claude session in ${group(cwd, check)}`, group: group(cwd, check),
       status: pending ? "waiting" : busy ? "running" : t.unknown || holders.some((l) => l.status === null) ? "idle" : t.outcome,
       updatedAt, settled: !!overlay.settledAt && !newer(overlay.settledAt), settledAt: overlay.settledAt,
       snoozedUntil: overlay.snoozedUntil && Date.parse(overlay.snoozedUntil) > this.now() && !pending && !newer(overlay.snoozedAt) ? overlay.snoozedUntil : null,
@@ -651,7 +647,8 @@ export class ClaudeAdapter implements Adapter {
     // The inode of a session in a newly allowed folder hasn't changed. Reconsider its first
     // records, and discard readers for folders that are no longer in scope.
     this.skipped.clear();
-    for (const [path, reader] of this.readers) if (this.leftOut(reader, basename(path, ".jsonl"))) this.readers.delete(path);
+    const check = viewCheck(this.opts.policy);
+    for (const [path, reader] of this.readers) if (this.leftOut(reader, basename(path, ".jsonl"), check)) this.readers.delete(path);
     this.scannedProjects = this.opts.policy.projects;
   }
   /**
@@ -699,10 +696,10 @@ export class ClaudeAdapter implements Adapter {
    * Whether a transcript's first records already rule it out, as the listing below would: T3's own, a headless run or
    * an SDK app's that Driver didn't start, or in a folder Driver may not see. Unknown so far means read on.
    */
-  private leftOut(t: NonNullable<Transcript["head"]>, id: string): boolean {
+  private leftOut(t: NonNullable<Transcript["head"]>, id: string, check: ProjectCheck = visible): boolean {
     if (this.store.startedByDriver(id)) return false;
     if (t.t3 || t.entrypoint?.startsWith("sdk-")) return true;
-    return t.cwd !== null && (t3Cwd(t.cwd) || !visible(this.opts.policy, t.cwd));
+    return t.cwd !== null && (t3Cwd(t.cwd) || !check(this.opts.policy, t.cwd));
   }
   /** Whether what a transcript says so far keeps it off the list, whoever has it open: all the cache keeps of it then. */
   private ruledOut(t: Transcript, id: string): boolean { return t.t3 || t.sidechain || this.leftOut(t, id); }
@@ -770,7 +767,7 @@ export class ClaudeAdapter implements Adapter {
     if (this.debounce) clearTimeout(this.debounce);
     this.debounce = null; this.schedule();
   }
-  private refreshPlaces() {
+  private refreshPlaces(check: ProjectCheck) {
     this.roots.clear();
     // Folders with a recent session, and every folder the user has trusted in Claude Code, as T3 Code lists every
     // project: new work can start in a project untouched for weeks.
@@ -778,9 +775,9 @@ export class ClaudeAdapter implements Adapter {
     for (const cwd of [...[...this.rows.values()].map((r) => r.cwd), ...this.trustedFolders()]) {
       let place = known.get(cwd);
       if (place === undefined) {
-        const root = gitRoot(cwd);
+        const root = gitRoot(cwd, check);
         // A visible subfolder must not grant a launch into its hidden repository parent.
-        known.set(cwd, place = root && visible(this.opts.policy, root) ? [placeId(root), root] : null);
+        known.set(cwd, place = root && check(this.opts.policy, root) ? [placeId(root), root] : null);
       }
       if (place) this.roots.set(...place);
     }
@@ -811,11 +808,11 @@ export class ClaudeAdapter implements Adapter {
     const row = kind === "follow_up" ? this.rows.get(id) : undefined;
     return row && !row.live.length && !this.asks.has(id) ? row.cwd : null;
   }
-  places(): Place[] {
+  places(check: ProjectCheck = visible): Place[] {
     if (!this.loaded || this.closed || !this.opts.policy.claude || !allows(this.opts.policy, "start_work", "claude")) return [];
-    const roots = [...this.roots].filter(([, root]) => visible(this.opts.policy, root));
+    const roots = [...this.roots].filter(([, root]) => check(this.opts.policy, root));
     if (!roots.length) return [];
-    const latest = lastActive([...this.rows.values()].map((r) => ({ cwd: r.cwd, at: r.item.updatedAt })), placeId);
+    const latest = lastActive([...this.rows.values()].map((r) => ({ cwd: r.cwd, at: r.item.updatedAt })), placeId, check);
     const counts = new Map<string, number>();
     for (const [, root] of roots) counts.set(basename(root), (counts.get(basename(root)) ?? 0) + 1);
     return roots.map(([id, root]) => ({ id, name: basename(root) + ((counts.get(basename(root)) ?? 0) > 1 ? ` (${id})` : ""), folder: folderOf(root),
@@ -831,10 +828,10 @@ export class ClaudeAdapter implements Adapter {
     if (!row || !visible(this.opts.policy, row.cwd)) throw new Error("That session isn't visible to 10 & 2.");
     return row;
   }
-  docContext(id: string): ThreadDocContext | null {
+  docContext(id: string, check: ProjectCheck = visible): ThreadDocContext | null {
     const row = this.rows.get(id);
-    if (!row || !visible(this.opts.policy, row.cwd)) return null;
-    return { agent: "claude", cwd: row.cwd, projectRoot: gitRoot(row.cwd) ?? row.cwd, extraPaths: row.transcript.writtenDocs };
+    if (!row || !check(this.opts.policy, row.cwd)) return null;
+    return { agent: "claude", cwd: row.cwd, projectRoot: gitRoot(row.cwd, check) ?? row.cwd, extraPaths: row.transcript.writtenDocs };
   }
   async report(id: string, purpose?: "setup"): Promise<Report> {
     if (purpose === "setup") {
