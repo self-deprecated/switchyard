@@ -15,7 +15,7 @@ import { allows, answers, ceilingFor, ceilingRefusal, registeredPlaces, steers, 
 import { talk, type Question } from "../pi/bridge.ts";
 import { answersFor } from "../claude/adapter.ts";
 import type { ThreadDocContext } from "../documents.ts";
-import { addWorktree, firstAsk, folderOf, gitRoot, group, lastActive, seenFolders } from "../work.ts";
+import { addWorktree, finished, firstAsk, folderOf, gitRoot, group, lastActive, seenFolders, Soon } from "../work.ts";
 import { isOverlay, Store } from "../claude/store.ts";
 import { pidState, procStart } from "../claude/registry.ts";
 import { describe, promptRefusal } from "../util.ts";
@@ -261,14 +261,29 @@ export class AcpAdapter implements Adapter {
     if (!told) this.scan(true);
     this.schedule();
   }
-  /** Looks at one listed session alone, and makes its row again if anything it's made from has changed; false when it can't. */
-  private one(id: string): boolean {
-    const was = this.rows.get(id), running = this.running();
-    if (!was || this.store.version() !== this.records) return false;
+  /**
+   * A session whose run of Driver's own has just ended is looked at by itself, and its turn's end told well before the next
+   * look at everything. Nothing else is: what an agent open in a terminal has written could be half of it (Gemini writes a
+   * reply, then again with the tools it calls), which that look, still due, tells of whole.
+   */
+  private soon = new Soon((id, records) => { if (!this.closed && !this.closing) this.one(id, records ?? this.records); });
+  /** Driver's run of a session has ended, as `write` records. */
+  private over(id: string, write: () => void) {
+    this.soon.add(id, this.store.after(this.records, write));
+    this.schedule();
+  }
+  /**
+   * Looks at one listed session alone, and makes its row again if anything it's made from has changed; false when it can't.
+   * `early`: and nothing is changed or told but that its turn is over; the records it may be made from, if all that was
+   * written to them since is that its run ended.
+   */
+  private one(id: string, early?: string): boolean {
+    const was = this.rows.get(id), running = this.running(), records = this.store.version();
+    if (!was || (records !== this.records && records !== early)) return false;
     const cutoff = this.cutoff(), f = this.source.again(was.found, cutoff, new Set(running.keys()));
-    const row = f && this.rowsOf([f], running, cutoff, seenFolders(this.opts.policy), true).get(id);
-    if (!row) return false;
-    this.rows.set(id, row); this.announce([[id, row]]);
+    const row = f && this.rowsOf([f], running, cutoff, seenFolders(this.opts.policy), early === undefined).get(id);
+    if (!row || (early !== undefined && (row.open || !finished(row.item)))) return false;
+    this.rows.set(id, row); this.records = records; this.announce([[id, row]]);
     return true;
   }
   /** Just after such an action was written: its session's row and notice, as a full scan would have them. */
@@ -596,7 +611,7 @@ export class AcpAdapter implements Adapter {
     if (pid) this.store.started(runId, pid, procStart(pid)); else this.store.ended(runId);
     let failed = false, code: number | null | undefined, sending = false, said: string | null = null;
     child.on("error", () => { failed = true; if (!this.closed) this.store.ended(runId); });
-    child.on("exit", (c) => { code = c; if (!this.closed && pid) { if (sessionId) this.ran(sessionId, this.now()); this.store.ended(sessionId ?? runId, pid); this.schedule(); } });
+    child.on("exit", (c) => { code = c; if (!this.closed && pid) this.over(sessionId ?? runId, () => { if (sessionId) this.ran(sessionId, this.now()); this.store.ended(sessionId ?? runId, pid); }); });
     child.stdin!.on("error", () => {});
     child.stdin!.end(JSON.stringify(turn) + "\n");
     // The runner's lines: the session's id as soon as it has one, then that the words are going.
@@ -636,7 +651,7 @@ export class AcpAdapter implements Adapter {
     this.closing = true;
     this.shutdown = (async () => {
       if (this.rescan) clearInterval(this.rescan);
-      if (this.debounce) clearTimeout(this.debounce);
+      if (this.debounce) clearTimeout(this.debounce); this.soon.stop();
       if (this.modelsTimer) clearTimeout(this.modelsTimer);
       for (const watcher of this.watchers.values()) watcher.close(); this.watchers.clear();
       await this.modelsClient?.kill();
