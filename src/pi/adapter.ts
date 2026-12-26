@@ -10,7 +10,7 @@ import type { Action, ActionKind, Adapter, FirstAsk, PastReply, Place, Receipt, 
 import { allows, answers, registeredPlaces, steers, visible, withinCeiling } from "../policy.ts";
 import type { Policy } from "../policy.ts";
 import type { ThreadDocContext } from "../documents.ts";
-import { addWorktree, changedAt, firstAsk, folderOf, gitRoot, group, lastActive, listedAt, seenFolders } from "../work.ts";
+import { addWorktree, changedAt, finished, firstAsk, folderOf, gitRoot, group, lastActive, listedAt, seenFolders, Soon } from "../work.ts";
 import { isOverlay, Store } from "../claude/store.ts";
 import { pidState, procStart } from "../claude/registry.ts";
 import { answersFor } from "../claude/adapter.ts";
@@ -177,6 +177,19 @@ export class PiAdapter implements Adapter {
    * changed, since systems word them differently, leave names out, and lose some.
    */
   private look() { if (!this.short()) this.scan(); }
+  /**
+   * News that lasts is told well before the next look at everything: of a session whose open Pi has just said how it stands
+   * (10 & 2's extension writes that whole, once Pi has settled), or whose run of Driver's own has just ended (`over`). Never
+   * anything else, which that look, still due, tells: what's told sooner could be half of what's being written.
+   */
+  private soon = new Soon((id, records) => { if (!this.closed && !this.closing && this.rows.has(id)) this.refresh(id, records ?? this.records); });
+  /** The turn is over, or a question waits that Driver can answer. */
+  private lasts(row: Row) { return row.item.pendingQuestion ? !!row.live?.questions.length : finished(row.item); }
+  /** Driver's run of a session has ended. */
+  private over(id: string, pid: number) {
+    this.soon.add(id, this.store.after(this.records, () => this.store.ended(id, pid)));
+    this.schedule();
+  }
   /** `refresh`, where one that fails leaves it to a full scan, which reads it all again and says what still fails. */
   private short(only?: string): boolean { try { return this.refresh(only); } catch { return false; } }
   /**
@@ -305,11 +318,15 @@ export class PiAdapter implements Adapter {
    * records, and for every row its folder, snooze and age. False when more than what's in the listed sessions has
    * changed: a full scan does it all then. `only`: of files and rows, just that listed session's, which is right as far as
    * it goes, but for a file that was another session's and has been written over in place as this one's, which Pi never does.
+   * `early`: and nothing is changed or told unless it's news that lasts (`lasts`); the records it may be made from, if all
+   * that was written to them since is that its run ended.
    */
-  private refresh(only?: string): boolean {
+  private refresh(only?: string, early?: string): boolean {
     if (this.closed || this.held === null) return false;
     const at = Date.now(), { live, held, records } = this.holders();
-    if (held !== this.held || records !== this.records) return false;
+    if (held !== this.held || (records !== this.records && records !== early)) return false;
+    // What an early look reads and doesn't tell, the next makes the row from: of a session that's open, or whose run has ended.
+    if (early !== undefined && !live.has(only!) && records === this.records) return false;
     // A file made, moved, deleted or replaced changes its folder.
     for (const [folder, was] of this.folders) if (changedAt(folder) !== was) return false;
     const cutoff = this.cutoff(), tooOld = this.tooOld(live, cutoff), written = new Set<string>();
@@ -335,14 +352,16 @@ export class PiAdapter implements Adapter {
     for (const [id, sessions] of only === undefined ? this.copies : [[only, this.copies.get(only)!] as const]) {
       const row = this.rows.get(id), l = live.get(id) ?? null;
       // The same as it was: nothing written, not open, its folder still there and its project's, not woken, not too old.
-      if (row && !l && !written.has(id) && seen(row.cwd)?.group === row.item.group && !(row.item.snoozedUntil && Date.parse(row.item.snoozedUntil) <= this.now())
+      if (row && !l && !written.has(id) && early === undefined && seen(row.cwd)?.group === row.item.group && !(row.item.snoozedUntil && Date.parse(row.item.snoozedUntil) <= this.now())
         && Date.parse(row.item.updatedAt) >= cutoff) continue;
       const now = this.rowOf(id, sessions, l, cutoff);
       if (!now !== !row) return false;
+      // The next look makes this row again, as ever.
+      if (early !== undefined && now && !this.lasts(now)) { this.held = held; return false; }
       if (now) next.set(id, now);
     }
     for (const [id, row] of next) this.rows.set(id, row);
-    this.held = held;
+    this.held = held; this.records = records;
     if (only === undefined) { this.scannedAt = at; this.refreshPlaces(seen); }
     this.announce(next);
     return true;
@@ -409,7 +428,10 @@ export class PiAdapter implements Adapter {
     for (const path of wanted) {
       if (this.watchers.has(path)) continue;
       try {
-        const watcher = watch(path, { persistent: false }, this.schedule);
+        const watcher = watch(path, { persistent: false }, (_, name) => {
+          if (path === join(this.agentDir, "10and2") && name?.endsWith(".json")) this.soon.add(name.slice(0, -5));
+          this.schedule();
+        });
         watcher.on("error", () => { watcher.close(); this.watchers.delete(path); this.schedule(); });
         this.watchers.set(path, watcher); added = true;
       } catch { /* Missing paths and exhausted watch limits are covered by the periodic scan. */ }
@@ -695,7 +717,7 @@ export class PiAdapter implements Adapter {
     if (pid) this.store.started(id, pid, procStart(pid)); else this.store.ended(id);
     let failed = false, code: number | null | undefined;
     child.on("error", () => { failed = true; if (!this.closed) this.store.ended(id); });
-    child.on("exit", (c) => { code = c; if (!this.closed && pid) { this.store.ended(id, pid); this.schedule(); } });
+    child.on("exit", (c) => { code = c; if (!this.closed && pid) this.over(id, pid); });
     child.stdin!.on("error", () => {});
     child.stdin!.end(JSON.stringify(turn) + "\n");
     child.unref();
@@ -735,7 +757,7 @@ export class PiAdapter implements Adapter {
     this.closing = true;
     this.shutdown = (async () => {
       if (this.rescan) clearInterval(this.rescan);
-      if (this.debounce) clearTimeout(this.debounce);
+      if (this.debounce) clearTimeout(this.debounce); this.soon.stop();
       for (const watcher of this.watchers.values()) watcher.close(); this.watchers.clear();
       // Finish acceptance bookkeeping; a headless turn itself stays detached and carries on.
       await Promise.allSettled([...this.writes]);
