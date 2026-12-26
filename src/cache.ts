@@ -23,22 +23,22 @@ const fileOf = (s: BigIntStats) => [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].
 export type Seen = { file: string; to: number; sample: string };
 /**
  * Whether what's new in a file follows what was read of it, `from` bytes: it's all there still, as far as a sample tells.
- * Otherwise it was rewritten in place, longer, and is read on from the middle of something else.
+ * Otherwise it was rewritten in place, longer, and going on from there would be from the middle of something else.
  */
 export function joins(fd: number, file: BigIntStats, from: number, seen: Seen | null): boolean {
   return !from || (!!seen && (seen.file === fileOf(file) || Number(file.size) <= from || sampleOf(fd, seen.to) === seen.sample));
 }
-/** What's been read of it now, `to` bytes, `last` of them the last read at once; null once it didn't follow (`joined`). */
-export function seenOf(fd: number, file: BigIntStats, to: number, joined: boolean, last: Buffer): Seen | null {
+/** What's been read of it now, `to` bytes, `last` of them the last read at once; null when it was rewritten meanwhile. */
+export function seenOf(fd: number, file: BigIntStats, to: number, last: Buffer): Seen | null {
   const now = fileOf(file);
   // The start of a file, read at once, is its own sample.
   const sample = to === last.length && to <= BLOCKS * BLOCK ? createHash("sha256").update(last).digest("hex") : sampleOf(fd, to);
   // Written to meanwhile: only after what was read, if what was read last is still there.
-  if (joined && fileOf(fstatSync(fd, { bigint: true })) !== now) {
+  if (fileOf(fstatSync(fd, { bigint: true })) !== now) {
     const again = Buffer.alloc(last.length);
-    joined = readSync(fd, again, 0, last.length, to - last.length) === last.length && again.equals(last);
+    if (readSync(fd, again, 0, last.length, to - last.length) !== last.length || !again.equals(last)) return null;
   }
-  return joined ? { file: now, to, sample } : null;
+  return { file: now, to, sample };
 }
 /** Where a record is in its file, and a digest of it: what's kept outside the file in place of its words. */
 export type Ref = [at: number, length: number, digest: string];

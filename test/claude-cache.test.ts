@@ -132,6 +132,8 @@ test("an edit in what was parsed is seen though the file grew since, unless it's
   // As long as it was, in a reply only asked for later; a word more, anywhere; and as long as it was, in a sampled block.
   await grown(start.replace("REPLY_1", "REPLY_9"));
   await grown(start.replace("ASK_2", "ASK_9"), (a) => a.replies(f.id));
+  // Another reply in one's place: its words with the other's id would be a reply nobody gave.
+  await grown(start.replace("reply-2", "reply-7").replace("REPLY_2", "REPLY_7"), (a) => a.replies(f.id));
   await grown(start.replace('"n":1003', '"n":10033'));
   const block = Math.floor(9 * (start.length - 4096) / 17) + 100;
   assert.ok((await grown(start.slice(0, block) + "y" + start.slice(block + 1), list)).parsed > RECORDS);
@@ -392,6 +394,19 @@ test("a transcript rewritten in place, longer, at any step is right after a rest
   };
   await host(0, ""); await host(3, "the second start");
   await once(t, h, (a) => right(a, "the third start"), { readCacheMs: 1e9 });
+});
+
+test("a transcript rewritten in place, longer, is read again from its start by the process that had read it; one that grew isn't", async (t) => {
+  const h = setup(t), f = h.transcript(), fill = "x".repeat(100_000);
+  run(f, 1); for (let n = 0; n < 20; n++) f.append({ type: "progress", n, fill }); run(f, 2);
+  const parsed = t.mock.method(Transcript.prototype, "apply").mock, a = h.reopen() as any; await a.start();
+  parsed.resetCalls(); run(f, 3); a.scan();
+  assert.equal(parsed.callCount(), RECORDS, "only what's new");
+  const said = async (b: ClaudeAdapter) => (await b.replies(f.id)).map((r) => r.text);
+  assert.deepEqual(await said(a), ["REPLY_3", "REPLY_2", "REPLY_1"]);
+  writeFileSync(f.path, ""); run(f, 8); for (let n = 0; n < 30; n++) f.append({ type: "progress", n, fill }); run(f, 9); a.scan();
+  assert.deepEqual(await said(a), ["REPLY_9", "REPLY_8"], "nothing of what was there before");
+  assert.deepEqual(await all(a), (await once(t, h, all, { stateDir: join(h.root, randomUUID()) })).value);
 });
 
 test("a session's newest transcript counts though it's restored only as ruled out", async (t) => {

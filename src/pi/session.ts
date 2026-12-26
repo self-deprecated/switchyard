@@ -129,10 +129,9 @@ export class PiSession implements Reader {
       // File ids as bigints: a Windows one (NTFS's, a sequence number in its high bits) is too big for a number.
       const st = fstatSync(fd, { bigint: true }), size = Number(st.size);
       let last = 0;
-      if ((this.inode !== null && this.inode !== st.ino) || size < this.offset) Object.assign(this, new PiSession(this.path));
+      if ((this.inode !== null && this.inode !== st.ino) || size < this.offset || !joins(fd, st, this.offset, this.seen)) Object.assign(this, new PiSession(this.path));
       this.inode = st.ino; this.file = st;
       this.mtime = st.mtime.toISOString();
-      const joined = joins(fd, st, this.offset, this.seen);
       const buffer = Buffer.alloc(this.offset < size ? 64 * 1024 : 0);
       while (this.offset < Math.min(size, limit)) {
         const n = readSync(fd, buffer, 0, Math.min(buffer.length, size - this.offset), this.offset);
@@ -156,7 +155,7 @@ export class PiSession implements Reader {
         if (this.tail.length > 16 * 1024 * 1024) { this.tail.clear(); this.dropping = true; }
         this.cached = null;
       }
-      if (last) this.seen = seenOf(fd, st, this.offset, joined, buffer.subarray(0, last));
+      if (last) this.seen = seenOf(fd, st, this.offset, buffer.subarray(0, last));
     } finally { closeSync(fd); }
   }
 

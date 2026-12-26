@@ -45,6 +45,17 @@ async function same(t: TestContext, h: Harness, why?: string, options: Options =
   const got = await once(t, h, all, options); assert.deepEqual(got.value, (await once(t, h, all, cold(h, options))).value, why); return got;
 }
 
+test("a session rewritten in place, longer, is read again from its start by the process that had read it; one that grew isn't", async (t) => {
+  const h = harness(t), s = h.completed(), parsed = t.mock.method(PiSession.prototype, "apply").mock, a = h.reopen() as any; await a.start();
+  parsed.resetCalls(); s.user("ASK two"); s.assistant("Two."); a.scan(); assert.equal(parsed.callCount(), 2, "only what's new");
+  assert.deepEqual((await a.replies(s.id)).map((r: any) => r.text), ["Two.", "Synthetic answer."]);
+  // Another conversation under the same header: its first entry has no parent, and the next go on from it.
+  const [header, ...entries] = readFileSync(s.path, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  const again = entries.map((e: any) => ({ ...e, id: `new-${e.id}`, parentId: e.parentId && `new-${e.parentId}`, ...(e.message?.role === "assistant" ? { message: { ...e.message, content: [{ type: "text", text: `New. ${"x".repeat(2000)}` }] } } : {}) }));
+  writeFileSync(s.path, [header, ...again].map((e) => JSON.stringify(e) + "\n").join("")); a.scan();
+  assert.deepEqual(await all(a), (await once(t, h, all, cold(h))).value);
+});
+
 test("the next process parses only what was added, and says the same", async (t) => {
   const h = harness(t), s = h.completed(), other = h.completed();
   s.user("ASK two"); s.assistant("Two."); assert.equal((await once(t, h, list)).parsed, 8);

@@ -233,7 +233,7 @@ test("on a real file system, by the events the system really sends, each change 
 test("one from the cache that's found to be another's, or in another folder, once more of it is read is that at once", async (t) => {
   const x = await six(t), { h } = x, [one, two, three] = x.s as [Session, Session, Session], hidden = join(h.root, "hidden"); mkdirSync(hidden);
   await x.a.close(); const next = h.reopen() as any; await next.start(); clearInterval(next.rescan); const y = deaf(h, next), tick = settledAtOnce(t); y.a.look(); tick();
-  // Written over in place, longer: read on from where it had got to, which goes on from nothing it knows.
+  // Written over in place, longer: read again from its start.
   two.user("More.", null); two.assistant("And more."); writeFileSync(one.path, readFileSync(two.path)); three.user("On?", null); three.assistant("On."); writeFileSync(three.path, readFileSync(three.path, "utf8").replaceAll(/"cwd":"[^"]*"/g, `"cwd":${JSON.stringify(hidden).replaceAll("$", "$$$$")}`));
   y.look(); assert.deepEqual([one, two, three].map((f) => next.rows.has(f.id)), [false, true, false]); y.same();
 });

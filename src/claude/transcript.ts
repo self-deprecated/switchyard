@@ -148,8 +148,8 @@ export class Transcript implements Reader {
   /** The file as it was when last read. */
   file: BigIntStats | null = null;
   /**
-   * What was read of it, to tell a file that grew from one rewritten in place, longer, which is read on from the middle of
-   * something else. Null once that has happened: this process can't put it right, but the cache doesn't keep it (`save`).
+   * What was read of it, to tell a file that grew from one rewritten in place, longer, which is read again from its start.
+   * Null when that happened as it was read: the next read finds it out, and the cache doesn't keep it till then (`save`).
    */
   seen: Seen | null = null;
   /** The record being applied. */
@@ -318,14 +318,13 @@ export class Transcript implements Reader {
     try {
       // Taken first, so anything written since shows as a change (cache.ts).
       const file = fstatSync(fd, { bigint: true }), st = fstatSync(fd);
-      if ((this.inode !== null && this.inode !== st.ino) || st.size < this.offset) {
-        // Rotation and truncation must discard old replies, titles and ownership evidence together.
+      if ((this.inode !== null && this.inode !== st.ino) || st.size < this.offset || !joins(fd, file, this.offset, this.seen)) {
+        // Rotation, truncation and a rewrite in place must discard old replies, titles and ownership evidence together.
         const fresh = new Transcript(this.path, this.log, this.own);
         Object.assign(this, fresh);
       }
       this.inode = st.ino; this.file = file;
       this.mtime = st.mtime.toISOString();
-      const joined = joins(fd, file, this.offset, this.seen);
       let last = 0;
       const buffer = Buffer.alloc(this.offset < st.size ? 64 * 1024 : 0);
       while (this.offset < Math.min(st.size, limit)) {
@@ -347,7 +346,7 @@ export class Transcript implements Reader {
         // API request blobs can be enormous. Do not retain an unbounded unfinished line.
         if (this.tail.length > 16 * 1024 * 1024) { this.tail.clear(); this.dropping = true; }
       }
-      if (last) this.seen = seenOf(fd, file, this.offset, joined, buffer.subarray(0, last));
+      if (last) this.seen = seenOf(fd, file, this.offset, buffer.subarray(0, last));
     } finally { this.line = null; closeSync(fd); }
   }
   /** Where the record being applied is: worked out once, and only for one whose words are kept. */
