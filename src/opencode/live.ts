@@ -62,7 +62,13 @@ export function call(ep: Endpoint, method: string, path: string, opts: { body?: 
     });
     req.on("socket", (s) => { if (!s.connecting) connected = true; else s.once("connect", () => { connected = true; }); });
     req.on("error", (e) => reject(new CallError(e.message, connected)));
-    req.setTimeout(opts.timeoutMs ?? 10_000, () => req.destroy(new Error("timed out")));
+    // Time's up only when nothing is waiting to be read either: had this process been frozen (a slow disk, a computer
+    // that slept), its timers run before it reads what came meanwhile. Anything read starts the time again.
+    req.setTimeout(opts.timeoutMs ?? 10_000);
+    req.on("timeout", () => {
+      const read = req.socket?.bytesRead;
+      setImmediate(() => { if (req.socket?.bytesRead === read) req.destroy(new Error("timed out")); });
+    });
     req.end(data);
   });
 }
@@ -133,7 +139,10 @@ export function processes(): Promise<Proc[]> {
   const uid = process.getuid?.();
   if (process.platform === "win32" || uid === undefined) return Promise.resolve([]);
   return new Promise((resolvePromise) => {
-    execFileCommand("ps", ["-U", String(uid), "-o", "pid=,args="], { timeout: 3000, maxBuffer: 4 * 1024 * 1024 }, (err, stdout) => {
+    // Not execFile's own timeout, which drops what a finished `ps` said if this process was frozen past it (`call`).
+    const late = setTimeout(() => ps?.kill(), 3000);
+    const ps = execFileCommand("ps", ["-U", String(uid), "-o", "pid=,args="], { maxBuffer: 4 * 1024 * 1024 }, (err, stdout) => {
+      clearTimeout(late);
       if (err && !stdout) return resolvePromise([]);
       const out: Proc[] = [];
       for (const line of stdout.split("\n")) {
