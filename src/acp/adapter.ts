@@ -262,8 +262,9 @@ export class AcpAdapter implements Adapter {
         const list = s.models.length ? s.models : (s.configOptions.find((o) => o?.id === "model")?.options ?? []).map((o: any) => ({ modelId: String(o.value), name: String(o.name ?? o.value) }));
         const current = s.currentModelId ?? s.configOptions.find((o) => o?.id === "model")?.currentValue ?? null;
         const seen = new Set<string>();
-        this.models = [...list].sort((a, b) => Number(b.modelId === current) - Number(a.modelId === current))
+        const models = [...list].sort((a, b) => Number(b.modelId === current) - Number(a.modelId === current))
           .filter((m) => !seen.has(m.modelId) && seen.add(m.modelId)).map((m) => ({ id: m.modelId, name: m.name }));
+        if (!this.closed && !this.closing && JSON.stringify(models) !== JSON.stringify(this.models)) { this.models = models; for (const l of this.listeners) l([], false); }
         if (client.agentCapabilities?.sessionCapabilities?.close) await client.request("session/close", { sessionId: s.sessionId }).catch(() => {});
       } finally { clearTimeout(timer); void client.stop(); }
     } catch (e) {

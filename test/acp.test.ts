@@ -669,6 +669,18 @@ test("through 10 & 2's Copilot extension, an open session is sent to (steered wh
   assert.equal(got.length, 3);
 });
 
+test("the models tell watchers as they come, with no session changed: a project is offered without them until then", async (t) => {
+  const h = harness(t), told: [string[], number][] = [];
+  h.session("Ask", "Reply");
+  h.adapter.watch((ids) => told.push([ids, h.adapter.places()[0]?.models?.length ?? 0]));
+  await h.adapter.start();
+  await until(() => (h.adapter.places()[0]?.models ?? []).length > 0);
+  assert.deepEqual(told.at(-1), [[], 2]);
+  const times = told.length;
+  await (h.adapter as any).readModels();
+  assert.equal(told.length, times, "the same models again aren't news");
+});
+
 test("closing stops an agent still being asked for its models, so nothing of the adapter's runs on in its folder", async () => {
   const home = realpathSync(mkdtempSync(join(tmpdir(), "acp-close-")));
   // An agent that never answers: unless closing stops it, it runs on (in the adapter's state folder) for the read's minute.
