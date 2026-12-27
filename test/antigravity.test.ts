@@ -120,6 +120,15 @@ test("conversations are listed with their title and folder; subagents', empty on
   assert.equal(folderOfUris("nonsense"), null);
 });
 
+test("work in a worktree Antigravity made belongs to its project, and the worktree isn't a project of its own", async (t) => {
+  const h = home(t), tree = join(h.cwd, ".antigravity", "worktrees", "10and2-1a2b3c");
+  mkdirSync(tree, { recursive: true }); writeFileSync(join(tree, ".git"), "gitdir: elsewhere");
+  h.conversation([user(0, "Fix it"), says(1, "Fixed.")], { folder: tree });
+  await h.adapter.start();
+  assert.deepEqual((await h.adapter.list()).map((i) => i.group), ["project"]);
+  assert.deepEqual(h.adapter.places().map((p) => p.name), ["project"]);
+});
+
 test("a report says when the replies before its own finished, nine at most, each as `replies` has it", async (t) => {
   const h = home(t), turns = (n: number) => Array.from({ length: n }, (_, i) => [user(i * 2, `Ask ${i}`), says(i * 2 + 1, `Reply ${i}`)]).flat();
   const one = h.conversation(turns(1)), three = h.conversation(turns(3)), many = h.conversation(turns(13));

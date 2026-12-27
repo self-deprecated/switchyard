@@ -71,6 +71,8 @@ export class VSCodeAdapter implements Adapter {
   private rows = new Map<string, Row>();
   private roots = new Map<string, string>();
   private keys = new Map<string, string>();
+  /** Its projects and models, as watchers last heard of them. */
+  private offered = "[]";
   private questions = new Map<string, string | null>();
   private readonly listeners = new Set<(ids: string[], urgent: boolean) => void>();
   private readonly watchers: FSWatcher[] = [];
@@ -254,7 +256,10 @@ export class VSCodeAdapter implements Adapter {
       this.keys.set(id, key); this.questions.set(id, item.questionId ?? null);
     }
     for (const id of [...this.keys.keys()]) if (!next.has(id)) { changed.push(id); this.keys.delete(id); this.questions.delete(id); }
-    if (changed.length) for (const l of this.listeners) l(changed, urgent);
+    // Signing in, or a first window, brings projects with no chat changed.
+    const offered = JSON.stringify(this.places().map((p) => [p.id, p.name, p.models])), other = offered !== this.offered;
+    this.offered = offered;
+    if (changed.length || other) for (const l of this.listeners) l(changed, urgent);
   }
   private row(session: Session, chat: Chat | null, check?: ProjectCheck): Row | null {
     const overlay = this.store.overlay(session.id), s = session.summary, p = chat?.projection;

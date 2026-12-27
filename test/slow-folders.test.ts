@@ -181,7 +181,7 @@ test("random folders: a shared look says what looking each time does", (t) => {
   }
   // As it was, for each folder by itself.
   const before = (cwd: string): string | null => {
-    const inner = /^(.*?)[/\\]\.(?:claude|codex|opencode|pi|gemini|copilot|cursor)[/\\]worktrees[/\\][^/\\]+(?:[/\\]|$)/.exec(resolve(cwd));
+    const inner = /^(.*?)[/\\]\.(?:claude|codex|opencode|pi|gemini|copilot|cursor|antigravity)[/\\]worktrees[/\\][^/\\]+(?:[/\\]|$)/.exec(resolve(cwd));
     if (inner?.[1]) return before(inner[1]);
     for (let p = resolve(cwd);; p = dirname(p)) { if (existsSync(join(p, ".git")) || existsSync(join(p, ".jj"))) return p; if (dirname(p) === p) return null; }
   };

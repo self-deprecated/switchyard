@@ -7,8 +7,8 @@ import { pidState } from "./claude/registry.ts";
 import { execFileCommand } from "./command.ts";
 import { viewCheck, type Policy, type ProjectCheck } from "./policy.ts";
 
-/** A worktree a coding agent keeps inside its project (`<project>/.claude/worktrees/<name>`, and `.codex`, `.opencode`, `.pi`, `.gemini`, `.copilot`, `.cursor`). */
-const AGENT_WORKTREE = /^(.*?)[/\\]\.(?:claude|codex|opencode|pi|gemini|copilot|cursor)[/\\]worktrees[/\\][^/\\]+(?:[/\\]|$)/;
+/** A worktree a coding agent keeps inside its project (`<project>/.claude/worktrees/<name>`, and `.codex`, `.opencode`, `.pi`, `.gemini`, `.copilot`, `.cursor`, `.antigravity`). */
+const AGENT_WORKTREE = /^(.*?)[/\\]\.(?:claude|codex|opencode|pi|gemini|copilot|cursor|antigravity)[/\\]worktrees[/\\][^/\\]+(?:[/\\]|$)/;
 
 /**
  * The nearest folder at or above `cwd` with a `.git` or `.jj` (a git checkout/worktree or Jujutsu repository), or null.

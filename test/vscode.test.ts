@@ -97,7 +97,7 @@ async function harness(t: TestContext, over: { policy?: Partial<Policy>; state?:
   const drop = () => { for (const s of sockets) s.terminate(); };
   t.after(async () => { await adapter.close(); drop(); wss.close(); http.close(); removeDir(root); });
   await adapter.start();
-  const event = (action: object) => { for (const s of sockets) s.send(JSON.stringify({ jsonrpc: "2.0", method: "action", params: { channel: chat, action, serverSeq: 2 } })); };
+  const event = (action: object, channel = chat) => { for (const s of sockets) s.send(JSON.stringify({ jsonrpc: "2.0", method: "action", params: { channel, action, serverSeq: 2 } })); };
   return { adapter, state, sent, requests, host, event, drop, file, logs, cwd };
 }
 const follow = (message: string) => ({ kind: "follow_up", itemId: "s1", message }) as const;
@@ -205,6 +205,21 @@ test("a closed window takes its sessions with it, and a new one brings them back
   assert.equal(h.adapter.connected(), true); assert.deepEqual(h.adapter.places(), []);
   assert.match(await h.adapter.check(follow("x")) ?? "", /isn't visible/);
   assert.ok(!h.logs.join("\n").includes("secret"));
+});
+
+test("signing in to Copilot, or out, tells watchers at once, as its projects come and go with no chat changed", async (t) => {
+  const h = await harness(t), told: string[][] = [];
+  const agents = (models: object[]) => h.event({ type: "root/agentsChanged", agents: [{ provider: "copilotcli", models }] }, "ahp-root://");
+  await new Promise((r) => setTimeout(r, 100));
+  h.adapter.watch((ids) => told.push(ids));
+  agents([]);
+  await until("its projects to go", () => told.length === 1);
+  assert.deepEqual(h.adapter.places(), []);
+  agents([{ id: "m1", name: "One" }]);
+  await until("its projects to be back", () => told.length === 2);
+  assert.equal(h.adapter.places()[0]?.name, "project");
+  await new Promise((r) => setTimeout(r, 100));
+  assert.deepEqual(told, [[], []], "and nothing more while nothing changes");
 });
 
 test("a session settled here comes back with its next reply; an archived one doesn't", async (t) => {
