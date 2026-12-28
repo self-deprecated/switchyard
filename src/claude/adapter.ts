@@ -13,7 +13,7 @@ import { type DarwinProcOf, type ImageOf, iso, pidListing, pidsAsked, pidState, 
 import { MOVED, Waits, type Proof, type Rests } from "../listing.ts";
 import { modelKey } from "../util.ts";
 import type { Live } from "./registry.ts";
-import { Transcript, projectFolder, t3Cwd, typedUser } from "./transcript.ts";
+import { T3_ENTRYPOINT, Transcript, projectFolder, t3Cwd, typedUser } from "./transcript.ts";
 import { isOverlay, Store } from "./store.ts";
 import { Cache } from "./cache.ts";
 import { parseAhead, WORTH } from "./ahead.ts";
@@ -362,11 +362,13 @@ export class ClaudeAdapter implements Adapter {
    * The environment of the `claude` Driver runs: its own, with CLAUDE_CONFIG_DIR only for a folder other than the
    * default. Set even to the default, it moves Claude Code's global settings (trusted folders, MCP servers) from
    * ~/.claude.json to ~/.claude/.claude.json, so a run would lose them, and a background start in a trusted folder be
-   * refused as untrusted.
+   * refused as untrusted. Never how Claude Code was started around Driver (an agent of T3 Code's runs it): the run would
+   * say it's that program's.
    */
   private childEnv(): NodeJS.ProcessEnv {
-    if (process.env.CLAUDE_CONFIG_DIR || this.configDir !== resolve(join(homedir(), ".claude"))) return { ...process.env, CLAUDE_CONFIG_DIR: this.configDir };
-    return process.env;
+    const { CLAUDE_CODE_ENTRYPOINT: _, ...env } = process.env;
+    if (env.CLAUDE_CONFIG_DIR || this.configDir !== resolve(join(homedir(), ".claude"))) env.CLAUDE_CONFIG_DIR = this.configDir;
+    return env;
   }
   /**
    * The `claude` command with these arguments, found on PATH now. On Windows a bare name is looked for in the child's
@@ -517,7 +519,7 @@ export class ClaudeAdapter implements Adapter {
         this.opts.log(`claude: session ${run.sessionId} has another live holder; concurrent transcript writes are possible`);
       }
     }
-    return { live, records: this.store.version(), held: JSON.stringify([this.opts.policy.claude, live.map((l) => [l.sessionId, l.pid])]) };
+    return { live, records: this.store.version(), held: JSON.stringify([this.opts.policy.claude, live.map((l) => [l.sessionId, l.pid, l.entrypoint])]) };
   }
   /** The questions and commands hooks hold, by session, which only its own row is made from: a hook that's taken, or lets go, changes no file. */
   private hooks(): Map<string, string> {
@@ -662,7 +664,8 @@ export class ClaudeAdapter implements Adapter {
     const holders = live.filter((l) => l.sessionId === id);
     const cwd = t.cwd ?? holders[0]?.cwd;
     if (!this.opts.policy.claude || !cwd || !check(this.opts.policy, cwd) || holders.some((l) => !check(this.opts.policy, l.cwd))) return null;
-    if (t.t3 || t.sidechain || t3Cwd(cwd) || holders.some((l) => t3Cwd(l.cwd))) return null;
+    // One T3 has open isn't listed by an older transcript of the user's own either: what's sent to it would reach T3's.
+    if (t.t3 || t.sidechain || t3Cwd(cwd) || holders.some((l) => l.entrypoint === T3_ENTRYPOINT || t3Cwd(l.cwd))) return null;
     // Only the user's own sessions (a terminal, an IDE, the desktop app) and the ones Driver started. Headless `-p`
     // runs and apps on the Agent SDK (T3 among them) are other programs' work: on one computer they were 96 of 105.
     const entrypoint = t.entrypoint ?? holders.find((l) => l.entrypoint)?.entrypoint ?? null;

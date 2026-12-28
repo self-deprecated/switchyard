@@ -113,7 +113,9 @@ const docsIn = (r: any): string[] => (Array.isArray(r.message?.content) ? r.mess
   && (b.name === "Write" || (b.name === "Edit" && /[\\/]plans[\\/][^\\/]+$/.test(b.input.file_path)))
   && /\.(?:md|markdown|mdx|txt|rst|adoc|org)$/i.test(b.input.file_path)).map((b: any) => b.input.file_path);
 
-/** T3's injected system-instruction markers, not SDK entrypoint heuristics. */
+/** How T3 Code says it runs a session, in its transcript and its registry entry. */
+export const T3_ENTRYPOINT = "t3-code";
+/** T3's injected system-instruction markers, for a session from when its entrypoint was the SDK's ("sdk-ts"). */
 const T3_MARK = /<t3_code_orchestration(?:_\d+)?[>\s]|## T3 Code orchestration/;
 /**
  * Whether a record's bytes may hold `T3_MARK`: looking is several times quicker than writing the record out again to
@@ -362,6 +364,7 @@ export class Transcript implements Reader {
     if (["user", "assistant"].includes(r.type)) { this.topLevel = true; this.sidechain = false; }
     if (typeof r.cwd === "string") { this.cwd = r.cwd; this.t3 ||= t3Cwd(r.cwd); }
     if (typeof r.entrypoint === "string" && this.entrypoint === null) this.entrypoint = r.entrypoint;
+    this.t3 ||= r.entrypoint === T3_ENTRYPOINT;
     if (!this.t3 && ["system", "user", "api-request", "api-request-blob"].includes(r.type) && mayBeT3(this.line!.bytes)) this.t3 = T3_MARK.test(JSON.stringify(r));
     if (["user", "assistant", "system"].includes(r.type)) {
       if (r.version && !knownVersion(r.version, this.log)) { this.unknown = true; return; }

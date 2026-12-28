@@ -360,10 +360,31 @@ test("T3's sessions, other programs' headless and SDK sessions and sidechains ar
   const own = h.completed(); own.append({ type: "system", entrypoint: "cli" });
   const sdk = h.completed(); sdk.append({ type: "system", entrypoint: "sdk-ts" });
   const headless = h.completed(); headless.append({ type: "system", entrypoint: "sdk-cli" });
+  // T3 Code's own as it says now: its instructions are in an attachment, which isn't looked in.
+  const t3Code = h.completed(); t3Code.append({ type: "user", entrypoint: "t3-code", message: { content: "Its prompt." } });
   const marked = h.completed(); marked.append({ type: "api-request-blob", request: { system: "## T3 Code orchestration\nInjected instructions" } });
   const t3 = join(h.root, "workspaces", "project", "t3-123"); mkdirSync(t3, { recursive: true }); h.completed(randomUUID(), t3);
   const side = h.transcript(); side.append({ type: "assistant", isSidechain: true });
   await h.adapter.start(); assert.deepEqual((await h.adapter.list()).map((w) => w.id), [own.id]);
+});
+
+test("a session T3 Code runs is T3's, though 10 & 2 once sent to it", async (t) => {
+  const h = harness(t), f = h.completed(); f.append({ type: "user", entrypoint: "t3-code", message: { content: "Its prompt." } });
+  (h.adapter as any).store.markStarted(f.id); await h.adapter.start(); assert.deepEqual(await h.adapter.list(), []);
+});
+
+test("a session of the user's own isn't listed while T3 Code has it open, so nothing sent to it reaches T3's", async (t) => {
+  const h = harness(t, { policy: { projects: "*" } }), own = h.completed(); own.append({ type: "system", entrypoint: "cli" });
+  const sub = join(h.root, "elsewhere"); mkdirSync(sub); h.completed(own.id, sub).append({ type: "user", entrypoint: "t3-code", message: { content: "Its prompt." } });
+  h.registry(own.id, "busy", { entrypoint: "t3-code" }); await h.adapter.start(); assert.deepEqual(await h.adapter.list(), []);
+  assert.match(await h.adapter.check({ kind: "follow_up", itemId: own.id, message: "Go on." } as any) ?? "", /isn't visible/);
+  h.registry(own.id, "idle"); assert.deepEqual((await h.adapter.list()).map((w) => w.id), [own.id], "open in a terminal: the user's own again");
+});
+
+test("what it starts from inside T3 Code doesn't say it's T3's", (t) => {
+  const h = harness(t), was = process.env.CLAUDE_CODE_ENTRYPOINT;
+  t.after(() => { if (was === undefined) delete process.env.CLAUDE_CODE_ENTRYPOINT; else process.env.CLAUDE_CODE_ENTRYPOINT = was; });
+  process.env.CLAUDE_CODE_ENTRYPOINT = "t3-code"; assert.equal((h.adapter as any).childEnv().CLAUDE_CODE_ENTRYPOINT, undefined);
 });
 
 test("T3's mark is found however its letters are written, and a record that can't hold it isn't written out again to look", (t) => {
