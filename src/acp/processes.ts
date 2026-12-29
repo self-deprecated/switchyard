@@ -6,8 +6,8 @@ import { readdirSync, readFileSync, readlinkSync } from "node:fs";
 import { Listing, type Lister } from "../listing.ts";
 import { linuxStartMs, parsePsStart, pidState, procStart } from "../claude/registry.ts";
 
-/** A running process: its arguments, its working folder (null when it can't be read), and when it started (ms). */
-export type Proc = { pid: number; args: string[]; cwd: string | null; startMs: number };
+/** A running process: its arguments, its working folder (null when it can't be read), when it started (ms), and what started it, when that's told. */
+export type Proc = { pid: number; ppid?: number; args: string[]; cwd: string | null; startMs: number };
 type Match = (args: string[]) => boolean;
 
 /** On Linux, every process of this user whose arguments `match` says is the agent; null when /proc can't be read. */
@@ -67,20 +67,22 @@ function linux(match: (args: string[]) => boolean): Proc[] {
       if (!args.length || !match(args)) continue;
       // Another user's process can't be read; it isn't this user's session either.
       const cwd = readlinkSync(`/proc/${name}/cwd`), startMs = linuxStartMs(procStart(Number(name), "linux"), stat);
-      if (startMs !== null) out.push({ pid: Number(name), args, cwd, startMs });
+      // The parent is the second field after the name, which is in brackets and can hold anything.
+      const ppid = Number(/^.*\) \S (\d+)/s.exec(readFileSync(`/proc/${name}/stat`, "utf8"))?.[1]);
+      if (startMs !== null) out.push({ pid: Number(name), ppid, args, cwd, startMs });
     } catch { /* gone, or not ours */ }
   }
   return out;
 }
 
-/** `ps -axww -o pid=,lstart=,args=`'s lines: the pid, a 24-character start date, then the arguments as one string. */
-export function parsePs(text: string): { pid: number; startMs: number; args: string[] }[] {
-  const out: { pid: number; startMs: number; args: string[] }[] = [];
+/** `ps -axww -o pid=,ppid=,lstart=,args=`'s lines: the pid, its parent's (if asked for), a 24-character start date, then the arguments as one string. */
+export function parsePs(text: string): { pid: number; ppid?: number; startMs: number; args: string[] }[] {
+  const out: { pid: number; ppid?: number; startMs: number; args: string[] }[] = [];
   for (const line of text.split("\n")) {
-    const m = /^\s*(\d+)\s+([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.*)$/.exec(line);
-    const startMs = m ? parsePsStart(m[2]!) : null;
+    const m = /^\s*(\d+)\s+(?:(\d+)\s+)?([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.*)$/.exec(line);
+    const startMs = m ? parsePsStart(m[3]!) : null;
     // ps joins the arguments with spaces; one with a space in it can't be told apart, which matching doesn't need.
-    if (m && startMs !== null) out.push({ pid: Number(m[1]), startMs, args: m[3]!.trim().split(/\s+/) });
+    if (m && startMs !== null) out.push({ pid: Number(m[1]), ...(m[2] ? { ppid: Number(m[2]) } : {}), startMs, args: m[4]!.trim().split(/\s+/) });
   }
   return out;
 }
@@ -110,7 +112,7 @@ const output = (file: string, args: string[], opts: ExecFileOptions) => new Prom
 // ps's dates have no zone: in UTC, as `parsePsStart` reads them.
 const darwinEnv = () => ({ ...process.env, LC_ALL: "C", TZ: "UTC" });
 const ps = async (): Promise<Row[]> =>
-  listed(parsePs(await output("ps", ["-axww", "-o", "pid=,lstart=,args="], { timeout: 3000, env: darwinEnv(), maxBuffer: 16 * 1024 * 1024 })));
+  listed(parsePs(await output("ps", ["-axww", "-o", "pid=,ppid=,lstart=,args="], { timeout: 3000, env: darwinEnv(), maxBuffer: 16 * 1024 * 1024 })));
 async function withFolders(found: Row[]): Promise<Proc[]> {
   if (!found.length) return [];
   const cwds = parseLsofCwd(await output("lsof", ["-a", "-p", found.map((p) => p.pid).join(","), "-d", "cwd", "-Fpn"], { timeout: 3000, env: darwinEnv() })
@@ -124,11 +126,11 @@ async function withFolders(found: Row[]): Promise<Proc[]> {
 async function powershell(): Promise<Row[]> {
   // The command line and start of each process; Windows doesn't say another process's working folder.
   const json = await output("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
-    "Get-CimInstance Win32_Process | Select-Object ProcessId,CommandLine,@{n='Start';e={$_.CreationDate.ToUniversalTime().ToString('o')}} | ConvertTo-Json -Compress"],
+    "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CommandLine,@{n='Start';e={$_.CreationDate.ToUniversalTime().ToString('o')}} | ConvertTo-Json -Compress"],
   { timeout: 10_000, maxBuffer: 32 * 1024 * 1024 });
   const rows: any[] = listed([JSON.parse(json || "[]")].flat());
   return rows.filter((r) => typeof r?.CommandLine === "string")
-    .map((r) => ({ pid: Number(r.ProcessId), args: windowsArgs(String(r.CommandLine)), startMs: Date.parse(r.Start) }))
+    .map((r) => ({ pid: Number(r.ProcessId), ppid: Number(r.ParentProcessId), args: windowsArgs(String(r.CommandLine)), startMs: Date.parse(r.Start) }))
     .filter((p) => Number.isFinite(p.startMs));
 }
 

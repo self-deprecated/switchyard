@@ -245,6 +245,7 @@ test("processes: a Gemini CLI is told by its command, and macOS's ps and lsof ar
   assert.deepEqual(windowsArgs(String.raw`a "b c" d\"e "f\\" g\h`), ["a", "b c", 'd"e', "f\\", "g\\h"]);
   const ps = parsePs("  412 Sat Nov 21 10:00:05 2026     node /opt/homebrew/bin/gemini --resume 5feaeb47\n 9 junk\n");
   assert.equal(ps.length, 1); assert.equal(ps[0]!.pid, 412); assert.deepEqual(ps[0]!.args.slice(1), ["/opt/homebrew/bin/gemini", "--resume", "5feaeb47"]);
+  assert.deepEqual(parsePs("  412   1 Sat Nov 21 10:00:05 2026     pi\n").map((p) => [p.pid, p.ppid, p.args]), [[412, 1, ["pi"]]]);
   assert.deepEqual([...parseLsofCwd("p412\nfcwd\nn/Users/me/app\np413\nn/tmp\n")], [[412, "/Users/me/app"], [413, "/tmp"]]);
 });
 
