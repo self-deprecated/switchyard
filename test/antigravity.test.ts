@@ -46,6 +46,18 @@ test("a transcript: the user's own words, each turn's reply, tools in between, a
   assert.deepEqual(s.projection.replies.map((r) => r.text), ["Fixed it."]);
 });
 
+test("long words, whose middle the transcript leaves out, are still told from others", (t) => {
+  const long = Array.from({ length: 1500 }, (_, i) => `w${i}`).join(" "), other = `${long.slice(0, 5000)}x${long.slice(5001)} more`;
+  const cut = (text: string, from: number, to: number) => `${text.slice(0, from)}\n<truncated ${to - from} bytes>\n${text.slice(to)}`;
+  const whole = `<USER_REQUEST>\n${long}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnow\n</ADDITIONAL_METADATA>`;
+  for (const content of [cut(whole, 2000, 5000), cut(whole, 2000, whole.length - 20)]) {
+    const { s } = transcript(t, { ...user(0, ""), content });
+    assert.ok(s.says(long) && !s.says(long.slice(0, 1500)) && !s.says(`y${long}`));
+    assert.ok(s.projection.first!.text.startsWith("w0 w1 "));
+  }
+  assert.ok(!transcript(t, { ...user(0, ""), content: cut(whole, 2000, 5000) }).s.says(other));
+});
+
 test("of two replies within one second, the later one is the newest", (t) => {
   const { s } = transcript(t, user(0, "One"), { ...says(1, "First."), created_at: at(0) }, { ...user(2, "Two"), created_at: at(0) }, { ...says(3, "Second."), created_at: at(0) });
   assert.deepEqual(s.projection.replies.map((r) => r.text), ["Second.", "First."]);
@@ -66,11 +78,11 @@ test("a refused permission ends the turn as cancelled, a tool's own error doesn'
 
 test("what it waits on: a question with its options, or a permission by the tool's own summary, never the command", (t) => {
   const ask = transcript(t, user(0, "Go"), says(1, "", ["ask_question", { questions: [{ question: "Which one?", options: ["Alpha", "Beta"] }] }])).s;
-  assert.equal(ask.pending(() => true), "Which one? Options: Alpha / Beta.");
-  assert.equal(ask.pending(() => false), null);
+  assert.equal(ask.waiting(() => true)?.text, "Which one? Options: Alpha / Beta.");
+  assert.equal(ask.waiting(() => false), null);
   const run = transcript(t, user(0, "Go"), says(1, "", ["run_command", { CommandLine: "deploy --token hunter2", toolSummary: "Deploy the site" }])).s;
-  assert.equal(run.pending(() => true), "It needs your permission: Deploy the site.");
-  assert.equal(transcript(t, user(0, "Go"), says(1, "Done.")).s.pending(() => true), null);
+  assert.equal(run.waiting(() => true)?.text, "It needs your permission: Deploy the site.");
+  assert.equal(transcript(t, user(0, "Go"), says(1, "Done.")).s.waiting(() => true), null);
 });
 
 /** Antigravity's folder as it keeps it, a project, and an adapter over them (no `agy` runs). */
@@ -187,7 +199,8 @@ test("a permission it waits on is read out and can't be answered from here", asy
   const [item] = await h.adapter.list();
   assert.equal(item?.status, "waiting"); assert.equal(item?.pendingQuestion, true);
   assert.equal((await h.adapter.report(id)).question, "It needs your permission: Deploy the site.");
-  assert.match(await h.adapter.check({ kind: "follow_up", itemId: id, message: "yes", replyPrompt: { kind: "unknown", id: item!.questionId! } }) ?? "", /waiting for your answer in Antigravity/);
+  assert.match(await h.adapter.check({ kind: "follow_up", itemId: id, message: "yes", replyPrompt: { kind: "approval", id: item!.questionId! } }) ?? "", /waiting for your approval in Antigravity/);
+  assert.equal(item?.questionKind, "approval");
 });
 
 test("a run isn't started when the user's own setting would let it do more than it's allowed", async (t) => {
