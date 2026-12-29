@@ -59,7 +59,7 @@ test("extensions are installed, told of and removed, and a file that isn't ours 
   const none = "Copilot CLI: not installed\nCursor: not installed\nOpenCode: not installed\nPi: not installed";
   assert.deepEqual(await ext("status"), { code: 0, out: none, err: "" });
   const added = await ext("install", "copilot", "cursor", "opencode", "pi");
-  assert.equal(added.code, 0, added.err); assert.match(added.out, /^Copilot CLI: installed\. .*experimental[^]*\nPi: installed\. Restart Pi\.$/);
+  assert.equal(added.code, 0, added.err); assert.match(added.out, /^Copilot CLI: installed\. .*say yes[^]*\nPi: installed\. Restart Pi\.$/);
   assert.equal((await ext("status")).out, none.replaceAll("not installed", "installed"));
   assert.equal((await ext("uninstall", "copilot", "cursor", "opencode", "pi")).out, none);
 

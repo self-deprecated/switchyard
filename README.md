@@ -137,9 +137,9 @@ This lets Codex take messages and leaves Claude Code read-only:
 | **Reading** | | | | | | | | | | |
 | List sessions, read replies | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | See its question | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ◐ | ✗ | ✓ | ✗ |
-| Tell a question from a permission | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ◐ | ✗ | ✗ | ✗ |
-| Test, build and lint results | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✓ | ✗ | ✗ | ✗ |
-| When you last typed | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✓ | ✗ | ✗ | ✗ |
+| Tell a question from a permission | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ◐ | ✗ | ✗ | ✗ |
+| Test, build and lint results | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✗ | ✗ |
+| When you last typed | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✗ | ✗ |
 | **Sending** | | | | | | | | | | |
 | Message an open, idle session | ✓ | ✓ | ✓ | ✓ | ◐ | ◐ | ◐ | ◐ | ✗ | ✗ |
 | Message it while it's working | ◐ | ◐ | ✓ | ✓ | ◐ | ◐ | ◐ | ✗ | ✗ | ✗ |
@@ -170,7 +170,9 @@ The limits (◐):
 - **VS Code:** its sessions can be listed and read while it's closed. Continuing one then needs Copilot CLI, installed and
   signed in. Starting new work needs VS Code open.
 - **OpenCode:** an open session needs the extension, or a terminal started with `--port`.
-- **Copilot CLI:** an open session needs the extension.
+- **Copilot CLI:** an open session needs the extension, or to have been started with `copilot --ui-server`. That flag is
+  undocumented, and lets any program on your computer talk to that session. Messages to an open session that runs with more
+  access than `maxRuntimeMode` are refused.
 - **Pi:** a session you opened needs the extension. A closed one is continued with nothing installed, unless a Pi without
   the extension is running, as that could have it open. Runs Switchyard started can be messaged and stopped either way.
 - **Cursor:** only the editor's chats take a message while open, through the hook, once they've finished. Only the CLI's
@@ -197,7 +199,8 @@ switchyard status
 switchyard uninstall pi
 ```
 
-`install` also updates one that's there. For Copilot CLI it turns on its experimental features, which extensions need.
+`install` also updates one that's there. For Copilot CLI it turns on Copilot's extensions, and a newer Copilot asks you before
+it launches this one.
 
 From code, the same is:
 
@@ -211,7 +214,7 @@ import { installOpenCodePlugin } from "@self-deprecated/switchyard/opencode/plug
 import { installPiExtension, piAgentDir } from "@self-deprecated/switchyard/pi/extension";
 
 installPiExtension(piAgentDir());
-installCopilotExtension(copilotDir()); // also turns on Copilot CLI's experimental features
+installCopilotExtension(copilotDir()); // also turns on Copilot CLI's extensions
 await installOpenCodePlugin();
 installCursorHook(join(homedir(), ".cursor")); // chats in the Cursor editor
 ```
