@@ -123,7 +123,9 @@ export class Ledger {
       } catch (e) { if (this.db.isTransaction) this.db.exec("ROLLBACK"); throw e; }
       this.sending(action, key);
       this.log({ key, actionHash: hash, action, state: "dispatching" });
-      const receipt = await opts.execute().catch((e): Receipt => ({ ok: false, unknown: true, error: describe(e) }));
+      const got = await opts.execute().catch((e): Receipt => ({ ok: false, unknown: true, error: describe(e) }));
+      // Sent before with its outcome lost: a no now may be about now (a question it asks since), not about that one.
+      const receipt: Receipt = row && !got.ok ? { ...got, unknown: true } : got;
       if (opts.leftOut?.() === true) this.forgetSend(key);
       this.finish(key, receipt);
       return receipt;

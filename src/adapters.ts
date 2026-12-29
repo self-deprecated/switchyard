@@ -35,6 +35,8 @@ export type AdapterOptions = {
   ledger: Ledger;
   log: (message: string) => void;
   extra?: LocalAdapter[];
+  /** The bytes of a file sent with a message, by its id (contract.ts `Attachment`); null when the host hasn't them. Without it, no agent takes files. */
+  attachment?: (id: string) => Promise<Uint8Array | null>;
   entryScript?: string;
   /**
    * The one session a one-shot call is for, by its agent's own id: the others are left unread where they can be, so
@@ -67,6 +69,7 @@ export function createAdapters(opts: AdapterOptions) {
     ...(process.env.T3_URL ? { baseUrl: process.env.T3_URL } : {}), cli: t3Cli, label, log, policy, worktreeBase: policy.worktreeBase,
     visible: (root, check = visible) => check(policy, root),
     ...(opts.once ? { onceMs: ONCE_MS, only: opts.only, whileClosed: opts.once !== "send", auth: keptAuth(t3Cli, label, [process.env.T3_URL, t3Home()]) } : {}),
+    ...(opts.attachment ? { attachment: opts.attachment } : {}),
     onRevoked: () => opts.onT3Error?.("T3 Code refused the session (revoked there?)"),
     onHolds: (held) => opts.onHolds?.("t3", held),
   }) : null;

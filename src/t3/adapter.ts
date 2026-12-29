@@ -32,6 +32,8 @@ const M = {
   getTurnItem: "orchestration.getTurnItem",
   dispatchCommand: "orchestration.dispatchCommand",
   launchThread: "orchestration.launchThread",
+  /** Where to put a file's bytes, for a message to name it after: a signed address, good for ten minutes. */
+  createUploadUrl: "attachments.createUploadUrl",
   /** T3's config, with its settings and providers; `orchestration:read` is enough, from T3 0.1.0 on. */
   getConfig: "server.getConfig",
   /** Settings and optional usage limit sources, available under `orchestration:read`. */
@@ -49,7 +51,18 @@ const SETTINGS_MS = 10_000;
 /** How long `start` waits for a T3 that neither fails nor sends its threads. Claude Code gets as long for its version. */
 const START_MS = 10_000;
 const NOT_CONNECTED = "T3 is not connected right now.";
+/** The images T3 shows an agent as images, up to its limit; anything else goes as a file, which the agent opens itself. */
+const T3_IMAGES: ReadonlySet<string> = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+const T3_IMAGE_MAX = 10 << 20;
+/** How long one file may take to reach T3, on this computer. */
+const UPLOAD_MS = 30_000;
+/** Sends whose files are with T3 and that haven't gone yet, at most: one refused after its files are never comes for them. */
+const UPLOADS = 20;
+/** A file as T3's messages name it, once its bytes are there. */
+type Uploaded = { type: "image" | "file"; id: string; name: string; mimeType: string; sizeBytes: number };
 const NO_ANSWERS = "T3 Code is asking a question, and this computer doesn't let 10 & 2 answer them. Answer it in T3 Code.";
+const FILES_LOST = "T3 Code no longer has those files. Nothing was sent. Try again.";
+const NO_FILES_HELD = "That thread is holding a command for you, and files can't go with your answer to it. Nothing was sent.";
 const NO_STEERING = "It's still running in T3 Code, and this computer doesn't let 10 & 2 send to a running thread. Try again once it's done.";
 /** How often T3's config is read for the models each project offers, besides at connect and at each launch. */
 const CONFIG_MS = 10 * 60_000;
@@ -772,7 +785,7 @@ export function takesSteer(p: any): boolean {
  * `steer`: the run takes a message now (`takesSteer`). T3 then decides again under the thread's lock (`deliveryIntent`
  * "auto"): it queues the message if the run has ended, been stopped or can't take it, and never restarts one that steers.
  */
-export function toCommand(action: Action, commandId: string, steer = false): Record<string, unknown> {
+export function toCommand(action: Action, commandId: string, attachments: readonly Uploaded[] = [], steer = false): Record<string, unknown> {
   switch (action.kind) {
     case "settle":
       return { type: "thread.settle", commandId, threadId: action.itemId };
@@ -792,7 +805,7 @@ export function toCommand(action: Action, commandId: string, steer = false): Rec
         threadId: action.itemId,
         messageId: `driver:${commandId}`,
         text: action.message,
-        attachments: [],
+        attachments,
         createdBy: "user",
         creationSource: "mobile",
         ...(steer ? { deliveryIntent: "auto" } : {}),
@@ -819,15 +832,16 @@ export function titleFrom(message: string): string {
 
 /**
  * A launch, built in code from the profile: the project's own id, a fresh worktree or its own checkout (never a path),
- * no attachments. With no title, T3 names the thread from its first message (`generateTitle`), showing a seed made from
+ * and the files that go with it (`attachments`), which T3 takes only with the new thread's id given. With no title, T3 names the thread from its first message (`generateTitle`), showing a seed made from
  * it until then: T3 needs a title either way. A worktree starts from `base` (`worktreeStart`): a branch, which T3 fetches from origin first, or
  * "HEAD", the checkout's current commit; null runs it in the project's folder. The same `commandId` returns the same
  * thread (T3 keeps launch receipts).
  */
-export function toLaunch(action: Extract<Action, { kind: "start_work" }>, commandId: string, modelSelection: unknown, base: string | null = "HEAD"): Record<string, unknown> {
+export function toLaunch(action: Extract<Action, { kind: "start_work" }>, commandId: string, modelSelection: unknown, base: string | null = "HEAD", attachments: readonly Uploaded[] = []): Record<string, unknown> {
   const p: LaunchProfile = action.profile;
   return {
     commandId,
+    ...(attachments.length ? { threadId: threadFor(commandId) } : {}),
     creationSource: "mobile",
     projectId: action.placeId,
     title: action.title ?? titleFrom(action.message),
@@ -837,8 +851,14 @@ export function toLaunch(action: Extract<Action, { kind: "start_work" }>, comman
     interactionMode: p.interactionMode,
     workspaceStrategy: p.workspace === "root" || base === null ? { type: "root" }
       : base === "HEAD" ? { type: "worktree", baseRef: "HEAD" } : { type: "worktree", baseRef: base, startFromOrigin: true },
-    initialMessage: { text: action.message, attachments: [] },
+    initialMessage: { text: action.message, attachments },
   };
+}
+
+/** The id of the thread `commandId` starts, when T3 has to be given one: the same command always gives the same. */
+function threadFor(commandId: string): string {
+  const h = createHash("sha256").update(`switchyard:thread:${commandId}`).digest("hex");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-8${h.slice(17, 20)}-${h.slice(20, 32)}`;
 }
 
 /** Where T3's server listens when it hasn't said otherwise. */
@@ -939,6 +959,8 @@ type Options = {
   whileClosed?: boolean;
   /** `release`, where there is one, takes the session back at `close` for another call to use (kept.ts), not to be revoked. */
   auth?: { issue(): Promise<T3Session>; revoke(sessionId: string): Promise<void>; release?(sessionId: string): Promise<void> };
+  /** The bytes of a file sent with a message (contract.ts `Attachment`). Without it, T3 Code takes none from here. */
+  attachment?: (id: string) => Promise<Uint8Array | null>;
   /** Commands that wait: what's held here changed (status.json). */
   onHolds?: (held: HeldSummary[]) => void;
 };
@@ -2037,7 +2059,7 @@ export class T3Adapter implements Adapter {
     // A held command: words that would let it run are refused (only the release path can), as is a tap on an earlier
     // one; any other words stop it (`execute`).
     const gate = action.kind === "follow_up" ? this.gates.get(action.itemId) : undefined;
-    if (gate && action.kind === "follow_up") return gateRefusal(gate, action);
+    if (gate && action.kind === "follow_up") return gateRefusal(gate, action) ?? (action.attachments?.length ? NO_FILES_HELD : null);
     const policy = this.opts.policy;
     if (policy) {
       if (!allows(policy, action.kind, "t3")) return "This machine's local policy doesn't allow that action.";
@@ -2085,7 +2107,14 @@ export class T3Adapter implements Adapter {
     if (this.revoked) return { ok: false, error: "10 & 2's access to T3 was revoked." };
     const reason = await this.check(action);
     if (reason) return { ok: false, error: reason };
-    if (action.kind === "start_work") return this.launch(action, idempotencyKey);
+    if (action.kind === "start_work" || action.kind === "follow_up") {
+      const lacking = await this.prepare(action, idempotencyKey);
+      if (lacking) return { ok: false, error: lacking };
+    }
+    // Taken now, before anything else is waited for: a message never goes without the files it was given.
+    const files = this.takeUploads(idempotencyKey);
+    if (files.length !== (action.kind === "start_work" || action.kind === "follow_up" ? action.attachments?.length ?? 0 : 0)) return { ok: false, error: FILES_LOST };
+    if (action.kind === "start_work") return this.launch(action, idempotencyKey, files);
     if (action.kind === "stop") return this.stopThread(action.itemId, idempotencyKey);
     if (action.kind === "follow_up" && action.replyPrompt !== undefined) {
       const moved = promptRefusal(action, this.currentItem(action.itemId));
@@ -2095,19 +2124,21 @@ export class T3Adapter implements Adapter {
     if (action.kind === "follow_up" && this.gates.has(action.itemId)) {
       // A hold can replace an input request between Local's check and this dispatch.
       if (action.questionId !== undefined) return { ok: false, error: ANSWERED };
+      if (action.attachments?.length) return { ok: false, error: NO_FILES_HELD };
       return this.stopHeld(action.itemId, action.message, idempotencyKey);
     }
     // Looked at first: nothing may come between the checks below and the send.
-    const steer = action.kind === "follow_up" && await this.steerable(action.itemId, action.message);
+    // One with files waits for the run to end: they've been tried only that way.
+    const steer = action.kind === "follow_up" && !files.length && await this.steerable(action.itemId, action.message);
     // A follow-up queued behind a question would wait for an answer that never comes: it answers the question instead.
     // A retry reuses the key, and T3 never runs a command id twice, whichever command it was.
     const pending = action.kind === "follow_up" ? this.threads.get(action.itemId)?.pendingRuntimeRequest : null;
     // An answer to one question (a tap) answers that request only: T3 may have moved on since Local looked.
     if (action.kind === "follow_up" && action.questionId !== undefined && pending?.id !== action.questionId) return { ok: false, error: ANSWERED };
-    if (action.kind === "follow_up" && pending?.kind === "user_input") return this.answer(action.itemId, pending.id, action.message, idempotencyKey);
+    if (action.kind === "follow_up" && pending?.kind === "user_input") return this.answer(action.itemId, pending.id, action.message, idempotencyKey, files);
     // Driver never gives a permission (release.md): a follow-up would only queue behind it, so the user hears where to answer.
     if (action.kind === "follow_up" && pending) return { ok: false, error: "It's waiting for your OK in T3 Code. 10 & 2 doesn't give that; answer it in T3 Code." };
-    return this.dispatch(toCommand(action, idempotencyKey, steer));
+    return this.dispatch(toCommand(action, idempotencyKey, files, steer));
   }
 
   /** Whether a message to a thread at work joins its run. A command waits: T3 before 0.1.12 ran one in place of the turn's task. */
@@ -2115,6 +2146,47 @@ export class T3Adapter implements Adapter {
     const t = this.threads.get(id);
     if (t?.activityRunStatus !== "running" || t.pendingRuntimeRequest || message.trimStart().startsWith("/")) return false;
     return takesSteer(await this.rpc().request<any>(M.getThreadProjection, { threadId: id }).catch(() => null));
+  }
+
+  get attaches(): boolean { return !!this.opts.attachment; }
+  /** Files with T3 already, for the send (its key) that will name them. T3 drops one no message names after a while. */
+  private readonly uploads = new Map<string, Uploaded[]>();
+  private takeUploads(key: string): Uploaded[] {
+    const files = this.uploads.get(key) ?? [];
+    this.uploads.delete(key);
+    return files;
+  }
+
+  /** Puts a send's files with T3 Code, naming them in no message yet: why it couldn't, with nothing sent, or null. */
+  async prepare(action: Action, key: string): Promise<string | null> {
+    const files = action.kind === "follow_up" || action.kind === "start_work" ? action.attachments ?? [] : [];
+    if (!files.length || this.uploads.has(key)) return null;
+    if (!this.opts.attachment) return "T3 Code can't take files from here. Nothing was sent.";
+    const client = this.client, base = this.base;
+    if (!client) return NOT_CONNECTED;
+    const uploaded: Uploaded[] = [];
+    for (const f of files) {
+      const bytes = await this.opts.attachment(f.id).catch(() => null);
+      if (!bytes || bytes.byteLength !== f.size) return `This computer no longer has “${f.name}”. Nothing was sent. Send it again.`;
+      const image = T3_IMAGES.has(f.type) && f.size <= T3_IMAGE_MAX;
+      const it = { type: image ? "image" as const : "file" as const, name: f.name, mimeType: f.type, sizeBytes: f.size };
+      try {
+        const { attachmentId, relativeUrl } = await client.request<{ attachmentId: string; relativeUrl: string }>(M.createUploadUrl, it);
+        const url = new URL(relativeUrl, base);
+        // T3's own server, whatever it answered with.
+        if (url.origin !== new URL(base).origin) throw new Error("T3 gave an address that isn't its own");
+        const res = await fetch(url, { method: "POST", headers: { "content-type": "application/octet-stream" }, body: Buffer.from(bytes), redirect: "error", signal: AbortSignal.timeout(UPLOAD_MS) });
+        await res.body?.cancel().catch(() => {});
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        uploaded.push({ ...it, id: attachmentId });
+      } catch (e) {
+        this.opts.log(`t3: a file couldn't be handed over (${describe(e)})`);
+        return "T3 Code couldn't take that file. Nothing was sent. Updating T3 Code may help.";
+      }
+    }
+    this.uploads.set(key, uploaded);
+    if (this.uploads.size > UPLOADS) this.uploads.delete(this.uploads.keys().next().value!);
+    return null;
   }
 
   /**
@@ -2200,7 +2272,7 @@ export class T3Adapter implements Adapter {
     return null;
   }
 
-  private async launch(action: Extract<Action, { kind: "start_work" }>, commandId: string): Promise<Receipt> {
+  private async launch(action: Extract<Action, { kind: "start_work" }>, commandId: string, files: Uploaded[]): Promise<Receipt> {
     if (this.revoked) return { ok: false, error: "10 & 2's access to T3 was revoked." };
     if (!this.client || !this.loaded) return { ok: false, error: NOT_CONNECTED };
     if (!this.projectInfo.has(action.placeId)) return { ok: false, error: "That project is no longer in T3." };
@@ -2239,11 +2311,11 @@ export class T3Adapter implements Adapter {
     const client = this.client!;
     let threadId: string;
     try {
-      const r = await client.request<{ threadId: string }>(M.launchThread, toLaunch(action, commandId, model, base));
+      const r = await client.request<{ threadId: string }>(M.launchThread, toLaunch(action, commandId, model, base, files));
       threadId = r.threadId;
     } catch (e) {
       if (e instanceof ConnectionError) return { ok: false, error: e.message, unknown: true };
-      return { ok: false, error: e instanceof RpcError ? e.message : String(e) };
+      return { ok: false, error: e instanceof RpcError ? e.message : String(e), ...(e instanceof RpcError && e.unsure ? { unknown: true as const } : {}) };
     }
     // Started either way; waiting only lets the thread be named at once rather than after the next shell event.
     if (!this.threads.has(threadId)) {
@@ -2254,7 +2326,7 @@ export class T3Adapter implements Adapter {
     }
     return { ok: true, itemId: threadId };
   }
-  private async answer(threadId: string, requestId: string, message: string, commandId: string): Promise<Receipt> {
+  private async answer(threadId: string, requestId: string, message: string, commandId: string, files: Uploaded[] = []): Promise<Receipt> {
     let questions: Question[];
     try {
       const p = await this.rpc().request<any>(M.getThreadProjection, { threadId });
@@ -2262,9 +2334,14 @@ export class T3Adapter implements Adapter {
     } catch (e) {
       return { ok: false, error: e instanceof Error ? e.message : String(e) };
     }
+    // A command may have been held, or the question answered, while it was read.
+    if (this.gates.has(threadId)) return { ok: false, error: files.length ? NO_FILES_HELD : ANSWERED };
+    if (this.threads.get(threadId)?.pendingRuntimeRequest?.id !== requestId) return { ok: false, error: ANSWERED };
     const answers = answersFor(questions, message);
     if ("error" in answers) return { ok: false, error: answers.error };
-    return this.dispatch({ type: "runtime-request.respond", commandId, threadId, requestId, answers });
+    return this.dispatch({ type: "runtime-request.respond", commandId, threadId, requestId, answers,
+      // With the first question, whichever it is: the agent reads all of the answers at once.
+      ...(files.length ? { attachmentsByQuestionId: { [questions[0]!.id]: files } } : {}) });
   }
 
   private async dispatch(command: Record<string, unknown>): Promise<Receipt> {
@@ -2275,7 +2352,7 @@ export class T3Adapter implements Adapter {
       return { ok: true };
     } catch (e) {
       if (e instanceof ConnectionError) return { ok: false, error: e.message, unknown: true };
-      return { ok: false, error: e instanceof RpcError ? e.message : String(e) };
+      return { ok: false, error: e instanceof RpcError ? e.message : String(e), ...(e instanceof RpcError && e.unsure ? { unknown: true as const } : {}) };
     }
   }
 

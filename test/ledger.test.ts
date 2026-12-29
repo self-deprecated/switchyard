@@ -204,3 +204,12 @@ test("a claim that says no, once the checks passed, sends nothing and records no
   assert.equal(inTransaction, true);
   assert.equal(calls, 1);
 });
+
+test("a retry that's turned down leaves an earlier try's lost outcome unknown, until one goes through", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "ledger-lost-"));
+  const ledger = new Ledger(dir);
+  t.after(async () => { await ledger.close(); removeDir(dir); });
+  const answers: Receipt[] = [{ ok: false, unknown: true, error: "lost" }, { ok: false, error: "It's waiting for your OK." }, { ok: true }];
+  const send = () => ledger.execute({ kind: "follow_up", itemId: "a", message: "Go." }, "k", { retrySafe: true, execute: async () => answers.shift()! });
+  assert.deepEqual([await send(), await send(), await send()], [{ ok: false, unknown: true, error: "lost" }, { ok: false, unknown: true, error: "It's waiting for your OK." }, { ok: true }]);
+});

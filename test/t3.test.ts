@@ -16,8 +16,8 @@ import { Local } from "../src/local.ts";
 import { parsePolicy } from "../src/policy.ts";
 import { ANSWERED } from "../src/util.ts";
 import { worktreeStart } from "../src/work.ts";
-import type { LaunchProfile, Receipt } from "../src/contract.ts";
-import { ConnectionError, RpcClient, RpcError } from "../src/t3/rpc.ts";
+import type { Action, LaunchProfile, Receipt } from "../src/contract.ts";
+import { ConnectionError, mayHaveRun, RpcClient, RpcError } from "../src/t3/rpc.ts";
 import { NODE, nodeCommand, removeDir, WINDOWS } from "./fixtures/platform.ts";
 import { countsEarlier } from "./fixtures/earlier.ts";
 
@@ -79,7 +79,7 @@ test("a follow-up answers a question with the option it names, or else in its ow
  * whole-thread snapshot (`/api/orchestration/threads/<id>`) with a projection, or a status to fail with; `onHttp` answers
  * any other GET it returns something for (a thread's bounded window or a page of its history).
  */
-async function fakeT3(handlers: { onRequest: (frame: any, ws: WebSocket) => void; tokens?: Set<string>; threads?: (id: string) => object | number; family?: true; onHttp?: (url: URL, headers: Record<string, unknown>) => object | null; ready?: () => boolean }) {
+async function fakeT3(handlers: { onRequest: (frame: any, ws: WebSocket) => void; tokens?: Set<string>; threads?: (id: string) => object | number; family?: true; onHttp?: (url: URL, headers: Record<string, unknown>) => object | null; onUpload?: (path: string, bytes: Buffer) => number; ready?: () => boolean }) {
   const tokens = handlers.tokens ?? new Set(["good"]);
   const frames: any[] = [];
   const sockets: WebSocket[] = [];
@@ -93,6 +93,11 @@ async function fakeT3(handlers: { onRequest: (frame: any, ws: WebSocket) => void
     if (got) {
       res.writeHead(200, { "content-type": "application/json" });
       return res.end(JSON.stringify(got));
+    }
+    if (req.method === "POST" && req.url!.startsWith("/api/attachments/upload/")) {
+      const parts: Buffer[] = [];
+      req.on("data", (b) => parts.push(b));
+      return req.on("end", () => res.writeHead(handlers.onUpload?.(req.url!, Buffer.concat(parts)) ?? 404).end());
     }
     if (req.url === "/api/auth/websocket-ticket" && req.method === "POST") {
       if (handlers.ready?.() === false) return res.writeHead(503).end();
@@ -592,6 +597,144 @@ test("a new worktree starts from the policy's branch where the repository has it
   assert.equal(await worktreeStart(notes, "main"), null);
   assert.equal(await worktreeStart(notes, "HEAD"), null);
   assert.equal(await worktreeStart(join(dir, "gone"), "main"), null);
+});
+
+test("T3Adapter: files go up first, then with the message, the start or the answer; one that can't sends nothing", async () => {
+  const sent: any[] = [], asked: any[] = [], put: [string, string][] = [];
+  let taking = 204, answers: "ok" | "drop" = "ok";
+  const t3 = await fakeT3({
+    onUpload: (path, bytes) => { put.push([path.split("/").pop()!, bytes.toString()]); return taking; },
+    onRequest: (f, ws) => {
+      if (f.tag === "orchestration.subscribeShell") ws.send(JSON.stringify({ _tag: "Chunk", requestId: f.id, values: [{ kind: "snapshot", snapshot: {
+        projects: [{ id: "p1", title: "nix", defaultModelSelection: { instanceId: "claude", model: "opus" } }],
+        threads: [thread("t1"), thread("asks", { pendingRuntimeRequest: { id: "r1", kind: "user_input" } })],
+      } }] }));
+      else if (f.tag === "attachments.createUploadUrl") {
+        asked.push(f.payload);
+        exit(ws, f.id, { attachmentId: `pending-${asked.length}`, relativeUrl: `/api/attachments/upload/u${asked.length}`, expiresAt: 1 });
+      } else if (f.tag === "orchestration.getThreadProjection") exit(ws, f.id, { turnItems: [{ type: "user_input_request", requestId: "r1", questions: [{ id: "q1" }, { id: "q2" }] }] });
+      else if (f.tag === "orchestration.launchThread") { sent.push(f.payload); exit(ws, f.id, { threadId: f.payload.threadId }); }
+      else if (f.tag === "orchestration.dispatchCommand") {
+        sent.push(f.payload);
+        if (answers === "drop") return ws.terminate();
+        exit(ws, f.id, { sequence: 1 });
+      } else fail(ws, f.id, "no");
+    },
+  });
+  const held = new Map([["a", "png"], ["b", "log text"]]);
+  const auth = { issue: async () => ({ token: "good", sessionId: "s1", expiresAt: new Date(Date.now() + 86_400_000).toISOString() }), revoke: async () => {} };
+  const adapter = new T3Adapter({ now: () => Date.parse("2026-10-16T09:00:00Z"), baseUrl: t3.base, cli: ["t3"], label: "test", log: () => {}, auth, attachment: async (id) => { const b = held.get(id); return b === undefined ? null : Buffer.from(b); } });
+  const image = { id: "a", name: "Screenshot.png", type: "image/png", size: 3 }, file = { id: "b", name: "run.log", type: "text/plain", size: 8 };
+  const up = (id: string, f: typeof image, type: string) => ({ type, id, name: f.name, mimeType: f.type, sizeBytes: f.size });
+  const follow = (attachments: (typeof image)[], itemId = "t1") => ({ kind: "follow_up" as const, itemId, message: "Look.", attachments });
+  try {
+    await adapter.start();
+    assert.equal(adapter.attaches, true);
+    assert.equal(new Local([{ prefix: "", adapter }], { projects: "*", actions: ["follow_up"] } as any).connections()[0]!.attaches, true);
+    assert.deepEqual(await adapter.execute(follow([image, file]), "k1"), { ok: true });
+    assert.deepEqual(sent.at(-1).attachments, [up("pending-1", image, "image"), up("pending-2", file, "file")]);
+    assert.deepEqual(put, [["u1", "png"], ["u2", "log text"]]);
+    assert.deepEqual(asked[0], { type: "image", name: "Screenshot.png", mimeType: "image/png", sizeBytes: 3 });
+
+    // A start: T3 takes files only with the thread's id given, the same for the same command.
+    const start = { kind: "start_work" as const, placeId: "p1", message: "Look.", profile: build, attachments: [image] };
+    await Promise.all([adapter.execute(start, "k2"), adapter.execute({ ...start, attachments: undefined }, "k3")]);
+    const [withFile, without] = [sent.find((s) => s.commandId === "k2"), sent.find((s) => s.commandId === "k3")];
+    assert.match(withFile.threadId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-8[0-9a-f]{3}-[0-9a-f]{12}$/);
+    assert.equal((toLaunch(start, "k2", {}, "HEAD", withFile.initialMessage.attachments) as any).threadId, withFile.threadId);
+    assert.deepEqual([withFile.initialMessage.attachments.length, without.initialMessage.attachments, "threadId" in without], [1, [], false]);
+
+    // The answer to a question.
+    assert.deepEqual(await adapter.execute(follow([image], "asks"), "k4"), { ok: true });
+    assert.deepEqual([sent.at(-1).type, Object.keys(sent.at(-1).attachmentsByQuestionId), sent.at(-1).attachmentsByQuestionId.q1[0].name], ["runtime-request.respond", ["q1"], "Screenshot.png"]);
+
+    // Prepared first (the connector's way, before its ledger records a send): not put up twice.
+    const before = asked.length;
+    assert.equal(await adapter.prepare(follow([image]), "k5"), null);
+    assert.deepEqual(await adapter.execute(follow([image]), "k5"), { ok: true });
+    assert.equal(asked.length, before + 1);
+
+    // One that isn't here, or that T3 won't take: nothing is sent, and it's known.
+    const count = sent.length;
+    assert.match(String(await adapter.prepare(follow([{ ...file, id: "gone" }]), "k6")), /no longer has “run\.log”\. Nothing was sent/);
+    taking = 500;
+    const refused = await adapter.execute(follow([file]), "k7");
+    assert.ok(!refused.ok && !refused.unknown && /couldn't take that file\. Nothing was sent/.test(refused.error));
+    assert.equal(sent.length, count);
+    // The message itself lost on the way is still unknown.
+    taking = 204; answers = "drop";
+    const lost = await adapter.execute(follow([file]), "k8");
+    assert.ok(!lost.ok && lost.unknown);
+  } finally {
+    await adapter.close();
+    t3.close();
+  }
+});
+
+test("T3's failure after it may have committed a message is unknown; one before it is a no", () => {
+  // As T3 0.1.18 sends it: the error inside is only its name, its message and its cause.
+  const launch = (step: string, cause: unknown = "x") => [{ _tag: "Fail", error: { _tag: "OrchestrationV2ThreadLaunchError", commandId: "k", projectId: "p", message: "Failed to launch thread",
+    cause: { name: "ThreadLaunchError", message: `Thread launch k failed during ${step}.`, cause } } }];
+  assert.deepEqual(["resolve-project", "read-receipt", "create-thread", "dispatch-message", "provision-worktree"].map((o) => mayHaveRun(launch(o))), [false, false, true, true, true]);
+  assert.equal(mayHaveRun(launch("dispatch-message", { _tag: "OrchestratorCommandRejectedError", message: "no" })), false);
+  assert.equal(mayHaveRun(launch("create-thread", { name: "OrchestratorProjectionError", message: "read" })), true, "read back after it was sent");
+  assert.equal(mayHaveRun({ _tag: "Fail", error: { _tag: "OrchestrationV2DispatchCommandError", message: "x", cause: { name: "OrchestratorDispatchError", message: "x" } } }), true);
+  assert.equal(mayHaveRun([{ _tag: "Fail", error: { _tag: "OrchestrationV2ThreadLaunchError", message: "gone", cause: { name: "AttachmentClaimError", message: "gone" } } }]), false);
+  assert.equal(mayHaveRun({ _tag: "Fail", error: { _tag: "EnvironmentAuthorizationError", message: "no scope" } }), false);
+});
+
+test("T3Adapter: a start keeps its files however many others are prepared meanwhile, and an answer stops for a command held since", async () => {
+  const sent: any[] = [];
+  let asked = 0, reading: () => void = () => {}, config: () => void = () => {};
+  const t3 = await fakeT3({
+    onUpload: () => 204,
+    onRequest: (f, ws) => {
+      if (f.tag === "orchestration.subscribeShell") ws.send(JSON.stringify({ _tag: "Chunk", requestId: f.id, values: [{ kind: "snapshot", snapshot: {
+        projects: [{ id: "p1", title: "nix", defaultModelSelection: { instanceId: "claude", model: "opus" } }],
+        threads: [thread("t1"), thread("asks", { pendingRuntimeRequest: { id: "r1", kind: "user_input" } })],
+      } }] }));
+      else if (f.tag === "attachments.createUploadUrl") exit(ws, f.id, { attachmentId: `pending-${++asked}`, relativeUrl: `/api/attachments/upload/u${asked}`, expiresAt: 1 });
+      else if (f.tag === "server.getConfig") { config(); setTimeout(() => fail(ws, f.id, "no"), 300); }
+      else if (f.tag === "orchestration.getThreadProjection") { reading(); exit(ws, f.id, { turnItems: [{ type: "user_input_request", requestId: "r1", questions: [{ id: "q1" }] }] }); }
+      else if (f.tag === "orchestration.launchThread") { sent.push(f.payload); exit(ws, f.id, { threadId: f.payload.threadId ?? "t9" }); }
+      else if (f.tag === "orchestration.dispatchCommand") { sent.push(f.payload); exit(ws, f.id, { sequence: 1 }); }
+      else fail(ws, f.id, "no");
+    },
+  });
+  const auth = { issue: async () => ({ token: "good", sessionId: "s1", expiresAt: new Date(Date.now() + 86_400_000).toISOString() }), revoke: async () => {} };
+  const adapter = new T3Adapter({ now: () => Date.parse("2026-10-16T09:00:00Z"), baseUrl: t3.base, cli: ["t3"], label: "test", log: () => {}, auth, attachment: async () => Buffer.from("png") });
+  const attachments = [{ id: "a", name: "a.png", type: "image/png", size: 3 }];
+  try {
+    await adapter.start();
+    const waiting = new Promise<void>((r) => { config = r; });
+    const start = adapter.execute({ kind: "start_work", placeId: "p1", message: "Look.", profile: build, attachments }, "start");
+    await waiting;
+    await Promise.all(Array.from({ length: 25 }, (_, n) => adapter.prepare({ kind: "follow_up", itemId: "t1", message: "x", attachments }, `other-${n}`)));
+    assert.ok((await start).ok);
+    assert.equal(sent.at(-1).initialMessage.attachments.length, 1);
+    // Prepared, then pushed out by many others before it goes: put up again, never sent without.
+    assert.deepEqual(await adapter.execute({ kind: "follow_up", itemId: "t1", message: "x", attachments }, "other-0"), { ok: true });
+    assert.equal(sent.at(-1).attachments.length, 1);
+
+    const before = sent.length;
+    reading = () => { (adapter as any).threads.get("asks").pendingRuntimeRequest = { id: "r2", kind: "user_input" }; };
+    const answered = await adapter.execute({ kind: "follow_up", itemId: "asks", message: "Yes.", attachments }, "answer");
+    assert.deepEqual([answered.ok, sent.length], [false, before], "it asks something else by now");
+  } finally {
+    await adapter.close();
+    t3.close();
+  }
+});
+
+test("Local: files go only to a work system that takes them", async () => {
+  const seen: Action[] = [];
+  const adapter = (attaches: boolean): any => ({ name: attaches ? "t3" : "codex", actions: ["follow_up"], attaches, connected: () => true, list: async () => [], watch: () => () => {}, close: async () => {}, execute: async (a: Action) => { seen.push(a); return { ok: true }; } });
+  const local = new Local([{ prefix: "", adapter: adapter(true) }, { prefix: "codex", adapter: adapter(false) }], { projects: "*", actions: ["follow_up"], codex: true, t3: true } as any);
+  const attachments = [{ id: "a", name: "a.png", type: "image/png", size: 1 }];
+  assert.deepEqual(await local.execute({ kind: "follow_up", itemId: "codex:1", message: "x", attachments }, "k"), { ok: false, error: "Codex can't take files from 10 & 2 yet. Nothing was sent." });
+  assert.deepEqual(await local.execute({ kind: "follow_up", itemId: "1", message: "x", attachments }, "k"), { ok: true });
+  assert.deepEqual(seen, [{ kind: "follow_up", itemId: "1", message: "x", attachments }]);
+  assert.deepEqual(local.connections().map((c) => c.attaches), [true, undefined]);
 });
 
 test("T3Adapter: places are the shell's projects; a launch uses the project's model, is named at once, and repeats as the same thread", async () => {
@@ -3091,13 +3234,14 @@ test("a message joins a run only where the provider steers without cancelling it
 test("a follow-up to a running thread is steered or queued, once; a command, an idle thread and a failed look queue", async (t) => {
   const commands: any[] = [];
   let looked = 0;
-  const t3 = await fakeT3({ onRequest: (f, ws) => {
+  const t3 = await fakeT3({ onUpload: () => 204, onRequest: (f, ws) => {
     if (f.tag === "orchestration.subscribeShell") shell(ws, f.id, ["codex", "copilot", "lost"].map((id) => thread(id, { status: "running", activityRunStatus: "running" })).concat(thread("idle")));
     else if (f.tag === "orchestration.getThreadProjection") {
       looked++;
       if (f.payload.threadId === "lost") return fail(ws, f.id, "no");
       exit(ws, f.id, atWork({ supportsActiveSteering: true, activeSteeringInterruptsTools: f.payload.threadId === "copilot" }));
-    } else if (f.tag === "orchestration.dispatchCommand") { commands.push(f.payload); exit(ws, f.id, {}); }
+    } else if (f.tag === "attachments.createUploadUrl") exit(ws, f.id, { attachmentId: "pending-1", relativeUrl: "/api/attachments/upload/u1", expiresAt: 1 });
+    else if (f.tag === "orchestration.dispatchCommand") { commands.push(f.payload); exit(ws, f.id, {}); }
   } });
   const { home } = t3Folder(t);
   const { adapter } = oneRequest(t3.base, home, 5000);
@@ -3109,8 +3253,12 @@ test("a follow-up to a running thread is steered or queued, once; a command, an 
   for (const c of [await send("copilot"), await send("lost")]) assert.equal("deliveryIntent" in c, false);
   const before = looked;
   for (const c of [await send("codex", " /compact"), await send("idle")]) assert.equal("deliveryIntent" in c, false);
-  assert.equal(looked, before, "neither needs a look");
-  assert.equal(commands.length, 6);
+  // Files have only been tried with a message that waits.
+  (adapter as any).opts.attachment = async () => Buffer.from("png");
+  assert.deepEqual(await adapter.execute({ kind: "follow_up", itemId: "codex", message: "Look.", attachments: [{ id: "a", name: "a.png", type: "image/png", size: 3 }] }, "k-files"), { ok: true });
+  assert.deepEqual([commands.at(-1).attachments.length, "deliveryIntent" in commands.at(-1)], [1, false]);
+  assert.equal(looked, before, "none of these needs a look");
+  assert.equal(commands.length, 7);
 });
 
 test("a question that comes while the thread is looked at is never steered past", async (t) => {

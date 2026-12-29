@@ -143,6 +143,10 @@ host owns the policy, ledger, hooks and lifecycle: call `start()`, and when done
 `start()` doesn't wait for a closed T3 Code: its threads show up when it opens, told to `adapter.watch`, and until then
 `adapter.allLoaded` is false. T3 Code's IDs have no prefix here.
 
+**Files with a message.** T3 Code takes files with a message, an answer or new work: name them in the action's `attachments`,
+and give their bytes with `createAdapters`' `attachment` option. Any other agent refuses the whole message. The command and
+`request` don't send files.
+
 Subpath imports, such as `@self-deprecated/switchyard/pi/extension`, can change between minor versions.
 
 **Extensions from code:**

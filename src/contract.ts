@@ -358,12 +358,20 @@ export type LaunchProfile = {
   interactionMode: "default" | "plan";
 };
 
+/**
+ * A file that goes with a message. `id`: the SHA-256 of its bytes, in lower-case hex; the host keeps the bytes and gives
+ * them by it (`AdapterOptions.attachment`), so an action never carries a path. `type`: its MIME type; `size`, in bytes.
+ */
+export type Attachment = { id: string; name: string; type: string; size: number };
+/** Only to a work system that takes them (`LocalAdapter.adapter.attaches`); any other refuses the whole message. */
+type Attached = { attachments?: Attachment[] };
+
 export type Action =
   /**
    * `questionId`: an answer to that question only (a tap or a reply to a known input prompt). The computer sends it only while the
    * thread asks that question by the work system's latest view, so an answer to one question never answers the next.
    */
-  | { kind: "follow_up"; itemId: string; message: string; questionId?: string; /** Checked again on the computer after permissions. */ replyPrompt?: ReplyPrompt }
+  | { kind: "follow_up"; itemId: string; message: string; questionId?: string; /** Checked again on the computer after permissions. */ replyPrompt?: ReplyPrompt } & Attached
   | { kind: "settle"; itemId: string }
   | { kind: "snooze"; itemId: string; until: string }
   /** Undoing a snooze or a settle: only from a tap on the phone, never by voice. */
@@ -377,7 +385,7 @@ export type Action =
    * `generateTitle`; Claude Code by itself). `model`: one of the place's `models` by its `id`, only to a connector whose
    * start_work schema lists it; none: the coding app's own default, as before.
    */
-  | { kind: "start_work"; placeId: string; title?: string; message: string; profile: LaunchProfile; model?: string };
+  | { kind: "start_work"; placeId: string; title?: string; message: string; profile: LaunchProfile; model?: string } & Attached;
 
 export type ActionKind = Action["kind"];
 

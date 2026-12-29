@@ -67,6 +67,10 @@ export type LocalAdapter = {
     personWrites?(id: string): Write[];
     readonly readsChecks?: boolean;
     sendLeftOut?(action: Action, key: string): boolean;
+    /** It takes files with a message (`Attachment`). */
+    readonly attaches?: boolean;
+    /** Everything a send needs that sends nothing itself (T3 Code: its files uploaded). Why it can't go, or null. */
+    prepare?(action: Action, key: string): Promise<string | null>;
     execute(action: Action, key: string, how?: How): Promise<Receipt>;
     answerHold?(id: string, questionId: string, run: boolean): Promise<Receipt | "unsupported">;
     /** Local paths for linked-document discovery; never sent off this machine. */
@@ -244,7 +248,7 @@ export class Local implements Adapter {
   connections() {
     return this.entries.map(({ prefix, adapter }) => {
       const { threadGroups } = adapter;
-      return { prefix, name: adapter.name, connected: adapter.connected(), ...(threadGroups ? { threadGroups } : {}) };
+      return { prefix, name: adapter.name, connected: adapter.connected(), ...(threadGroups ? { threadGroups } : {}), ...(adapter.attaches ? { attaches: true as const } : {}) };
     });
   }
   connectionStatus() { return this.connections().map(({ name, connected }) => ({ name, connected })); }
@@ -553,6 +557,7 @@ export class Local implements Adapter {
       if (a.questionId !== undefined && (!now?.pendingQuestion || now.questionId !== a.questionId)) return ANSWERED;
       if (now && this.blockedFollowUp(this.agent(r.e), now)) return ORG_REFUSAL;
     }
+    if ("attachments" in a && a.attachments?.length && !r.e.adapter.attaches) return `${SYSTEMS[r.e.adapter.name as Agent] ?? "That coding app"} can't take files from 10 & 2 yet. Nothing was sent.`;
     const why = await r.e.adapter.check?.(this.action(a, r.id)) ?? null;
     if (why) return why;
     // A folder macOS keeps closed to this program would leave the work waiting on a prompt nobody sees (privacy.ts).
@@ -582,6 +587,14 @@ export class Local implements Adapter {
   async refusal(a: Action, deadline: number): Promise<string | null> {
     if (Date.now() >= deadline) return "That operation expired. Nothing was sent.";
     return await this.check(a) ?? (Date.now() >= deadline ? "That operation expired. Nothing was sent." : null);
+  }
+  /**
+   * What a send needs before it goes (`LocalAdapter.adapter.prepare`), after `refusal`: why it can't, or null. Asked where
+   * nothing is recorded yet, so a failure here is known to have sent nothing. `dispatch` prepares one that wasn't.
+   */
+  async prepare(a: Action, key: string): Promise<string | null> {
+    const r = this.route(target(a));
+    return await r.e.adapter.prepare?.(this.action(a, r.id), key) ?? null;
   }
   /** Sends an action already checked (`refusal`) to its work system. */
   async dispatch(a: Action, key: string, how?: How): Promise<Receipt> {

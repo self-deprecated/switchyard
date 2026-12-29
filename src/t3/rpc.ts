@@ -13,10 +13,40 @@ export const ORCHESTRATION_PROTOCOL = 2;
 /** T3 answered with a failure. `tag`: T3's own, or "Unauthorized" (no such session) or "Unavailable" (a 5xx: it isn't ready). */
 export class RpcError extends Error {
   readonly tag: string | null;
-  constructor(message: string, tag: string | null) {
+  /** T3 may have carried the command out all the same (`mayHaveRun`). */
+  readonly unsure: boolean;
+  constructor(message: string, tag: string | null, unsure = false) {
     super(message);
     this.tag = tag;
+    this.unsure = unsure;
   }
+}
+
+/** Failures T3 names only for a command it hasn't committed (its own list, `dispatchWasNotAccepted`). */
+const NOT_ACCEPTED = new Set(["OrchestratorCommandRejectedError", "OrchestratorThreadAlreadyExistsError", "OrchestratorProviderAdapterError",
+  "OrchestratorCommandPreviouslyRejectedError", "OrchestratorCommandIdConflictError", "OrchestratorSubagentThreadReadOnlyError",
+  "OrchestratorThreadMovedError", "OrchestratorThreadAboveModeLimitError", "OrchestratorProviderSelectionBusyError",
+  "OrchestratorRuntimeModeAboveCeilingError", "OrchestratorSteerBlockedByQuestionError", "ThreadManagementProviderInstanceDisabledError",
+  "ThreadManagementWorktreeRestoreError"]);
+
+/**
+ * Whether a command or launch T3 answered with `cause` may have gone through: T3 reads the thread back after it commits a
+ * message, and a failure there, or one of dispatching it at all, is answered as any other. T3's own rule for its uploads.
+ */
+export function mayHaveRun(cause: unknown): boolean {
+  let unsure = false, refused = false;
+  const visit = (v: unknown, depth: number) => {
+    if (depth > 8 || v === null || typeof v !== "object") return;
+    const o = v as Record<string, unknown>;
+    const name = typeof o._tag === "string" ? o._tag : o.name;
+    if (typeof name === "string" && NOT_ACCEPTED.has(name)) refused = true;
+    if (name === "OrchestratorDispatchError") unsure = true;
+    // Its project and its receipt are read before anything is made. On the wire only its message says which step it was.
+    if (name === "ThreadLaunchError" && !/failed during (resolve-project|read-receipt)\.$/.test(String(o.message))) unsure = true;
+    for (const value of Object.values(o)) visit(value, depth + 1);
+  };
+  visit(cause, 0);
+  return unsure && !refused;
 }
 
 /** The request may or may not have reached T3: the socket dropped or T3 didn't answer in time. */
@@ -170,7 +200,7 @@ export class RpcClient {
         const ok = frame.exit?._tag === "Success";
         const err = ok ? null : (() => {
           const f = describeFailure(frame.exit?.cause);
-          return new RpcError(f.message, f.tag);
+          return new RpcError(f.message, f.tag, mayHaveRun(frame.exit?.cause));
         })();
         const p = this.pending.get(frame.requestId);
         if (p) {
