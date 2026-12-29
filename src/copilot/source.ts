@@ -3,14 +3,17 @@
 // Its ACP session has a mode (agent, plan, autopilot: autopilot allows every tool by itself) and an `allow_all` option
 // (off: it asks before any tool that changes something, which Driver refuses). Copilot has no mode that accepts edits
 // without also running commands, so a launch below full access runs with `allow_all` off. A Copilot that runs 10 & 2's
-// extension (copilot/extension.ts) can be sent to and have its question answered while it's open (copilot/bridge.ts).
+// extension (copilot/extension.ts) can be sent to and have its question answered while it's open (copilot/bridge.ts), and
+// so can one started with `--ui-server`, with no extension (copilot/server.ts).
 import { readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import type { RuntimeMode } from "../policy.ts";
 import type { Found, Reach, Source, Which } from "../acp/adapter.ts";
+import type { OwnChecks } from "../checks.ts";
 import { readLive } from "./bridge.ts";
 import { copilotExtensionStatus } from "./extension.ts";
+import { portIn, talkToServer } from "./server.ts";
 import type { Settings } from "../acp/turn.ts";
 import { CopilotSession } from "./session.ts";
 import { statOf, stampOf, unchanged, type Stamp } from "../work.ts";
@@ -21,6 +24,7 @@ const MODE = "https://agentclientprotocol.com/protocol/session-modes#";
 export const AGENT = `${MODE}agent`, PLAN = `${MODE}plan`, AUTOPILOT = `${MODE}autopilot`;
 
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === "EPERM"; } };
+const ours = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export class CopilotSource implements Source {
@@ -35,7 +39,13 @@ export class CopilotSource implements Source {
   /** Those written too long ago to list, by what their folder was when it held no lock. */
   private readonly unlocked = new Map<string, Stamp>();
 
+  /** The port of each open Copilot's own server; null where it's known to have none. */
+  private readonly ports = new Map<number, number | null>();
+
   holders = new Set<number>();
+  readonly readsChecks = true;
+  readonly marksTyped = true;
+  checks: OwnChecks = {};
   private readonly vscode: boolean;
 
   /** `vscode`: list the sessions VS Code runs too, which are in the same folder; off where VS Code's own adapter does. */
@@ -54,13 +64,13 @@ export class CopilotSource implements Source {
 
   private read(id: string, purpose?: "setup"): (Found & { holders: number[] }) | null {
     const dir = join(this.state, id);
-    let s = purpose === "setup" ? new CopilotSession(dir) : this.readers.get(id);
-    if (!s) { s = new CopilotSession(dir); this.readers.set(id, s); }
+    let s = purpose === "setup" ? new CopilotSession(dir, this.checks) : this.readers.get(id);
+    if (!s) { s = new CopilotSession(dir, this.checks); this.readers.set(id, s); }
     s.read();
     if (s.id !== id || !s.cwd || (!this.vscode && s.client === "vscode-agent-host")) return null;
     const session = s;
     return { id, cwd: s.cwd, sessionDir: s.dir, title: s.name, createdAt: s.createdAt, mtimeMs: s.mtimeMs, projection: s.projection, started: s.started,
-      question: s.question, userCount: s.userCount, says: (w, after) => session.says(w, after), holders: s.holders() };
+      question: s.waiting?.text ?? null, waiting: s.waiting, writes: s.writes, checksOf: (run) => session.checksOf(run), latest: s.latest, userCount: s.userCount, says: (w, after) => session.says(w, after), holders: s.holders() };
   }
 
   sessions(sinceMs: number, also: Set<string>, { look, only }: Which = {}): Found[] {
@@ -108,13 +118,30 @@ export class CopilotSource implements Source {
     return out;
   }
 
-  live(): Map<string, Reach> {
-    return new Map([...readLive(this.dir)].map(([id, l]) => [id, { pid: l.pid, status: l.status, questions: l.questions, socket: l.socket }]));
+  live(found: Found[]): Map<string, Reach> {
+    const out = new Map<string, Reach>([...readLive(this.dir)].map(([id, l]) => [id, { pid: l.pid, status: l.status, questions: l.questions, socket: l.socket }]));
+    const held = new Set<number>();
+    for (const f of found) for (const pid of (f as Found & { holders?: number[] }).holders ?? []) {
+      if (!ours(pid)) continue;
+      held.add(pid);
+      const port = out.has(f.id) ? null : this.port(pid);
+      // What it's doing and asking is in its file.
+      if (port) out.set(f.id, { pid, questions: f.waiting?.ask ? [f.waiting.ask] : [], talk: (request, timeoutMs) => talkToServer(port, f.id, request, timeoutMs) });
+    }
+    if (found.length > 1) for (const pid of this.ports.keys()) if (!held.has(pid)) this.ports.delete(pid);
+    return out;
+  }
+  private port(pid: number): number | null {
+    const kept = this.ports.get(pid);
+    if (kept !== undefined) return kept;
+    const { port, late } = portIn(this.dir, pid);
+    if (port || late) this.ports.set(pid, port);
+    return port;
   }
   reachHint(): string | null {
     let state;
     try { state = copilotExtensionStatus(this.dir).state; } catch { return null; }
-    if (state === "installed" || state === "outdated") return "Restarting Copilot there lets 10 & 2 reach it.";
+    if (state === "installed" || state === "outdated") return "Restarting Copilot there, and saying yes if it asks to launch 10 & 2's extension, lets 10 & 2 reach it.";
     if (state === "foreign") return null;
     return "Installing 10 & 2's Copilot extension on this computer, then restarting Copilot, lets 10 & 2 reach it.";
   }

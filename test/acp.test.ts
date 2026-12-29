@@ -133,13 +133,13 @@ test("a Copilot session: its workspace, the user's words only, a pending ask_use
   writeFileSync(join(dir, `inuse.${process.pid}.lock`), String(process.pid));
   const s = new CopilotSession(dir); s.read();
   assert.equal(s.id, id); assert.equal(s.cwd, "/work/app"); assert.equal(s.name, "Fix: the build");
-  assert.equal(s.question, "Which one? Options: Alpha / Beta.");
+  assert.equal(s.waiting?.text, "Which one? Options: Alpha / Beta.");
   assert.equal(s.userCount, 2, "autopilot's own continuation isn't the user's");
   assert.deepEqual(s.projection.replies.map((r) => r.text), ["Done."]);
   assert.deepEqual(s.holders(), [process.pid]);
   appendFileSync(join(dir, "events.jsonl"), lines(e("tool.execution_complete", { toolCallId: "q1" }, 8), e("abort", { reason: "user" }, 9)));
   s.read();
-  assert.equal(s.question, null);
+  assert.equal(s.waiting, null);
   assert.equal(s.projection.status, "cancelled");
   assert.deepEqual(parseWorkspace("id: x\nname: 'it''s'\nuser_named: false\n"), { id: "x", name: "it's", user_named: "false" });
   writeFileSync(join(dir, "workspace.yaml"), `id: ${id}\ncwd: /work/app\nname: Fix the build\nuser_named: false\n`);
