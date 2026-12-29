@@ -10,7 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { TestContext } from "node:test";
 import { WebSocketServer, type WebSocket } from "ws";
 import { answersFor, folderOf, HISTORY_PAGES, instanceOn, mapStatus, newThreadModel, offeredModels, outputVerdict, pastReplies, runItems, providerLabel, snoozedUntil, t3Home, t3Origin, t3Starting, T3Adapter, titleFrom, toCommand, toLaunch, toWorkItem, type ShellThread, type T3Config, type T3Provider, type T3Settings } from "../src/t3/adapter.ts";
-import { CONNECTOR_SCOPES, issueSession, revokeSession } from "../src/t3/auth.ts";
+import { CONNECTOR_SCOPES, installed, issueSession, revokeSession } from "../src/t3/auth.ts";
 import { resolveCommand } from "../src/command.ts";
 import { Local } from "../src/local.ts";
 import { parsePolicy } from "../src/policy.ts";
@@ -3044,4 +3044,21 @@ test("a connection dropped while T3 gives one thread is made again, and what T3 
     assert.deepEqual(await once("t1", (a) => a.execute(say("t1"), "k")), { ok: true });
     assert.deepEqual(asked, [...(at === "getThreadFamily" ? [at] : ["getThreadFamily", "from 7"]), "getThreadFamily", "from 7", "dispatchCommand"], "sent once");
   }
+});
+
+test("with no t3 on the PATH, the desktop app's own launcher in T3's folder is used", (t) => {
+  const { home } = t3Folder(t);
+  const old = { PATH: process.env.PATH, T3CODE_HOME: process.env.T3CODE_HOME };
+  t.after(() => { for (const [k, v] of Object.entries(old)) if (v === undefined) delete process.env[k]; else process.env[k] = v; });
+  process.env.PATH = join(home, "empty");
+  process.env.T3CODE_HOME = home;
+  assert.deepEqual(installed(["t3"]), ["t3"], "none there either");
+  const own = join(home, "bin", WINDOWS ? "t3.cmd" : "t3");
+  mkdirSync(join(home, "bin"));
+  writeFileSync(own, "", { mode: 0o755 });
+  assert.deepEqual(installed(["t3", "--x"]), [own, "--x"]);
+  assert.deepEqual(installed(["/opt/t3"]), ["/opt/t3"], "one that was named is kept");
+  mkdirSync(join(home, "empty"));
+  writeFileSync(join(home, "empty", WINDOWS ? "t3.cmd" : "t3"), "", { mode: 0o755 });
+  assert.deepEqual(installed(["t3"]), ["t3"], "the one on the PATH first");
 });

@@ -6,12 +6,12 @@
 import type { Action, Adapter, Checks, FirstAsk, GroupCapability, ItemStatus, LaunchProfile, CodingModel, PastReply, Place, Receipt, ReplyRef, Report, ThreadGroup, UsageDedupeSource, UsageLimitAccount, UsageQuery, UsageSnapshot, UsageTokenBucket, UsageWindow, WorkItem } from "../contract.ts";
 import { readThreadGroup } from "../contract.ts";
 import { checksIn, gateFailed, noneRan, partOnly, stepsOf, Tested, verdictOf, type OwnChecks, type Ran, type Step } from "../checks.ts";
-import { issueSession, revokeSession, CONNECTOR_SCOPES, type Cli, type T3Session } from "./auth.ts";
+import { issueSession, revokeSession, t3Home, CONNECTOR_SCOPES, type Cli, type T3Session } from "./auth.ts";
+export { t3Home };
 import { ConnectionError, ORCHESTRATION_PROTOCOL, RpcClient, RpcError } from "./rpc.ts";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { databasePath } from "../paths.ts";
 import { ANSWERED, choicesOf, describe, modelKey, promptRefusal } from "../util.ts";
@@ -815,13 +815,6 @@ export function toLaunch(action: Extract<Action, { kind: "start_work" }>, comman
 
 /** Where T3's server listens when it hasn't said otherwise. */
 export const T3_DEFAULT_ORIGIN = "http://127.0.0.1:3773";
-
-/** T3 Code's own folder: $T3CODE_HOME as T3 reads it (`~` is the home folder), else ~/.t3. */
-export function t3Home(env: NodeJS.ProcessEnv = process.env): string {
-  const raw = env.T3CODE_HOME?.trim();
-  if (!raw) return join(homedir(), ".t3");
-  return resolve(raw === "~" ? homedir() : /^~[/\\]/.test(raw) ? join(homedir(), raw.slice(2)) : raw);
-}
 
 const alive = (pid: unknown) => {
   if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return false;
