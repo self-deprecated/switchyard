@@ -3,6 +3,7 @@
 import { isAbsolute } from "node:path";
 import { runAcpTurn } from "./acp/turn.ts";
 import { runPiTurn } from "./pi/turn.ts";
+import { extensionCommand } from "./extensions.ts";
 import { request, RequestError } from "./request.ts";
 import { endSessions } from "./t3/kept.ts";
 import { VERSION } from "./version.ts";
@@ -15,6 +16,13 @@ Reads one JSON request on stdin and writes one JSON result on stdout.
   {"version":1,"agent":"codex","action":"list"}
   {"version":1,"agent":"codex","action":"read","id":"codex:..."}
   {"version":1,"agent":"codex","action":"send","id":"codex:...","message":"...","key":"a-new-key"}
+  {"version":1,"agent":"codex","action":"answer","id":"codex:...","questionId":"...","message":"...","key":"a-new-key"}
+
+Some agents need an extension before an open session can be reached (copilot, cursor, opencode, pi):
+
+  switchyard install <agent>...     add it, or update it
+  switchyard uninstall <agent>...   remove it
+  switchyard status                 say which are installed
 
   -h, --help     show this
   -v, --version  show the version
@@ -25,6 +33,8 @@ async function main() {
   // A resumed Pi or ACP turn outlives the short-lived caller.
   if (process.argv[2] === "pi-turn") return runPiTurn();
   if (process.argv[2] === "acp-turn") return runAcpTurn();
+  const code = await extensionCommand(process.argv.slice(2), console.log, console.error);
+  if (code !== null) return code;
   const [policyFile, state] = process.argv.slice(2);
   if (policyFile === "--help" || policyFile === "-h") { console.log(HELP); return 0; }
   if (policyFile === "--version" || policyFile === "-v") { console.log(VERSION); return 0; }

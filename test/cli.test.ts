@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { VERSION } from "../src/version.ts";
@@ -10,11 +10,11 @@ import { Ledger } from "../src/ledger.ts";
 import { removeDir } from "./fixtures/platform.ts";
 
 const cli = resolve(import.meta.dirname, "../src/cli.ts");
-const run = (args: string[], input = "") => new Promise<{ code: number | null; out: string; err: string }>((done, fail) => {
+const run = (args: string[], input = "", over: NodeJS.ProcessEnv = {}) => new Promise<{ code: number | null; out: string; err: string }>((done, fail) => {
   // No managed settings of this computer's own decide the answer.
   const { TENANDTWO_MANAGED_CONFIG: _, ...env } = process.env;
   // Node 22 says on stderr that its SQLite is experimental: Node's words, not the command's.
-  const child = spawn(process.execPath, [cli, ...args], { env: { ...env, NODE_NO_WARNINGS: "1" } });
+  const child = spawn(process.execPath, [cli, ...args], { env: { ...env, NODE_NO_WARNINGS: "1", ...over } });
   let out = "", err = "";
   child.stdout.on("data", (d) => { out += d; }); child.stderr.on("data", (d) => { err += d; });
   child.on("error", fail); child.on("close", (code) => done({ code, out: out.trim(), err: err.trim() }));
@@ -39,7 +39,7 @@ test("a request or policy that can't be used says why, on stderr alone", async (
     [good, "{", /^The request on stdin isn't valid JSON\.$/],
     [good, "null", /^Unsupported version: /],
     [good, '{"version":1,"agent":"vim","action":"list"}', /^Unsupported agent: .*codex/],
-    [good, '{"version":1,"agent":"pi","action":"lst"}', /^Invalid action: .*list, read or send/],
+    [good, '{"version":1,"agent":"pi","action":"lst"}', /^Invalid action: .*list, read, send or answer/],
     [good, '{"version":1,"agent":"pi","action":"send","id":"pi:a","message":"Hi","key":"a b"}', /^Invalid follow-up: key /],
     [join(root, "none.json"), list, /^Can't read the policy file \(ENOENT\)\.$/],
     [file("bad.json", "{"), list, /^The policy file isn't valid JSON\.$/],
@@ -50,4 +50,26 @@ test("a request or policy that can't be used says why, on stderr alone", async (
 
   held = new Ledger(join(state, "sessions", "pi"));
   assert.match((await run([good, state], list)).err, /^Another request for this agent is using the state directory/);
+});
+
+test("extensions are installed, told of and removed, and a file that isn't ours is left alone", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "switchyard-ext-")); t.after(() => removeDir(home));
+  const env = { HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config"), COPILOT_HOME: join(home, ".copilot"), PI_CODING_AGENT_DIR: join(home, "pi") };
+  const ext = (...args: string[]) => run(args, "", env);
+  const none = "Copilot CLI: not installed\nCursor: not installed\nOpenCode: not installed\nPi: not installed";
+  assert.deepEqual(await ext("status"), { code: 0, out: none, err: "" });
+  const added = await ext("install", "copilot", "cursor", "opencode", "pi");
+  assert.equal(added.code, 0, added.err); assert.match(added.out, /^Copilot CLI: installed\. .*experimental[^]*\nPi: installed\. Restart Pi\.$/);
+  assert.equal((await ext("status")).out, none.replaceAll("not installed", "installed"));
+  assert.equal((await ext("uninstall", "copilot", "cursor", "opencode", "pi")).out, none);
+
+  const path = join(home, "pi", "extensions", "10and2.ts");
+  mkdirSync(join(home, "pi", "extensions"), { recursive: true }); writeFileSync(path, "// mine\n");
+  const kept = await ext("install", "pi", "opencode");
+  assert.equal(kept.code, 1); assert.match(kept.err, /^Pi: .*another extension/); assert.match(kept.out, /^OpenCode: installed/);
+  assert.equal(readFileSync(path, "utf8"), "// mine\n");
+  for (const args of [["install"], ["install", "codex"], ["status", "vim"]]) {
+    const r = await ext(...args); assert.equal(r.code, 2); assert.match(r.err, /^usage: switchyard [^]*copilot, cursor, opencode, pi\.$/);
+  }
+  assert.ok(!existsSync(join(home, ".cursor", "10and2")));
 });
