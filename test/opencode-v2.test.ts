@@ -95,6 +95,15 @@ test("a message to a session, open in a terminal or not, goes once to the servic
   assert.ok(!JSON.stringify(h.logs).includes(h.service.password));
 });
 
+test("a stop reaches a busy subagent, and the turn its report starts", async (t) => {
+  const h = await harness(t), id = h.finished(), child = h.db.session(h.cwd, { parentId: id, title: "Helper" });
+  h.service.state.active.add(child); await h.adapter.start();
+  assert.equal((await h.item(id))?.status, "running"); assert.match((await h.adapter.report(id)).progress ?? "", /Helper/);
+  assert.deepEqual(await h.adapter.execute({ kind: "stop", itemId: id }, "stop"), { ok: true });
+  assert.deepEqual(h.service.writes().map((w) => w.path), [child, id, id].map((s) => `/api/session/${s}/interrupt`));
+  assert.equal(h.service.state.active.size, 0);
+});
+
 test("a message whose answer was lost is looked for by its id: found it's sent, else unknown, and never sent again", async (t) => {
   const h = await harness(t), id = h.finished();
   await h.adapter.start();
@@ -198,6 +207,7 @@ test("new work starts in the service under the profile's rules, as a plan or on 
   h.finished(); await h.adapter.start(); await until(() => h.adapter.places()[0]?.models?.length);
   assert.deepEqual(h.adapter.places()[0]!.models, [{ id: "mock/mock-model", name: "Mock Model", provider: "Mock" }, { id: "mock/org/other", name: "Other", provider: "Mock" }]);
   const made = () => seen.filter((s) => s.method === "POST" && s.path === "/api/session").at(-1)!.body;
+  h.service.state.cold = 3; // A folder it hasn't looked at yet: waited for.
   const r = await h.start("approval-required", { model: "mock/org/other" }); assert.equal(r.ok, true);
   assert.deepEqual([made().agent, made().model, made().location.directory, made().title], ["build", { providerID: "mock", id: "org/other" }, h.cwd, "Laps"]);
   assert.equal(reachV2([...rulesOf(AGENTS_V2()[0]!.permissions)!, ...rulesOf(made().permissions)!]), "approval-required");

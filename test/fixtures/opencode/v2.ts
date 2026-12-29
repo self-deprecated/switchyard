@@ -56,6 +56,8 @@ export async function fakeService(v2: V2, file: string, o: { write?: boolean } =
     /** How a prompt is taken: answered; kept with its answer lost; lost altogether; or refused with a status. */
     accept: true as true | "kept" | "lost" | number,
     pid: process.pid, silent: false,
+    /** How many looks at a folder find it still loading: no plugins, no agents. */
+    cold: 0,
   };
   const seen: { method: string; path: string; query: string; body: any }[] = [], streams = new Set<ServerResponse>(), inbox: any[] = [];
   const say = (type: string, data: object = {}) => { for (const s of streams) s.write(`data: ${JSON.stringify({ type, data })}\n\n`); };
@@ -69,7 +71,8 @@ export async function fakeService(v2: V2, file: string, o: { write?: boolean } =
     const list = (data: unknown) => send(200, { data });
     if (on === "GET /api/info") return send(200, { version: "2.6.7", pid: state.pid });
     if (on === "GET /api/session/active") return list(Object.fromEntries([...state.active].map((id) => [id, { type: "running" }])));
-    if (on === "GET /api/agent") return list(state.agents);
+    if (on === "GET /api/plugin") return list(state.cold > 0 && state.cold-- ? [] : [{ id: "opencode.agent" }]);
+    if (on === "GET /api/agent") return list(state.cold ? [] : state.agents);
     if (on === "GET /api/model") return list(state.models);
     if (on === "GET /api/provider") return list([{ id: "mock", name: "Mock", settings: { apiKey: "never-kept" } }]);
     if (on === "GET /api/permission/saved") return list(state.saved);
@@ -99,7 +102,7 @@ export async function fakeService(v2: V2, file: string, o: { write?: boolean } =
       }
       return state.accept === true ? list(item) : void req.socket.destroy();
     }
-    if (on.endsWith("/interrupt")) { const interrupted = state.active.delete(id); if (interrupted) v2.assistant(id, { aborted: true }); return send(200, { interrupted }); }
+    if (on.endsWith("/interrupt")) { const interrupted = state.active.delete(id), parent = (v2.db.prepare("SELECT parent_id AS p FROM session_v2 WHERE id = ?").get(id) as { p: string | null }).p; if (interrupted && parent) setTimeout(() => state.active.add(parent), 200); if (interrupted) v2.assistant(id, { aborted: true }); return send(200, { interrupted }); }
     const reply = /^form\/([^/]+)\/reply$/.exec(what), i = reply ? state.forms.findIndex((f) => f.id === reply[1]) : -1;
     if (reply) { if (i < 0) return send(409, {}); state.forms.splice(i, 1); return send(204); }
     return send(404, {});

@@ -22,7 +22,7 @@ import { ANSWERED, choicesOf, promptRefusal } from "../util.ts";
 import { childAncestors, dbPathFor, V1, V2, iso, isRunSession, lastRows, messages, newUserMessages, nothingKept, projectRoots, questionsOf, runSteps, sessions, userMessageIds, view, withDb, writtenAfter } from "./db.ts";
 import type { Asked, Kept, Last, SessionRow, View } from "./db.ts";
 import { readTurnHistory, runStepsV2, sessionsV2, unfinished, usesV2 } from "./v2.ts";
-import { defaultServiceFile, listModels, modelRef, serverModels, Service, serviceModels } from "./service.ts";
+import { defaultServiceFile, listModels, loaded, modelRef, serverModels, Service, serviceModels } from "./service.ts";
 import { activeSessions, alive, call, CallError, defaultLiveDir, endpointKey, events, healthy, pluginEndpoints, processes, timedOut } from "./live.ts";
 import type { Endpoint, Proc } from "./live.ts";
 import { atMost, holdV2, isRules, reach, reachV2, rulesOf, serveCeiling, sessionRules, toV2 } from "./rules.ts";
@@ -79,7 +79,7 @@ type Live = {
   /** 2.x, with steering off: a terminal is open, on any session as far as Driver can tell. */
   terminal?: boolean;
 };
-type Row = { s: SessionRow; v: View; item: WorkItem; holder: Endpoint | null; runner: Endpoint | null; pending: Pending | null; unreachable: boolean; subagents: string[] };
+type Row = { s: SessionRow; v: View; item: WorkItem; holder: Endpoint | null; runner: Endpoint | null; pending: Pending | null; unreachable: boolean; subagents: string[]; /** Those subagents' own sessions. */ children: string[] };
 
 const hash = (s: string) => createHash("sha256").update(s).digest("hex");
 const UNKNOWN: Receipt = { ok: false, unknown: true, error: "I can't tell whether OpenCode received that. 10 & 2 won't send it again." };
@@ -499,12 +499,12 @@ export class OpenCodeAdapter implements Adapter {
     else for (const id of read) this.readAt.set(id, Date.now());
     this.dbError = null;
     this.live = live;
-    const subBusyByRoot = new Map<string, { ep: Endpoint; titles: string[] }>();
+    const subBusyByRoot = new Map<string, { ep: Endpoint; titles: string[]; ids: string[] }>();
     for (const [id, ep] of live.busy) {
       const anc = ancestors.get(id);
       if (!anc) continue;
-      const entry = subBusyByRoot.get(anc.rootId) ?? { ep, titles: [] };
-      entry.titles.push(anc.title);
+      const entry = subBusyByRoot.get(anc.rootId) ?? { ep, titles: [], ids: [] };
+      entry.titles.push(anc.title); entry.ids.push(id);
       subBusyByRoot.set(anc.rootId, entry);
     }
     const subPendingByRoot = new Map<string, Pending>();
@@ -552,7 +552,7 @@ export class OpenCodeAdapter implements Adapter {
         // A tool's permission is never given from 10 & 2: it waits for the user in OpenCode.
         ...(!waiting ? {} : { questionKind: pending?.kind === "permission" ? "approval" as const : "input" as const }),
       };
-      next.set(s.id, { s, v, item, holder, runner, pending, unreachable, subagents: subBusy?.titles ?? [] });
+      next.set(s.id, { s, v, item, holder, runner, pending, unreachable, subagents: subBusy?.titles ?? [], children: subBusy?.ids ?? [] });
     }
     const found = new Set(rows.map((s) => s.id));
     for (const id of read ?? this.cache.keys()) if (!found.has(id)) { this.cache.delete(id); this.tested.forget(id); }
@@ -827,21 +827,28 @@ export class OpenCodeAdapter implements Adapter {
     return this.finish(key, e instanceof CallError && !e.sent ? { ok: false, error: unreached } : UNKNOWN);
   }
 
-  /** v1 aborts the session. v2 also says whether the interrupt reached a running turn. */
+  /**
+   * Stops a session and its subagents at work, which OpenCode stops only with the step that waits for them. 1.x aborts
+   * whatever is there; 2.x says whether a turn was running. In 2.x a subagent that's stopped reports so to its session a
+   * moment later, which starts a turn there (measured on 2.6.7): that's looked for, and stopped as well.
+   */
   private async abortSession(key: string, row: Row, ep: Endpoint): Promise<Receipt> {
-    let r;
-    try {
-      if (this.v2) {
-        r = await call(ep, "POST", `/api/session/${encodeURIComponent(row.s.id)}/interrupt`);
-        if (r.status === 200 && r.body?.interrupted === false) return this.finish(key, { ok: false, error: "That session isn't running right now." });
-        return this.finish(key, r.status === 200 && r.body?.interrupted === true ? { ok: true } : UNKNOWN);
-      }
-      r = await call(ep, "POST", `/session/${encodeURIComponent(row.s.id)}/abort`, { directory: row.s.directory });
+    let stopped = false;
+    for (const id of [...row.children, row.s.id]) {
+      const path = encodeURIComponent(id);
+      let r;
+      try { r = await (this.v2 ? call(ep, "POST", `/api/session/${path}/interrupt`) : call(ep, "POST", `/session/${path}/abort`, { directory: row.s.directory })); }
+      catch (e) { return stopped ? this.finish(key, UNKNOWN) : this.failed(key, e); }
+      if (r.status >= 400 && r.status < 500 && !stopped) return this.finish(key, { ok: false, error: "OpenCode couldn't stop that session." });
+      if (r.status < 200 || r.status >= 300 || (this.v2 && typeof r.body?.interrupted !== "boolean")) return this.finish(key, UNKNOWN);
+      stopped ||= !this.v2 || r.body.interrupted;
     }
-    catch (e) { return this.failed(key, e); }
-    if (r.status >= 200 && r.status < 300) return this.finish(key, { ok: true });
-    if (r.status >= 400 && r.status < 500) return this.finish(key, { ok: false, error: "OpenCode couldn't stop that session." });
-    return this.finish(key, UNKNOWN);
+    if (this.v2 && row.children.length) for (const end = Date.now() + 1500; Date.now() < end; await sleep(50)) {
+      if (!(await activeSessions(ep).catch(() => null))?.includes(row.s.id)) continue;
+      await call(ep, "POST", `/api/session/${encodeURIComponent(row.s.id)}/interrupt`).catch(() => {});
+      break;
+    }
+    return this.finish(key, stopped ? { ok: true } : { ok: false, error: "That session isn't running right now." });
   }
 
   /**
@@ -993,6 +1000,7 @@ export class OpenCodeAdapter implements Adapter {
   /** What an agent (null: the default one) may do in a folder, and what the user always allows there; null when it can't be told. */
   private async rulesV2(ep: Endpoint, dir: string, agent: string | null): Promise<{ rules: Rule[]; saved: Rule[] } | null> {
     try {
+      if (!await loaded(ep, dir, this.opts.agentTimeoutMs ?? 10_000)) return null;
       const get = (what: string) => call(ep, "GET", `/api/${what}?location%5Bdirectory%5D=${encodeURIComponent(dir)}`, { timeoutMs: this.opts.agentTimeoutMs ?? 10_000 }).then((r) => r.status === 200 && Array.isArray(r.body?.data) ? r.body.data as any[] : []);
       const [agents, saved] = await Promise.all([get("agent"), call(ep, "GET", `/api/permission/saved?location%5Bdirectory%5D=${encodeURIComponent(dir)}`, { timeoutMs: this.opts.agentTimeoutMs ?? 10_000 })]);
       // The default agent is listed first.

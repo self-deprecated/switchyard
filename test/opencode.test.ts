@@ -985,6 +985,10 @@ test("stop aborts a busy OpenCode session and refuses an idle one", async (t) =>
   assert.deepEqual(await h.adapter.execute({ kind: "stop", itemId: id }, "stop-busy"), { ok: true });
   assert.equal(fake.writes().at(-1)?.path, `/session/${id}/abort`);
   assert.equal((await h.adapter.list())[0]!.status, "completed");
+  // Its subagent alone at work: that's stopped too, first.
+  const child = h.db.session({ directory: h.cwd, parentId: id }); fake.state.status = { [child]: { type: "busy" } };
+  assert.deepEqual(await h.adapter.execute({ kind: "stop", itemId: id }, "stop-child"), { ok: true });
+  assert.deepEqual(fake.writes().slice(-2).map((w) => w.path), [child, id].map((s) => `/session/${s}/abort`));
 });
 
 /** Freezes this process for `ms` in a file's callback, as a slow disk or a sleeping computer does: its timers then run before it reads its sockets. */

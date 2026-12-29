@@ -89,6 +89,19 @@ export class Service {
   }
 }
 
+/**
+ * Waits for the service to have loaded a folder, as OpenCode's own commands do (its cli/src/services/plugin-startup.ts):
+ * until its first look is done it lists no plugins there, not even its own, and its agents and their rules aren't known.
+ */
+export async function loaded(ep: Endpoint, directory: string, timeoutMs: number): Promise<boolean> {
+  for (const end = Date.now() + timeoutMs; Date.now() < end; await new Promise((r) => setTimeout(r, 50))) {
+    const r = await call(ep, "GET", "/api/plugin?location%5Bdirectory%5D=" + encodeURIComponent(directory), { timeoutMs });
+    if (r.status !== 200) return false;
+    if (Array.isArray(r.body?.data) && r.body.data.length) return true;
+  }
+  return false;
+}
+
 // --- Models -----------------------------------------------------------------------------------------------------------
 
 /** A model's id here: OpenCode's own way to write one, "provider/model". A model's id may have slashes; a provider's can't. */
