@@ -28,7 +28,7 @@ Some agents need an extension before an open session can be reached (copilot, cu
   -h, --help     show this
   -v, --version  show the version
 
-The policy file and results: https://github.com/self-deprecated/switchyard#readme`;
+The policy file and results: https://github.com/self-deprecated/switchyard/blob/main/docs/reference.md`;
 
 async function main() {
   // A resumed Pi, Codex or ACP turn outlives the short-lived caller.
