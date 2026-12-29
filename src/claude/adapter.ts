@@ -24,7 +24,7 @@ import { ANSWERED, choicesOf, goAhead, promptRefusal } from "../util.ts";
 export { goAhead };
 import type { Write } from "../typed.ts";
 import type { How } from "../local.ts";
-import { attestedMode, envelope, heldFor, heldRecord, peerToken, post, SENDER } from "./inbox.ts";
+import { answerTo, attestedMode, envelope, heldFor, heldRecord, peerToken, post, SENDER } from "./inbox.ts";
 import { ended, execFileCommand, spawnCommand, which } from "../command.ts";
 import { proof, randomHex, replaceFile } from "../util.ts";
 import { GATE_NOT_ALLOWED, GATE_NOT_SHOWN, GATE_ONE_AT_A_TIME, type GateClaim, gateOf, gateRefusal, gateReport, Gates, type HeldSummary, NOT_ANSWERING, stopGate } from "../gate.ts";
@@ -125,7 +125,12 @@ const ASKING = ["AskUserQuestion", "ExitPlanMode"];
 const HOOK_WAIT_MS = 5000;
 /** What `claude --bg` says once it has started a session: its short id. */
 const STARTED = /backgrounded · ([0-9a-f]{8})/;
-/** An answer to one question (a tap) the hook no longer holds: sent, it would be a message, and leave the question open. */
+/**
+ * The oldest Claude Code measured to close its question for a message sent with `priority: "now"` (inbox.ts), and the
+ * first to write a question to its transcript as it asks it.
+ */
+const CLOSES_FOR_ANSWER = "2.1.332";
+/** An answer to one question (a tap) that neither the hook nor the inbox can give: a message would leave it open. */
 const NOT_HELD = "It's asking in its terminal now, where 10 & 2 can't answer it. Answer it there.";
 /**
  * An open AskUserQuestion that 10 & 2's PermissionRequest hook is holding for Driver (hooks.ts): the terminal shows the
@@ -699,7 +704,7 @@ export class ClaudeAdapter implements Adapter {
     for (const [id, row] of rows) {
       const w = row.item, reply = row.transcript.reply;
       // Whether the hook holds its question too: that's when its report has choices.
-      const key = JSON.stringify([w.status, w.title, w.settled, w.snoozedUntil, w.questionId, w.questionKind, this.asks.has(id), w.lastRunAt, reply?.messageId, reply?.text]);
+      const key = JSON.stringify([w.status, w.title, w.settled, w.snoozedUntil, w.questionId, w.questionKind, this.asks.has(id) || !!this.askingIn(id, row), w.lastRunAt, reply?.messageId, reply?.text]);
       if (this.keys.get(id) !== key) {
         changed.push(id);
         urgent ||= w.pendingQuestion && this.questions.get(id) !== w.questionId;
@@ -924,9 +929,8 @@ export class ClaudeAdapter implements Adapter {
       question: held?.plan ? `Claude has a plan ready and asks whether to go ahead with it: ${held.plan.slice(0, 3000)}`
         : r.item.pendingQuestion || held ? (held?.questions ?? t.asking) ? (held?.questions ?? t.asking)!.map((q) => `${q.question}${q.options.length ? ` Options: ${q.options.join(" / ")}.` : ""}`).join(" ")
         : t.tool ? `wants to run ${t.tool.name}` : "Claude needs your input in its terminal." : null,
-      // Only a question the hook holds: its answer selects an option. One only the terminal has (no hook, or a connector
-      // restarted since it asked) would take a tap as a message to its inbox, and leave the question open.
-      choices: held?.questions ? choicesOf(held.questions) : null,
+      // Only a question that can be answered from here: one the hook holds, or one its inbox closes for the answer.
+      choices: held?.questions ? choicesOf(held.questions) : !held && this.askingIn(id, r) ? choicesOf(t.asking!) : null,
       reply: last ? { runId: last.runId, messageId: last.messageId, at: last.at } : null, ...t.earlier,
       // What the reply's run ran of its checks, from its commands' exit codes, and the run still going's so far (stage 3.10).
       ...(last && t.checksOf(last) ? { checks: t.checksOf(last) } : {}),
@@ -983,15 +987,15 @@ export class ClaudeAdapter implements Adapter {
       if (moved) return moved;
     }
     if (action.kind === "snooze" && !iso(action.until)) return "That snooze time isn't valid.";
-    // A tap answers the question it was for, as this scan sees it, and only through the hook holding it. Execute's last
-    // preflight is this, just before the route is chosen.
+    // A tap answers the question it was for, as this scan sees it, through the hook holding it or else its inbox. Execute's
+    // last preflight is this, just before the route is chosen.
     // A held command: words that would let it run are refused (only the release path can), as is a tap on an earlier
     // one; any other words stop it (`execute`).
     const gate = action.kind === "follow_up" ? this.gates.get(action.itemId) : undefined;
     if (gate && action.kind === "follow_up") return gateRefusal(gate, action);
     if (action.kind === "follow_up" && action.questionId !== undefined) {
       if (row.item.questionId !== action.questionId) return ANSWERED;
-      if (!this.asks.has(action.itemId)) return NOT_HELD;
+      if (!this.asks.has(action.itemId) && !this.askingIn(action.itemId, row)) return NOT_HELD;
     }
     if (action.kind === "follow_up") {
       const why = this.followUpRefusal(action.itemId, row, registrySnapshot(this.configDir, this.opts.log, process.platform, this.images).uncertain);
@@ -1030,6 +1034,18 @@ export class ClaudeAdapter implements Adapter {
     if (row.live.length) return "It's open in a Claude Code terminal, where 10 & 2 can't stop it. Press Escape there to stop it.";
     return "10 & 2 can't stop that Claude Code session.";
   }
+  /**
+   * The open session whose question (AskUserQuestion) its inbox can answer when no hook holds it, so with no hook and no
+   * running host: null unless its transcript shows the question, it's what the session waits on, and Claude Code would
+   * take the message there and then. The hook goes first: through it the answer is Claude's question answered, not closed.
+   * Never for a plan or a permission, which a message can't approve.
+   */
+  private askingIn(id: string, row: Row, live = row.live): Live | null {
+    const { policy } = this.opts, mode = row.transcript.permissionMode;
+    if (!row.transcript.asking || !answers(policy, "claude") || !steers(policy, "claude") || heldFor(mode, attestedMode(mode, ceilingFor(policy, "claude")))) return null;
+    const [one, ...more] = live.filter((l) => l.sessionId === id && l.status === "waiting");
+    return one && !more.length && one.waitingFor === "input needed" && one.socket && versionAtLeast(one.version, CLOSES_FOR_ANSWER) ? one : null;
+  }
   private followUpRefusal(id: string, row: Row, holdersUncertain: boolean): string | null {
     // A question Claude asked that the hook holds takes the answer; a live session (a terminal, a background session,
     // Driver's own run) takes the message in its inbox, between steps or as its next turn. A held command takes its words.
@@ -1060,7 +1076,7 @@ export class ClaudeAdapter implements Adapter {
     const prior = this.store.operation(key);
     if (prior) return prior.hash !== digest ? { ok: false, error: "That operation key was already used for different words or settings." } : prior.receipt ? JSON.parse(prior.receipt) : UNKNOWN;
     // Before the checks, so they see the question held, or not.
-    if (action.kind === "follow_up" && action.questionId === undefined) await this.heldSoon(action.itemId);
+    if (action.kind === "follow_up") await this.heldSoon(action.itemId);
     // What the organization allows, which `Local` looked at just before this, may not change during a wait.
     const { why, proof } = await this.waits.checked(action, limits);
     if (why) return { ok: false, error: why };
@@ -1082,9 +1098,11 @@ export class ClaudeAdapter implements Adapter {
       if (this.gates.has(id)) return this.tracked(this.stopHeld(action, key, digest));
       const ask = this.asks.get(id);
       if (ask) return this.tracked(this.answer(action, key, digest, ask));
+      const live = holders.live.filter((l) => l.sessionId === id), row = this.rows.get(id);
+      const asking = row && this.askingIn(id, row, live);
+      if (asking) return this.tracked(this.message(action, key, digest, asking, how, row.transcript.asking!));
       // Never a message in a tap's place.
       if (action.questionId !== undefined) return { ok: false, error: NOT_HELD };
-      const live = holders.live.filter((l) => l.sessionId === id);
       // The most recently active holder with an inbox: usually the terminal the user has open.
       const target = live.filter((l) => l.socket).sort((a, b) => (b.statusUpdatedAt ?? "").localeCompare(a.statusUpdatedAt ?? ""))[0];
       if (live.length && !steers(this.opts.policy, "claude")) return { ok: false, error: NO_STEERING };
@@ -1147,23 +1165,25 @@ export class ClaudeAdapter implements Adapter {
   /**
    * A follow-up to a session something has open (a terminal, a background session, a run of Driver's own): posted to its
    * inbox. It counts as sent once Claude Code queues it (its transcript's `enqueue` with these exact words) or records
-   * it as a turn (a user record with this message's id). One it holds for the user's approval says so.
+   * it as a turn (a user record with this message's id). One it holds for the user's approval says so. With `asked`, the
+   * question it's waiting on, it answers that (`askingIn`), and counts only once Claude has it: queued, the question could
+   * still be open.
    */
-  private async message(action: Extract<Action, { kind: "follow_up" }>, key: string, digest: string, target: Live, how?: How): Promise<Receipt> {
+  private async message(action: Extract<Action, { kind: "follow_up" }>, key: string, digest: string, target: Live, how?: How, asked?: Asked[]): Promise<Receipt> {
     const earlier = this.reserve(key, digest);
     if (earlier) return earlier;
     this.unwritten.add(key);
     const id = action.itemId, row = this.rows.get(id);
     const sessionMode = row?.transcript.permissionMode ?? null;
     const mode = attestedMode(sessionMode, ceilingFor(this.opts.policy, "claude"));
-    const content = envelope(action.message, mode, how?.scheduled, how?.source), uuid = randomUUID();
+    const content = envelope(asked ? answerTo(asked, action.message) : action.message, mode, how?.scheduled, how?.source), uuid = randomUUID();
     let path = row?.transcript.path || this.transcriptOf(id, target.cwd);
     let baseline = 0;
     try { if (path) baseline = statSync(path).size; } catch { /* No transcript yet: everything in it is new. */ }
     const token = peerToken(this.configDir, target.pid, target.socket!, target.procStart);
     // Claude Code on Windows reads nothing on its inbox before the token, and would drop the message unread.
     if (!token && process.platform === "win32") return this.store.finish(key, { ok: false, error: NO_KEY });
-    if (!(await post(target.socket!, token, id, uuid, content))) {
+    if (!(await post(target.socket!, token, id, uuid, content, !!asked))) {
       return this.store.finish(key, { ok: false, error: "10 & 2 couldn't reach that session. Is it still open?" });
     }
     let lines = path ? new TranscriptLines(path, baseline) : null;
@@ -1176,7 +1196,8 @@ export class ClaudeAdapter implements Adapter {
       for (const r of lines?.read() ?? []) {
         // Whatever the mode says: a plan session that may bypass prompts holds it too, as does a `crossSessionInbound` of "hold".
         if (heldRecord(r, how?.source ?? SENDER)) return this.store.finish(key, { ok: false, unknown: true, error: AWAITING_OK });
-        const queued = r.type === "queue-operation" && r.operation === "enqueue" && r.content === content;
+        const queued = asked ? r.type === "user" && typeof r.message?.content === "string" && r.message.content.includes(content)
+          : r.type === "queue-operation" && r.operation === "enqueue" && r.content === content;
         if (queued || (r.type === "user" && r.uuid === uuid)) { this.schedule(); return this.store.finish(key, { ok: true }); }
       }
       await new Promise((resolve) => setTimeout(resolve, 50));

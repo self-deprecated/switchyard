@@ -551,6 +551,67 @@ test("a follow-up through the inbox is never a person's prompt (sendLeftOut, ask
   assert.equal(h.adapter.sendLeftOut(action, "never-sent"), false);
 });
 
+/** A session open in a terminal whose question no hook holds, on a computer with no host running; `asks` with `tool`. */
+async function unhooked(t: TestContext, opts: { mode?: string; policy?: any; registry?: any; tool?: any; onUser?: (f: any, line: any) => void } = {}) {
+  const h = harness(t, { acceptanceTimeoutMs: 200, policy: opts.policy, adapter: { listenHooks: false } }), f = h.completed(undefined, h.cwd, opts.mode ?? "auto"), sock = ipcPath(h.root, "inbox.sock");
+  const tool = opts.tool ?? { name: "AskUserQuestion", input: { questions: [{ question: "Seconds or milliseconds?", multiSelect: false, options: [{ label: "Seconds" }, { label: "Milliseconds" }] }] } };
+  f.append({ type: "assistant", uuid: "ask-1", message: { content: [{ type: "tool_use", id: "toolu_ask", ...tool }], stop_reason: "tool_use" } });
+  // As Claude Code 2.1.358 does with a message sent "now": the question ends as declined, and Claude is given the words.
+  const sent = await inbox(t, sock, (line) => opts.onUser ? opts.onUser(f, line) : (
+    f.append({ type: "queue-operation", operation: "enqueue", content: line.message.content }),
+    f.append({ type: "user", uuid: "declined", message: { content: [{ type: "tool_result", tool_use_id: "toolu_ask", is_error: true, content: "The user doesn't want to take this action right now." }] } }),
+    f.append({ type: "user", uuid: "words", isMeta: true, origin: { kind: "peer" }, message: { content: `Another Claude session sent a message:\n${line.message.content}\n\nThis came from another Claude session` } })));
+  h.registry(f.id, "waiting", { version: "2.1.358", waitingFor: "input needed", messagingSocketPath: sock, ...opts.registry });
+  await h.adapter.start();
+  const users = () => sent.filter((l) => l.type === "user");
+  const tap: Action = { kind: "follow_up", itemId: f.id, message: "Milliseconds", questionId: "toolu_ask" };
+  return { h, f, users, tap };
+}
+
+test("a question no hook holds is answered through the session's inbox, which closes it for the user's words", async (t) => {
+  const { h, f, users, tap } = await unhooked(t);
+  assert.deepEqual((await h.adapter.report(f.id)).choices, ["Seconds", "Milliseconds"]);
+  assert.deepEqual(await h.adapter.execute(tap, "tap"), { ok: true });
+  assert.equal(users()[0].priority, "now");
+  assert.ok(users()[0].message.content.includes(`\nMilliseconds\n\n(This answers what you just asked: "Seconds or milliseconds?"`), "their words first, unchanged, then what they answer");
+  assert.deepEqual(await h.adapter.execute(tap, "tap"), { ok: true }, "the same key never posts twice");
+  assert.equal(users().length, 1);
+  const words = await unhooked(t);
+  assert.deepEqual(await words.h.adapter.execute({ kind: "follow_up", itemId: words.f.id, message: "Neither, show both" }, "words"), { ok: true });
+  assert.equal(words.users()[0].priority, "now", "words with no questionId answer it too, not left waiting behind it");
+});
+
+test("an answer that's only queued isn't told as given: the question may still be open", async (t) => {
+  const { h, users, tap } = await unhooked(t, { onUser: (f, line) => f.append({ type: "queue-operation", operation: "enqueue", content: line.message.content }) });
+  const receipt = await h.adapter.execute(tap, "tap");
+  assert.equal(receipt.ok, false); if (!receipt.ok) assert.equal(receipt.unknown, true);
+  assert.equal(users().length, 1);
+});
+
+test("only a question is answered through the inbox, where the policy allows it and Claude Code would take it", async (t) => {
+  const cases: [string, Parameters<typeof unhooked>[1]][] = [
+    ["a permission prompt", { tool: { name: "Bash", input: { command: "rm -r build" } }, registry: { waitingFor: "permission prompt" } }],
+    ["a permission prompt after the question was written", { registry: { waitingFor: "permission prompt" } }],
+    ["a plan to go ahead with", { tool: { name: "ExitPlanMode", input: { plan: "Delete it all" } } }],
+    ["a policy without answers", { policy: { answer: false } }],
+    ["a session that bypasses prompts, above this machine's ceiling", { mode: "bypassPermissions" }],
+    ["a Claude Code it wasn't measured on", { registry: { version: "2.1.331" } }],
+    ["a session with no inbox", { registry: { messagingSocketPath: undefined } }],
+  ];
+  await Promise.all(cases.map(async ([name, opts]) => {
+    const { h, f, users, tap } = await unhooked(t, opts);
+    assert.equal((await h.adapter.report(f.id)).choices, null, name);
+    const receipt = await h.adapter.execute(tap, "tap");
+    assert.equal(receipt.ok, false, name); if (!receipt.ok) { assert.match(receipt.error, /Answer it there/, name); assert.equal(receipt.unknown, undefined, name); }
+    // Other words may go as an ordinary message, as before, but never one that closes what's open.
+    await h.adapter.execute({ kind: "follow_up", itemId: f.id, message: "yes" }, "words");
+    assert.ok(users().every((l) => l.priority === undefined), name);
+  }));
+  const off = await unhooked(t, { policy: { steer: false } });
+  assert.equal((await off.h.adapter.execute(off.tap, "tap")).ok, false);
+  assert.deepEqual(off.users(), []);
+});
+
 test("a message Claude Code says it holds is told as waiting for the user's OK, whatever the session's mode", async (t) => {
   // A plan session that may bypass prompts holds it, and its transcript says only "plan" (2.1.358).
   const h = harness(t, { acceptanceTimeoutMs: 20_000 }), f = h.completed(undefined, h.cwd, "plan"), sock = ipcPath(h.root, "inbox.sock");

@@ -218,6 +218,7 @@ export type Live = {
   status: "busy" | "idle" | "waiting" | null; statusUpdatedAt: string | null; waitingFor: string | null; name: string | null;
   /** How it was started: `cli` in a terminal, `sdk-*` for headless runs and apps built on the Agent SDK. */
   entrypoint: string | null;
+  version: string | null;
   /** Its inbox for cross-session messages (2.1.224+): a Unix socket, or on Windows a named pipe; null when it has none. */
   socket: string | null;
   /** Open where 10 & 2 can't reach it (Windows): run as administrator, or another account's. No state, no inbox. */
@@ -266,6 +267,7 @@ export function registrySnapshot(configDir: string, log?: (s: string) => void, p
         statusUpdatedAt: iso(r.statusUpdatedAt), waitingFor: typeof r.waitingFor === "string" ? r.waitingFor : null,
         name: typeof r.name === "string" ? r.name : null,
         entrypoint: typeof r.entrypoint === "string" ? r.entrypoint : null,
+        version: typeof r.version === "string" ? r.version : null,
         socket: foreign ? null : inboxPath(r.messagingSocketPath, platform), foreign });
     } catch (e) {
       // A partial file owned by a live pid may be the session we're about to resume. Absence of its id isn't a lock.

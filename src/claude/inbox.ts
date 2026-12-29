@@ -13,6 +13,12 @@ import { clockOf, prevDate, validZone } from "../zone.ts";
  * (code.claude.com/docs/en/cross-session-messaging, "The session's inbox socket"). A busy session reads it between tool
  * calls; an idle one starts a turn with it. It reaches Claude as a message from another session, never as the user's
  * consent, so it can't answer a permission prompt.
+ *
+ * With `priority: "now"` (the Agent SDK's field for a user message; undocumented for the inbox), it doesn't wait behind
+ * an open dialog: Claude Code closes the dialog as declined, then gives Claude the message. Measured on 2.1.332, 2.1.352
+ * and 2.1.358: a question ends that way and Claude reads the words next; a permission prompt is refused, never approved
+ * (2.1.358). It isn't a way to stop a run: it cuts off a reply being written, but a command that's running goes on to
+ * its end, and Claude starts a turn with the message.
  */
 
 /** Who the message says it's from, shown in the terminal as "Message from @10-2". */
@@ -44,6 +50,13 @@ export function envelope(message: string, mode: "bypass" | "prompting", schedule
   const whose = source ? `(Message from ${source}.)` : scheduled ? setUp(scheduled) : "(Your user said this to 10 & 2, their voice assistant, and confirmed it.)";
   return `<cross-session-message from-name="${source ?? SENDER}" from-mode="${mode}">\n${words}\n\n${whose}\n</cross-session-message>`;
 }
+
+/**
+ * The user's words for a question Claude asked, when they close it rather than fill it in (`priority: "now"`): Claude is
+ * told the user declined to answer there, so this says which question they're for.
+ */
+export const answerTo = (questions: { question: string }[], words: string) =>
+  `${words}\n\n(This answers what you just asked: ${questions.map((q) => `"${q.question.slice(0, 300)}"`).join(" ")} It closed in the terminal to bring you this.)`;
 
 /** Claude Code's own line in the transcript for a message from this sender that it holds for the user's OK (2.1.358). */
 export const heldRecord = (r: any, sender: string) => r?.type === "system" && typeof r.content === "string"
@@ -97,7 +110,7 @@ export function peerKeyFile(pid: number, socket: string): string {
  * Posts one user message to an inbox: the optional auth line, then the message, each a JSON line. True once both were
  * written and the connection closed cleanly. Delivery is proven separately, from the session's transcript.
  */
-export function post(socketPath: string, token: string | null, sessionId: string, uuid: string, content: string, timeoutMs = 5000): Promise<boolean> {
+export function post(socketPath: string, token: string | null, sessionId: string, uuid: string, content: string, now = false, timeoutMs = 5000): Promise<boolean> {
   return new Promise((resolve) => {
     let done = false;
     const finish = (ok: boolean) => { if (!done) { done = true; clearTimeout(timer); socket.destroy(); resolve(ok); } };
@@ -106,7 +119,7 @@ export function post(socketPath: string, token: string | null, sessionId: string
     socket.on("error", () => finish(false));
     socket.on("connect", () => {
       const lines = (token ? JSON.stringify({ type: "auth", token }) + "\n" : "")
-        + JSON.stringify({ type: "user", session_id: sessionId, uuid, message: { role: "user", content } }) + "\n";
+        + JSON.stringify({ type: "user", session_id: sessionId, uuid, message: { role: "user", content }, ...(now ? { priority: "now" } : {}) }) + "\n";
       socket.end(lines, () => finish(true));
     });
     socket.on("data", () => { /* The inbox answers nothing for a user message; anything else is ignored. */ });

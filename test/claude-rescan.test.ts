@@ -251,10 +251,12 @@ test("all that a row, its notice and a report are made from is looked at for cha
     const code = (ClaudeAdapter.prototype as any)[method].toString().replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
     return [...new Set([...code.matchAll(/this\.((?:opts|store|gates|asks)\.\w+|\w+)/g)].map((m: any) => m[1]))].sort();
   };
-  assert.deepEqual(Object.fromEntries(["rowOf", "announce", "report", "tooOld", "cutoff", "leftOut", "ruledOut"].map((m) => [m, reads(m)])), {
+  assert.deepEqual(Object.fromEntries(["rowOf", "announce", "askingIn", "report", "tooOld", "cutoff", "leftOut", "ruledOut"].map((m) => [m, reads(m)])), {
     rowOf: ["asks.has", "gates.get", "now", "opts.policy", "store.overlay", "store.run", "store.startedByDriver"],
-    announce: ["asks.has", "keys", "listeners", "questions", "watchHeld"],
-    report: ["asks.get", "fresh", "gates.get", "leftOut", "row"],
+    announce: ["askingIn", "asks.has", "keys", "listeners", "questions", "watchHeld"],
+    // Of the row's own transcript and holders, compared as rowOf's are, and the policy, asked again each time.
+    askingIn: ["opts"],
+    report: ["askingIn", "asks.get", "fresh", "gates.get", "leftOut", "row"],
     tooOld: ["store.runs"], cutoff: ["now", "opts.days"], leftOut: ["opts.policy", "store.startedByDriver"], ruledOut: ["leftOut"],
   });
 });
