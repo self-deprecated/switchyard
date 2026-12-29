@@ -124,7 +124,7 @@ This lets Codex take messages and leaves Claude Code read-only:
 | Message an open, idle session | ✓ | ✓ | ✓ | ✓ | ◐ | ◐ | ◐ | ◐ | ✗ | ✗ |
 | Message it while it's working | ◐ | ✓ | ✓ | ✓ | ◐ | ◐ | ◐ | ✗ | ✗ | ✗ |
 | Continue a closed session | ◐ | ✓ | ✓ | ◐ | ✓ | ✓ | ◐ | ◐ | ✓ | ✓ |
-| Answer its question | ✓ | ✓ | ◐ | ✓ | ◐ | ◐ | ◐ | ✗ | ✗ | ✗ |
+| Answer its question | ✓ | ✓ | ✓ | ✓ | ◐ | ◐ | ◐ | ✗ | ✗ | ✗ |
 | **Control** | | | | | | | | | | |
 | Stop a run | ✓ | ✓ | ◐ | ✓ | ◐ | ◐ | ◐ | ◐ | ◐ | ◐ |
 | Start new work | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ◐ | ◐ | ✓ | ✓ |
@@ -141,8 +141,8 @@ The limits (◐):
 
 - **T3 Code:** a message to a working thread queues until its run ends. T3 Code has to be running. Only commands in its
   Claude threads can be held.
-- **Claude Code:** answering questions and holding commands need Switchyard's hook and a host that's running. A session open
-  in a terminal can't be stopped.
+- **Claude Code:** approving a plan and holding commands need Switchyard's hook and a host that's running, as does answering
+  a question before Claude Code 2.1.332. A session open in a terminal can't be stopped.
 - **VS Code:** it has to be open.
 - **OpenCode:** an open session needs the extension, or a terminal started with `--port`.
 - **Copilot CLI:** an open session needs the extension.
