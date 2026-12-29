@@ -45,9 +45,9 @@ so you never have two copies listening.
 - **Pi:** a session you opened needs the extension. A closed one is continued with nothing installed, unless a Pi without
   the extension is running, as that could have it open. Runs Switchyard started can be messaged and stopped either way.
 - **Cursor and Grok Build:** Cursor became Grok Build in November 2026, and both are `cursor` here.
-  - **Grok Build:** everything works, with nothing to install. What a message starts can only do what `maxRuntimeMode`
-    allows. By default that's reading and asking.
-    On Windows, a message to a session that's in one long step is refused after 30 seconds, with nothing sent.
+  - **Grok Build:** everything the chart has a ✓ or ◐ for works in full, with nothing to install. What a message starts can
+    only do what `maxRuntimeMode` allows: by default, read and ask. On Windows, a message to a session that's in one long
+    step is refused after 30 seconds, with nothing sent.
   - **Cursor's own terminal program:** an open chat needs the extension to take messages. One sent while it's working goes in
     as its turn ends, or is refused if that takes over 30 seconds. Its questions can be seen, but have to be answered there.
     Only runs Switchyard started can be stopped.
