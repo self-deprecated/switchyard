@@ -11,10 +11,10 @@ import { pathToFileURL } from "node:url";
 import { randomUUID } from "node:crypto";
 import { request, type AgentName, type Result } from "../src/request.ts";
 import { procStart } from "../src/claude/registry.ts";
-import { Store } from "../src/claude/store.ts";
 import { bucketOf, transcriptPaths } from "../src/cursor/paths.ts";
 import { FakeCodex } from "./fixtures/codex/fake-daemon.ts";
 import { FakeDb } from "./fixtures/opencode/db.ts";
+import { V2 } from "./fixtures/opencode/v2.ts";
 import { removeDir, WINDOWS } from "./fixtures/platform.ts";
 
 const UNAVAILABLE: Result = { ok: false, code: "unavailable" };
@@ -31,7 +31,7 @@ function home(t: TestContext, agent: AgentName) {
   mkdirSync(join(root, "bin"));
   const env: Record<string, string | undefined> = { HOME: root, USERPROFILE: root, PATH: process.platform === "darwin" ? "/usr/bin:/bin" : join(root, "bin"), CLAUDE_CONFIG_DIR: join(root, "claude"), CODEX_HOME: join(root, "codex"),
     COPILOT_HOME: join(root, "copilot"), GEMINI_CLI_HOME: root, PI_CODING_AGENT_DIR: join(root, "pi"), PI_CODING_AGENT_SESSION_DIR: undefined, CURSOR_CONFIG_DIR: join(root, "cursor"),
-    CURSOR_DATA_DIR: join(root, "cursor"), OPENCODE_DB: join(root, "opencode.db"), TENANDTWO_OPENCODE_DIR: join(root, "live"), XDG_CONFIG_HOME: join(root, "config") };
+    CURSOR_DATA_DIR: join(root, "cursor"), OPENCODE_DB: join(root, "opencode.db"), TENANDTWO_OPENCODE_DIR: join(root, "live"), XDG_CONFIG_HOME: join(root, "config"), XDG_STATE_HOME: join(root, "xdg-state") };
   const prior = Object.fromEntries(Object.keys(env).map((k) => [k, process.env[k]]));
   const set = (to: Record<string, string | undefined>) => { for (const [k, v] of Object.entries(to)) if (v === undefined) delete process.env[k]; else process.env[k] = v; };
   set(env);
@@ -225,26 +225,18 @@ test("OpenCode: only the session's own messages are queried; a subagent's, archi
   assert.deepEqual([...queried], [one]);
 });
 
-test("OpenCode 2: one of 10 & 2's own sessions is found among them; one it didn't start is unavailable", async (t) => {
-  const h = home(t, "opencode"), db = new DatabaseSync(join(h.root, "opencode.db")), now = Date.now();
-  db.exec(`CREATE TABLE project(id, worktree, vcs);
-    CREATE TABLE session_v2(id,project_id,directory,title,agent,time_created,time_updated,version,parent_id,time_archived);
-    CREATE TABLE session_message(id,session_id,type,seq,time_created,time_updated,data);
-    CREATE TABLE session_part(session_id,message_id,ordinal,type,time_updated,data)`);
-  const store = new Store(join(h.root, "state", "sessions", "opencode", "opencode.db"));
-  for (const id of ["one", "two", "theirs"]) {
-    db.prepare("INSERT INTO session_v2 VALUES (?,'p',?,'','build',?,?,'2.6.4',NULL,NULL)").run(id, h.project, now, now);
-    db.prepare("INSERT INTO session_message VALUES (?,?,'user',1,?,?,?)").run(`${id}-u`, id, now, now, JSON.stringify({ text: "Go" }));
-    db.prepare("INSERT INTO session_message VALUES (?,?,'assistant',2,?,?,?)").run(`${id}-a`, id, now, now, JSON.stringify({ time: { completed: now }, finish: "stop" }));
-    db.prepare("INSERT INTO session_part VALUES (?,?,0,'text',?,?)").run(id, `${id}-a`, now, JSON.stringify({ text: `${id}.` }));
-    if (id !== "theirs") store.markStarted(id);
-  }
-  db.close(); store.close();
+test("OpenCode 2: only the session's own rows are read; a subagent's, an archived one's and none's are unavailable", async (t) => {
+  const h = home(t, "opencode"), v1 = new FakeDb(join(h.root, "opencode.db")), db = new V2(v1.db);
+  const said = (text: string, o = {}) => { const id = db.session(h.project, o); db.user(id, "Go"); db.assistant(id, { text }); return id; };
+  const one = said("one."), two = said("two."), sub = said("sub.", { parentId: one }), archived = said("archived.");
+  v1.db.prepare("UPDATE session_v2 SET time_archived = 1 WHERE id = ?").run(archived);
+  v1.close();
   const queried = histories(t);
-  assert.deepEqual(await h.read("one"), says("one."));
-  assert.deepEqual([...queried], ["one"]);
-  assert.deepEqual(await h.read("two"), says("two."));
-  assert.deepEqual(await h.read("theirs"), UNAVAILABLE);
+  assert.deepEqual(await h.read(one), says("one."));
+  assert.deepEqual([...queried], [one]);
+  assert.deepEqual(await h.read(two), says("two."));
+  for (const id of [sub, archived, "ses_none"]) assert.deepEqual(await h.read(id), UNAVAILABLE);
+  assert.deepEqual([...queried], [one, two]);
 });
 
 // FakeCodex exposes a Unix socket. On Windows the adapter needs an installed Codex proxy.

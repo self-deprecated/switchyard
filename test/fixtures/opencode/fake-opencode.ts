@@ -13,6 +13,7 @@ import { fakeOpenCode } from "./server.ts";
 
 const args = process.argv.slice(2);
 if (args[0] === "--version") { console.log("1.19.5"); process.exit(0); }
+if (args.join(" ") === "models --verbose") { console.log('mock/mock-model\n{\n  "name": "Mock Model"\n}\nmock/gone\n{\n  "name": "Gone"\n}'); process.exit(0); }
 if (args[0] !== "serve") { console.error("fake opencode: only serve"); process.exit(2); }
 const port = Number(args[args.indexOf("--port") + 1]);
 const configPath = process.env.FAKE_OPENCODE!;

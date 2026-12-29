@@ -44,7 +44,7 @@ const freePort = () => new Promise<number>((done) => {
   const s = createServer(); s.listen(0, "127.0.0.1", () => { const { port } = s.address() as { port: number }; s.close(() => done(port)); });
 });
 
-function harness(t: TestContext, o: { v2?: boolean; policy?: Partial<Policy>; acceptanceTimeoutMs?: number; agentTimeoutMs?: number; defaultCache?: boolean; now?: () => number } = {}) {
+function harness(t: TestContext, o: { readModels?: boolean; policy?: Partial<Policy>; acceptanceTimeoutMs?: number; agentTimeoutMs?: number; defaultCache?: boolean; now?: () => number } = {}) {
   const root = mkdtempSync(join(tmpdir(), "driver-opencode-test-"));
   const data = join(root, "data"), live = join(root, "live"), state = join(root, "state"), cwd = join(root, "lap-timer");
   for (const d of [data, live, state, join(cwd, ".git")]) mkdirSync(d, { recursive: true });
@@ -57,8 +57,8 @@ function harness(t: TestContext, o: { v2?: boolean; policy?: Partial<Policy>; ac
   const serveConfig = join(root, "fake-serve.json"), serveLog = join(root, "fake-serve.log");
   writeFileSync(serveConfig, JSON.stringify({ db: db.path, log: serveLog })); writeFileSync(serveLog, "");
   const old = process.env.FAKE_OPENCODE; process.env.FAKE_OPENCODE = serveConfig;
-  const options = { policy, dataDir: data, configDir: join(root, "config"), liveDir: live, opencodeCommand: nodeCommand(o.v2 ? resolve(import.meta.dirname, "fixtures/opencode/fake-v2.ts") : FAKE_OPENCODE), db: join(root, "driver.db"), stateDir: state,
-    log: (m: string) => logs.push(m), readCacheMs: o.defaultCache ? undefined : 0, scanProcesses: false, acceptanceTimeoutMs: o.acceptanceTimeoutMs ?? 1500, agentTimeoutMs: o.agentTimeoutMs, now: o.now };
+  const options = { policy, dataDir: data, configDir: join(root, "config"), liveDir: live, opencodeCommand: nodeCommand(FAKE_OPENCODE), db: join(root, "driver.db"), stateDir: state,
+    log: (m: string) => logs.push(m), serviceFile: join(root, "service.json"), readModels: o.readModels ?? false, readCacheMs: o.defaultCache ? undefined : 0, scanProcesses: false, acceptanceTimeoutMs: o.acceptanceTimeoutMs ?? 1500, agentTimeoutMs: o.agentTimeoutMs, now: o.now };
   const adapter = new OpenCodeAdapter(options);
   const fakes: { close: () => Promise<void> }[] = [];
   /**
@@ -418,10 +418,24 @@ test("new work starts in 10 & 2's own server, or in a terminal open in that proj
   const there = fake.writes().find((w) => w.path === "/session")!;
   assert.equal(there.body.agent, "plan"); assert.equal(there.body.title, undefined, "no title: OpenCode names it");
   assert.equal(fake.writes().find((w) => w.path.endsWith("/prompt_async"))!.body.agent, "plan");
-  // Refused in words: more than the ceiling, and a model (it lists none to 10 & 2 yet).
+  // Refused in words: more than the ceiling, and a model it didn't list.
   assert.equal(await h.adapter.check({ kind: "start_work", placeId: place, message: "x", profile: { ...profile, runtimeMode: "full-access" } }), "The Normal profile (full-access) asks for more access than this machine allows (permission ceiling: auto). Raise `maxRuntimeMode` in this computer's policy file to allow it.");
   assert.deepEqual(h.adapter.places()[0]!.models, []);
-  assert.equal(await h.adapter.check({ kind: "start_work", placeId: place, message: "x", profile, model: "anthropic/claude-opus-5-5" }), "OpenCode can't start on a chosen model through 10 & 2 yet.");
+  assert.equal(await h.adapter.check({ kind: "start_work", placeId: place, message: "x", profile, model: "anthropic/claude-opus-5-5" }), "OpenCode doesn't offer that model here now. Nothing was started.");
+});
+
+test("new work starts on a chosen model, if the project offers it too", async (t) => {
+  const h = harness(t, { readModels: true });
+  h.db.finished(h.cwd);
+  await h.adapter.start(); await until(() => !!h.adapter.places()[0]?.models?.length);
+  const { id: placeId, models } = h.adapter.places()[0]!;
+  assert.deepEqual(models, [{ id: "mock/mock-model", name: "Mock Model", provider: "mock" }, { id: "mock/gone", name: "Gone", provider: "mock" }]);
+  const start = (model: string) => h.adapter.execute({ kind: "start_work", placeId, message: "Add a dark mode", model, profile: { name: "Normal", workspace: "root", runtimeMode: "auto", interactionMode: "default" } }, model.replace("/", "-"));
+  assert.equal((await start("mock/mock-model")).ok, true);
+  const sent = () => h.serve.log().filter((l) => l.method === "POST");
+  assert.deepEqual(sent().at(-1).body.model, { providerID: "mock", modelID: "mock-model" });
+  const before = sent().length;
+  assert.match((await start("mock/gone") as { error: string }).error, /doesn't offer that model/); assert.equal(sent().length, before);
 });
 
 test("10 & 2's own server, answering nothing as it starts (its first look installs what plugins need), is waited for and never replaced; still starting, new work is refused in words", { timeout: 60_000 }, async (t) => {
@@ -1291,43 +1305,6 @@ test("reads share a listing of processes for 10 s; a check before a send takes i
   assert.match((await adapter.check(follow(id, "x"))) ?? "", /can't reach/); assert.equal(count(), 4);
   terminal.kill("SIGKILL"); await new Promise((r) => terminal.once("exit", r));
   await adapter.list(); assert.deepEqual(adapter.refusals(), {}); assert.equal(count(), 4);
-});
-
-test("OpenCode 2 starts and interrupts Driver's own turn, leaving other sessions alone", async (t) => {
-  const h = harness(t, { v2: true, policy: { maxRuntimeMode: "full-access" } });
-  h.db.project(h.cwd);
-  h.db.db.exec(`
-    DROP TABLE part; DROP TABLE message; DROP TABLE session;
-    CREATE TABLE session_v2(id,project_id,directory,title,agent,time_created,time_updated,version,parent_id,time_archived);
-    CREATE TABLE session_message(id,session_id,type,seq,time_created,time_updated,data);
-    CREATE TABLE session_part(session_id,message_id,ordinal,type,time_updated,data);`);
-  h.db.db.prepare("INSERT INTO session_v2 VALUES ('ses_other','p',?,'other','build',?,?,'2.6.4',NULL,NULL)").run(h.cwd, Date.now(), Date.now());
-  await h.adapter.start();
-  assert.deepEqual(await h.adapter.list(), []);
-  const placeId = h.adapter.places()[0]!.id;
-  const profile: LaunchProfile = { name: "Build", workspace: "root", runtimeMode: "full-access", interactionMode: "default" };
-  const action: Action = { kind: "start_work", placeId, profile, title: "Laps", message: "Add a lap counter" };
-  assert.match(await h.adapter.check({ ...action, profile: { ...profile, runtimeMode: "auto" } }) ?? "", /can't enforce/);
-  assert.deepEqual(await h.adapter.execute(action, "start"), { ok: true, itemId: "ses_test" });
-  assert.deepEqual((await h.adapter.list()).map((w) => [w.title, w.status]), [["Laps", "running"]]);
-  assert.equal((await h.adapter.report("ses_test")).progress, "partial");
-  const stop: Action = { kind: "stop", itemId: "ses_test" };
-  assert.deepEqual(await h.adapter.execute(stop, "stop"), { ok: true });
-  assert.deepEqual(await h.adapter.execute(stop, "stop"), { ok: true });
-  assert.match(await h.adapter.check(stop) ?? "", /isn't running/);
-  assert.equal((await h.adapter.list())[0]?.status, "cancelled");
-  assert.deepEqual(await h.adapter.replies("ses_test"), []);
-  assert.equal(h.serve.log().filter((l) => l.path.endsWith("/interrupt")).length, 1);
-  h.policy.maxRuntimeMode = "auto";
-  assert.match(await h.adapter.check(follow("ses_test", "again")) ?? "", /more than/);
-  // Three more turns, as OpenCode 2 keeps them.
-  const said = h.db.db.prepare("INSERT INTO session_message VALUES (?,'ses_test',?,?,?,?,?)"), part = h.db.db.prepare("INSERT INTO session_part VALUES ('ses_test',?,0,'text',?,?)"), now = Date.now();
-  for (const n of [1, 2, 3]) {
-    const at = now + n * 1234;
-    said.run(`msg_u${n}`, "user", 1000 + n * 2, at, at, JSON.stringify({ text: `Ask ${n}` }));
-    said.run(`msg_a${n}`, "assistant", 1001 + n * 2, at, at + 100, JSON.stringify({ finish: "stop", time: { completed: at + 100 } })); part.run(`msg_a${n}`, at + 100, JSON.stringify({ text: `Reply ${n}` }));
-  }
-  await countsEarlier(h.adapter, "ses_test", 2);
 });
 
 test("receipts: only the turn's own parts are looked at, and only a check's output is taken", (t) => {

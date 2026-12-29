@@ -64,3 +64,48 @@ export function serveCeiling(ceiling: RuntimeMode): string | null {
   if (ceiling === "full-access") return null;
   return JSON.stringify(Object.fromEntries(ASKS[ceiling].map((p) => [p, "ask"])));
 }
+
+// --- OpenCode 2 -------------------------------------------------------------------------------------------------------
+// The same rules by other names ({action, resource, effect}; `bash` is `shell`), decided the same way: the last that
+// matches in the agent's followed by the session's own. Two things differ (2.6.7). Its agents may do everything unless
+// the user's settings say otherwise, files outside the project included. And what the user chose to always allow in a
+// project is kept (`saved`) and settles what the rules would ask.
+
+/** 2.x's rules as this file's, or null when they aren't rules. */
+export function rulesOf(v: unknown): Rule[] | null {
+  if (!Array.isArray(v)) return null;
+  const rules = v.map((r) => ({ permission: r?.action, pattern: r?.resource, action: r?.effect }));
+  return isRules(rules) ? rules : null;
+}
+export const toV2 = (rules: readonly Rule[]) => rules.map((r) => ({ action: r.permission, resource: r.pattern, effect: r.action }));
+
+/** What reaches past the session and its folder: other files, OpenCode's own API, other sessions (whose rules may allow more), other machines. */
+const BEYOND = ["external_directory", "opencode_api", "opencode_session_create", "opencode_session_prompt", "machine_forward"];
+const COMMANDS = ["shell", "execute"];
+const ASKS_V2: Record<Exclude<RuntimeMode, "full-access">, string[]> = {
+  "approval-required": ["edit", ...COMMANDS, "subagent", "webfetch", "websearch", ...BEYOND],
+  "auto-accept-edits": [...COMMANDS, "subagent", "webfetch", "websearch", ...BEYOND],
+  auto: BEYOND,
+};
+const probes = (permission: string, platform: NodeJS.Platform) => permission !== "external_directory" ? ["10and2-probe --any command"]
+  : ["/10and2-probe/outside/file", ...platform === "win32" ? [`${process.env.SystemDrive || "C:"}/10and2-probe/outside/file`] : []];
+
+/** As `reach`, for 2.x: `saved` is what the user always allows in the project. */
+export function reachV2(rules: readonly Rule[], saved: readonly Rule[] = [], platform: NodeJS.Platform = process.platform): RuntimeMode {
+  const allowed = (permission: string) => probes(permission, platform).some((p) => {
+    const said = evaluate(rules, permission, p, platform);
+    return said === "allow" || (said === "ask" && evaluate(saved, permission, p, platform) === "allow");
+  });
+  return BEYOND.some(allowed) ? "full-access" : COMMANDS.some(allowed) ? "auto" : allowed("edit") ? "auto-accept-edits" : "approval-required";
+}
+
+/**
+ * The rules that, added after a session's others, hold it to a mode: each thing the mode leaves to the user is asked if
+ * it's allowed now, and what was denied of it stays so. They never allow anything. A session's subagents get its rules too.
+ */
+export function holdV2(rules: readonly Rule[], mode: RuntimeMode, platform: NodeJS.Platform = process.platform): Rule[] {
+  if (mode === "full-access") return [];
+  return ASKS_V2[mode].filter((permission) => probes(permission, platform).some((p) => evaluate(rules, permission, p, platform) === "allow"))
+    .flatMap((permission): Rule[] => [{ permission, pattern: "*", action: "ask" },
+      ...rules.filter((r) => r.action === "deny" && r.pattern !== "*" && wildcard(permission, r.permission, platform)).map((r) => ({ ...r, permission }))]);
+}

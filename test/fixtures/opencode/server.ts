@@ -57,6 +57,7 @@ export function fakeOpenCode(dbPath: string, state: Partial<State> = {}) {
     if (m(/^GET \/question$/)) return send(200, s.questions);
     if (m(/^GET \/permission$/)) return send(200, s.permissions);
     if (m(/^GET \/agent$/)) return send(200, s.agents);
+    if (m(/^GET \/config\/providers$/)) return send(200, { providers: [{ id: "mock", name: "Mock", models: { "mock-model": { id: "mock-model", name: "Mock Model" } } }], default: {} });
     if ((r = m(/^POST \/question\/([^/]+)\/reply$/))) {
       const i = s.questions.findIndex((q) => q.id === r![1]);
       if (i < 0) return send(404, { error: "not found" });

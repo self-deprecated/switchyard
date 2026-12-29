@@ -1,7 +1,7 @@
 // Reaching a running OpenCode: the processes 10 & 2's plugin announces (a unix socket each, or on Windows 127.0.0.1
 // with a token), terminal UIs started with --port, and Driver's own `opencode serve`. Busy state, questions and
 // permission requests live only in the memory of the process running a session, so they're asked of it over its HTTP
-// API. In 2.x Driver asks its own server at /api/session/active.
+// API. In 2.x that's its background service (service.ts), asked at /api/session/active.
 import { request as httpRequest } from "node:http";
 import type { IncomingMessage } from "node:http";
 import { existsSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
@@ -14,8 +14,8 @@ export const defaultLiveDir = (env: NodeJS.ProcessEnv = process.env) => env.TENA
 
 export type Kind = "tui" | "serve" | "run" | "other";
 export type Endpoint = {
-  /** plugin: announced by 10 & 2's plugin; port: a TUI started with --port; serve: Driver's own. */
-  via: "plugin" | "port" | "serve";
+  /** plugin: announced by 10 & 2's plugin; port: a TUI started with --port; serve: Driver's own; service: 2.x's background service. */
+  via: "plugin" | "port" | "serve" | "service";
   kind: Kind; pid: number; socket?: string; url?: string; auth?: string;
   /** The folder this process serves (the plugin's instance, a TUI's working folder), or null for Driver's serve. */
   directory: string | null;
@@ -116,7 +116,7 @@ export function parseProc(pid: number, args: string, cwd: string | null): Proc |
   const words = args.trim().split(/\s+/);
   let i = 0;
   if (/(^|[\\/])(node|bun)(\.exe)?$/i.test(words[0] ?? "")) i = 1;
-  if (!/(^|[\\/])opencode(\.exe)?$/i.test(words[i] ?? "")) return null;
+  if (!/(^|[\\/])opencode2?(\.exe)?$/i.test(words[i] ?? "")) return null;
   const rest = words.slice(i + 1);
   let positional: string | null = null;
   for (let j = 0; j < rest.length; j++) {

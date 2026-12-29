@@ -1,5 +1,6 @@
-// Reading OpenCode's own SQLite database (opencode.db, 1.19.5's layout), read-only, while OpenCode writes it: sessions,
-// their messages and the parts that carry text, and what a session's latest turn says about itself.
+// Reading OpenCode's own SQLite database (opencode.db), read-only, while OpenCode writes it: sessions, their messages and
+// the parts that carry text, and what a session's latest turn says about itself. What both major versions share is here,
+// by the names each gives its tables (`Layout`), with 1.19.5's messages; 2.x's are in v2.ts.
 import { DatabaseSync } from "node:sqlite";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
@@ -19,6 +20,8 @@ export type SessionRow = {
   createdAt: number; updatedAt: number; version: string;
   /** Changes whenever anything in the session does: its newest message or part. */
   signature: string;
+  /** 2.x: a turn some OpenCode process started and hasn't ended (v2.ts). */
+  claimed?: boolean;
 };
 export type Msg = {
   id: string; role: "user" | "assistant"; parentId: string | null; created: number; completed: number | null;
@@ -65,8 +68,13 @@ export const isRunSession = (s: Pick<SessionRow, "permission">) => JSON.stringif
 export const fromStorage = (p: string, platform: NodeJS.Platform = process.platform) =>
   platform === "win32" && /^([A-Za-z]:\/|\/\/)/.test(p) ? p.replaceAll("/", "\\") : p;
 
+/** The tables sessions are in. 2.x keeps 1.x's beside its own, no longer written, once it has copied them (v2.ts `usesV2`). */
+export type Layout = { session: "session" | "session_v2"; message: "message" | "session_message"; part: "part" | "session_part"; /** A part's id. */ partId: string };
+export const V1: Layout = { session: "session", message: "message", part: "part", partId: "id" };
+export const V2: Layout = { session: "session_v2", message: "session_message", part: "session_part", partId: "message_id || ':' || ordinal" };
+
 export const iso = (ms: number | null | undefined) => typeof ms === "number" && Number.isFinite(ms) ? new Date(ms).toISOString() : null;
-const json = (s: unknown) => { try { return typeof s === "string" ? JSON.parse(s) : null; } catch { return null; } };
+export const json = (s: unknown) => { try { return typeof s === "string" ? JSON.parse(s) : null; } catch { return null; } };
 
 /** Opens the database for one read and closes it again; a locked or missing database is an error the caller keeps its last read through. */
 export function withDb<T>(path: string, read: (db: DatabaseSync) => T): T {
@@ -91,17 +99,16 @@ export function sessions(db: DatabaseSync, since: number, also: string[] = [], o
 
 /** The newest row put in each table, to tell the ones put in after it. Null when its rows have no numbers. */
 export type Last = Record<"message" | "part", { row: number; id: string } | null>;
-export function lastRows(db: DatabaseSync): Last | null {
-  const last = (table: string) => (db.prepare(`SELECT rowid AS row, id FROM ${table} ORDER BY rowid DESC LIMIT 1`).get() as { row: number; id: string } | undefined) ?? null;
-  try { return { message: last("message"), part: last("part") }; } catch { return null; }
+export function lastRows(db: DatabaseSync, l: Layout = V1): Last | null {
+  const last = (table: string, id: string) => (db.prepare(`SELECT rowid AS row, ${id} AS id FROM ${table} ORDER BY rowid DESC LIMIT 1`).get() as { row: number; id: string } | undefined) ?? null;
+  try { return { message: last(l.message, "id"), part: last(l.part, l.partId) }; } catch { return null; }
 }
 /** The sessions given messages or parts after `last`; null when that can't be told (it's gone, or another database is there now). */
-export function writtenAfter(db: DatabaseSync, last: Last): string[] | null {
+export function writtenAfter(db: DatabaseSync, last: Last, l: Layout = V1): string[] | null {
   const ids = new Set<string>();
-  for (const table of ["message", "part"] as const) {
-    const l = last[table];
-    if (!l || (db.prepare(`SELECT id FROM ${table} WHERE rowid = ?`).get(l.row) as { id: string } | undefined)?.id !== l.id) return null;
-    for (const r of db.prepare(`SELECT session_id AS id FROM ${table} WHERE rowid > ?`).all(l.row) as { id: string }[]) ids.add(r.id);
+  for (const [table, id, row] of [[l.message, "id", last.message], [l.part, l.partId, last.part]] as const) {
+    if (!row || (db.prepare(`SELECT ${id} AS id FROM ${table} WHERE rowid = ?`).get(row.row) as { id: string } | undefined)?.id !== row.id) return null;
+    for (const r of db.prepare(`SELECT session_id AS id FROM ${table} WHERE rowid > ?`).all(row.row) as { id: string }[]) ids.add(r.id);
   }
   return [...ids];
 }
@@ -110,13 +117,13 @@ export function writtenAfter(db: DatabaseSync, last: Last): string[] | null {
  * For each child session id in `ids` (one with a `parent_id`), its top-level ancestor session id and its own title.
  * Walks `parent_id` upward so nested subagents map back to the root session the user sees.
  */
-export function childAncestors(db: DatabaseSync, ids: string[]): Map<string, { rootId: string; title: string }> {
+export function childAncestors(db: DatabaseSync, ids: string[], { session }: Layout = V1): Map<string, { rootId: string; title: string }> {
   const out = new Map<string, { rootId: string; title: string }>();
   if (!ids.length) return out;
   const rows = db.prepare(`WITH RECURSIVE walk(origin, title, cur, parent, depth) AS (
-      SELECT id, title, id, parent_id, 0 FROM session WHERE id IN (SELECT value FROM json_each(?)) AND parent_id IS NOT NULL
+      SELECT id, title, id, parent_id, 0 FROM ${session} WHERE id IN (SELECT value FROM json_each(?)) AND parent_id IS NOT NULL
       UNION ALL
-      SELECT w.origin, w.title, s.id, s.parent_id, w.depth + 1 FROM walk w JOIN session s ON s.id = w.parent WHERE w.depth < 32
+      SELECT w.origin, w.title, s.id, s.parent_id, w.depth + 1 FROM walk w JOIN ${session} s ON s.id = w.parent WHERE w.depth < 32
     ) SELECT origin, title, cur AS root_id FROM walk WHERE parent IS NULL`).all(JSON.stringify(ids)) as any[];
   for (const r of rows) {
     if (typeof r.origin === "string" && typeof r.root_id === "string") {
@@ -203,15 +210,19 @@ export function runSteps(db: DatabaseSync, sessionId: string, runId: string, own
     WHERE m.session_id = ? AND json_extract(m.data,'$.parentID') = ? AND json_extract(p.data,'$.type') = 'tool'
     ORDER BY p.id`).all(sessionId, runId) as any[];
   const home = (db.prepare("SELECT directory FROM session WHERE id = ?").get(sessionId) as { directory?: unknown } | undefined)?.directory;
-  const base = typeof home === "string" && home ? home : null;
   const outputOf = db.prepare("SELECT json_extract(data,'$.state.output') AS output FROM part WHERE id = ?");
+  return toolSteps(rows, "bash", home, own, (id) => outputOf.get(id) as { output: unknown } | undefined);
+}
+/** A turn's tool parts, in order, as `Step`s: `shell` is what the version calls the tool that runs commands. */
+export function toolSteps(rows: any[], shell: "bash" | "shell", home: unknown, own: OwnChecks, outputOf: (id: string) => { output: unknown } | undefined): Step[] {
+  const base = typeof home === "string" && home ? home : null;
   const steps: Step[] = [];
   for (const r of rows) {
     if (EDITS.includes(r.tool) && r.status === "completed") steps.push("edit");
-    if (r.tool !== "bash" || typeof r.command !== "string") continue;
+    if (r.tool !== shell || typeof r.command !== "string") continue;
     const ran = checksIn(r.command, own);
     if (!ran || r.status !== "completed" || typeof r.exit !== "number") continue;
-    const part = outputOf.get(r.id) as { output: unknown } | undefined;
+    const part = outputOf(r.id);
     if (!part) continue; // Deleted since the rows were read.
     const cwd = typeof r.workdir === "string" && r.workdir ? (base ? resolve(base, r.workdir) : r.workdir) : base;
     steps.push(...stepsOf(ran, r.exit === 0, typeof part.output === "string" ? part.output : "", cwd));

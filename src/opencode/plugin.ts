@@ -1,4 +1,5 @@
-// Installs 10 & 2's OpenCode plugin (extensions/opencode/10and2.js) into OpenCode's global plugin folder,
+// Installs 10 & 2's OpenCode plugin (extensions/opencode/10and2.js), for 1.x's terminals (2.x needs none, and only logs
+// that it can't load it), into OpenCode's global plugin folder,
 // ~/.config/opencode/plugins/ (or $XDG_CONFIG_HOME/opencode/plugins/), which OpenCode 1.19.5 loads into every process,
 // terminal UIs included (it loads plugin/ too; measured). Only a file that starts with the plugin's marker line is ever
 // replaced or removed, so a file of the user's own by that name stays.
