@@ -138,7 +138,8 @@ export class ClosedSource implements Source {
   private found(k: Kept): Found | null {
     const f = this.cli.find(k.sdk);
     if (!f) return null;
-    const inTree = k.project !== null && f.cwd.startsWith(`${k.project}.worktrees${sep}`);
+    // Windows writes a drive's letter either way.
+    const same = (p: string) => p.replace(/^[A-Z]:/, (d) => d.toLowerCase()), inTree = k.project !== null && same(f.cwd).startsWith(same(`${k.project}.worktrees${sep}`));
     // As VS Code itself has them once it reads the transcript: a turn is named by the message that started it.
     const replies = f.projection.replies.map((r) => ({ ...r, messageId: r.runId ? `${r.runId}:reply` : r.messageId }));
     return { ...f, id: k.id, loadAs: k.sdk, ...(inTree ? { root: k.project! } : {}), title: k.title, createdAt: k.createdAt ?? f.createdAt, projection: { ...f.projection, replies } };

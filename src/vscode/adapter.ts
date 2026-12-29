@@ -107,15 +107,18 @@ export class VSCodeAdapter implements Adapter {
     this.closedOnes = new AcpAdapter({ policy: opts.policy, source: this.source, db: opts.db, stateDir: opts.stateDir ?? join(dirname(opts.db), "vscode"), log: opts.log, now: opts.now, only: opts.only, days: opts.days,
       entryScript: opts.entryScript, acceptanceTimeoutMs: opts.acceptanceTimeoutMs, readModels: false, readCacheMs: 0 });
   }
+  /** Dropped whenever a window, its sessions or the rows change. */
+  private heldIds: Set<string> | null = null;
   /** The sessions a window has, listed or not (an archived one, say). */
   private held(): Set<string> {
+    if (this.heldIds) return this.heldIds;
     const ids = new Set<string>(this.rows.keys());
     for (const link of this.links.values()) for (const [uri, s] of link.sessions) {
       const id = idOf(uri);
       if (id) ids.add(id);
       for (const c of Array.isArray(s.chats) ? s.chats : []) { const chat = chatIdOf(c?.resource); if (chat && c.resource !== this.chatUri(s)) ids.add(chat); }
     }
-    return ids;
+    return this.heldIds = ids;
   }
   /** Whether a session is read and sent to without a window: none has it, or a turn begun while none did is still running. */
   private isClosed(id: string, held = this.held()): boolean { return !held.has(id) || !!this.store.run(id); }
@@ -175,7 +178,7 @@ export class VSCodeAdapter implements Adapter {
       this.agents(link, h.root.agents); this.config(link, h.root.config?.values, true);
       this.hosts.add(h);
       h.onEvent = (channel, method, body) => this.event(link, channel, method, body);
-      h.onClose = () => { this.hosts.delete(h); if (this.links.get(id) === link) { this.links.delete(id); this.schedule(); } };
+      h.onClose = () => { this.hosts.delete(h); if (this.links.get(id) === link) { this.links.delete(id); this.heldIds = null; this.schedule(); } };
       let cursor: string | undefined;
       for (let page = 0; page < 20; page++) {
         const r = await h.request("listSessions", { channel: ROOT, ...(cursor ? { cursor } : {}) });
@@ -184,7 +187,7 @@ export class VSCodeAdapter implements Adapter {
         if (!cursor) break;
       }
       // Only now: a window that hasn't said what it has is neither listed in part nor given work.
-      this.links.set(id, link); this.refused.delete(id);
+      this.links.set(id, link); this.heldIds = null; this.refused.delete(id);
     } catch (e) {
       host?.close();
       if (this.closed || this.refused.has(id)) return;
@@ -202,6 +205,7 @@ export class VSCodeAdapter implements Adapter {
   }
   private event(link: Link, channel: string, method: string, body: any) {
     if (channel === ROOT) {
+      this.heldIds = null;
       if (method === "root/sessionAdded" && typeof body.summary?.resource === "string") link.sessions.set(body.summary.resource, body.summary);
       else if (method === "root/sessionRemoved") link.sessions.delete(body.session);
       else if (method === "root/sessionSummaryChanged") { const s = link.sessions.get(body.session); if (s) link.sessions.set(body.session, { ...s, ...body.changes }); }
@@ -285,7 +289,7 @@ export class VSCodeAdapter implements Adapter {
     // A new check: what `sessions` saw may have changed while the chats were read.
     const next = new Map<string, Row>(), check = viewCheck(this.opts.policy);
     sessions.forEach((s, i) => { const chat = chats[i]!, row = chat === "late" ? null : this.row(s, chat, check); if (row) next.set(s.id, row); });
-    this.rows = next;
+    this.rows = next; this.heldIds = null;
     this.roots.clear();
     for (const root of [...[...next.values()].map((r) => gitRoot(r.session.root, check)), ...registeredPlaces(this.opts.policy)]) if (root && check(this.opts.policy, root)) this.roots.set(hash(root).slice(0, 12), root);
     const changed: string[] = []; let urgent = false;
@@ -460,9 +464,12 @@ export class VSCodeAdapter implements Adapter {
       // take the words as leave for what it does next.
       return this.receipt(await link.host.dispatch(uri, { type: "chat/inputCompleted", requestId: p.asked.id, response: "accept", answers: { [q.id]: { state: "submitted", value } } }));
     }
-    // VS Code takes words for a model it no longer has (one of the user's own, say) and then fails the turn.
-    const model = (p.model as any)?.id;
-    if (p.status !== "running" && model !== undefined && link.models.length && !link.models.some((m) => m.id === model)) return { ok: false, error: "VS Code no longer has the model that session uses. Pick another one there." };
+    // Signed out, it takes the words too, and the turn fails (measured on 1.151.1).
+    if (p.status !== "running" && !link.models.length) return { ok: false, error: "Copilot isn't signed in in VS Code on that computer. Sign in there first." };
+    // VS Code takes words for a model of the user's own that it no longer has, and then fails the turn. Any other it isn't
+    // offering may be one it knows by another name now.
+    const model = String((p.model as any)?.id ?? "");
+    if (p.status !== "running" && model.startsWith("modelsource~") && !link.models.some((m) => m.id === model)) return { ok: false, error: "VS Code no longer has the model that session uses. Pick another one there." };
     if (p.status === "running") return this.receipt(await link.host.dispatch(uri, { type: "chat/pendingMessageSet", kind: "steering", id: randomUUID(), message }));
     return this.receipt(await link.host.dispatch(uri, { type: "chat/turnStarted", turnId: randomUUID(), startedAt: new Date(this.now()).toISOString(), message }));
   }
