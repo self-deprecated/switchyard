@@ -2,6 +2,7 @@
 // (fixtures/cursor/cursor.mjs) for its runs. No real Cursor, no model, no network.
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, statSync, truncateSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -12,7 +13,7 @@ import { CursorAdapter, modeFlags, shortTitle } from "../src/cursor/adapter.ts";
 import { asked, CursorChat, sentAt } from "../src/cursor/chat.ts";
 import { bucketOf, slugOf, transcriptPaths } from "../src/cursor/paths.ts";
 import { isCursor, openChats } from "../src/cursor/open.ts";
-import { chatSettings, parseModels, runArgs } from "../src/cursor/cli.ts";
+import { chatSettings, parseModels, refusingPlugin, runArgs } from "../src/cursor/cli.ts";
 import type { Policy, RuntimeMode } from "../src/policy.ts";
 import type { Action, LaunchProfile } from "../src/contract.ts";
 import { nodeCommand, removeDir, SLOW, WINDOWS } from "./fixtures/platform.ts";
@@ -32,7 +33,7 @@ function harness(t: TestContext, o: { ceiling?: RuntimeMode; open?: Set<string>;
     maxRuntimeMode: o.ceiling ?? "full-access", claude: false, t3: false, codex: false, opencode: false, pi: false, cursor: true, steer: true, answer: true, limits: {}, worktreeBase: "HEAD" };
   const prior = { ...process.env };
   Object.assign(process.env, { FAKE_CURSOR_LOG: log });
-  t.after(() => { for (const k of ["FAKE_CURSOR_LOG", "FAKE_CURSOR_FAIL"]) if (prior[k] === undefined) delete process.env[k]; });
+  t.after(() => { for (const k of ["FAKE_CURSOR_LOG", "FAKE_CURSOR_FAIL", "FAKE_CURSOR_GROK", "FAKE_CURSOR_VERSION"]) if (prior[k] === undefined) delete process.env[k]; });
   // Every scan asks which chats are open: how many there have been.
   let scans = 0;
   const make = () => new CursorAdapter({ policy, db: join(state, "cursor.db"), stateDir: state, log: () => {}, configDir: config, dataDir: config,
@@ -296,16 +297,48 @@ test("new work: a chat made by Cursor first, run in the project, listed by its i
   assert.match((await h.adapter.check({ ...start, model: "nope" } as Action))!, /doesn't offer that model/);
 });
 
-test("permissions: Cursor's flags for each mode, and nothing below editing without asking", async (t) => {
-  assert.deepEqual(modeFlags("full-access"), ["--force"]);
-  assert.deepEqual(modeFlags("auto"), ["--auto-review"]);
-  assert.deepEqual(modeFlags("auto-accept-edits"), []);
-  assert.equal(modeFlags("approval-required"), null);
+test("permissions: Cursor's flags for each mode, and below editing without asking a plugin that refuses", async (t) => {
+  const never = () => assert.fail("no plugin for this mode");
+  assert.deepEqual(modeFlags("full-access", never), ["--force"]);
+  assert.deepEqual(modeFlags("auto", never), ["--auto-review"]);
+  assert.deepEqual(modeFlags("auto-accept-edits", never), []);
   const h = harness(t, { ceiling: "approval-required" });
   const c = h.chat([user("Start"), assistant("Started"), ended()]);
   await h.adapter.start();
-  assert.match((await h.adapter.check({ kind: "follow_up", itemId: c.id, message: "x" }))!, /without asking/);
-  assert.match((await h.adapter.check({ kind: "start_work", placeId: h.adapter.places()[0]?.id ?? "none", message: "x", profile: { ...build, runtimeMode: "approval-required" } } as Action))!, /without asking|isn't visible/);
+  assert.deepEqual(await h.adapter.execute({ kind: "follow_up", itemId: c.id, message: "x" }, "k1"), { ok: true });
+  const started = await h.adapter.execute({ kind: "start_work", placeId: h.adapter.places()[0]!.id, message: "y", profile: { ...build, runtimeMode: "approval-required" } }, "k2");
+  assert.equal(started.ok, true);
+  const turns = h.runs().filter((r) => r.args.includes("-p"));
+  assert.equal(turns.length, 2);
+  assert.throws(() => refusingPlugin(h.root, process.execPath, { CURSOR_ENABLE_AUTHLESS: "1" }), /leave the plugin out/);
+  // Where that hasn't been seen to refuse everything, nothing runs.
+  process.env.FAKE_CURSOR_VERSION = "2026.11.19-aaaaaaa";
+  const old = await h.adapter.execute({ kind: "follow_up", itemId: c.id, message: "z" }, "k3");
+  assert.equal(old.ok, false); assert.match((old as { error: string }).error, /Update it/); assert.equal(h.runs().filter((r) => r.args.includes("-p")).length, 2);
+  for (const { args } of turns) {
+    assert.ok(!args.includes("--force") && !args.includes("--auto-review"));
+    const dir = args[args.indexOf("--plugin-dir") + 1];
+    assert.equal(JSON.parse(readFileSync(join(dir, ".cursor-plugin", "plugin.json"), "utf8")).hooks, "hooks/hooks.json");
+    const [hook] = JSON.parse(readFileSync(join(dir, "hooks", "hooks.json"), "utf8")).hooks.preToolUse;
+    assert.equal(hook.failClosed, true);
+    const says = (input: string) => JSON.parse(spawnSync(hook.command, { shell: true, input, encoding: "utf8" }).stdout);
+    // Looking is left to Cursor's own rules, never allowed here; anything else is refused, whatever it's called.
+    assert.deepEqual(says(JSON.stringify({ tool_name: "Read" })), {});
+    for (const input of ["Write", "Delete", "Shell", "Task", "MCP:x", "SomethingNew"].map((tool_name) => JSON.stringify({ tool_name })).concat("{}", "not json")) assert.equal(says(input).permission, "deny", input);
+  }
+});
+
+test("where `cursor-agent` has become Grok Build, nothing is run", async (t) => {
+  const h = harness(t), c = h.chat([user("Start"), assistant("Started"), ended()]);
+  await h.adapter.start();
+  process.env.FAKE_CURSOR_GROK = "1";
+  for (const [key, action] of Object.entries({ k1: { kind: "follow_up", itemId: c.id, message: "x" }, k2: { kind: "start_work", placeId: h.adapter.places()[0]!.id, message: "y", profile: build } } as Record<string, Action>)) {
+    const r = await h.adapter.execute(action, key);
+    assert.equal(r.ok, false); assert.match((r as { error: string }).error, /Grok Build/); assert.ok(!(r as { unknown?: boolean }).unknown);
+  }
+  assert.deepEqual(h.runs(), []);
+  delete process.env.FAKE_CURSOR_GROK;
+  assert.deepEqual(await h.adapter.execute({ kind: "follow_up", itemId: c.id, message: "x" }, "k3"), { ok: true }, "and the chat isn't left held");
 });
 
 test("a chat's own settings: how it last ran, from its store.db metadata", (t) => {
@@ -408,6 +441,7 @@ test("open chats are the ones with SQLite's WAL beside their store.db, while Cur
   assert.deepEqual([...openChats(dir, () => false)], [], "a WAL a crash left behind, with no Cursor running");
   assert.deepEqual([...openChats(join(dir, "none"), () => true)], []);
   assert.ok(isCursor("/nix/store/x-cursor-cli/share/cursor-agent/node --use-system-ca /nix/store/x/share/cursor-agent/index.js"));
+  assert.ok(!isCursor("/nix/store/x/share/cursor-agent/node /nix/store/x/share/cursor-agent/index.js worker-server"), "what it leaves running has no chat open");
   assert.ok(isCursor("/home/me/.local/bin/cursor-agent --resume x"));
   assert.ok(!isCursor("node /usr/lib/10and2/dist/10and2.js run") && !isCursor("vim cursor-agent.md"));
 });

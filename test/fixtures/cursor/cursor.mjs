@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // A stand-in for Cursor's CLI agent, writing a chat's files as the real one does (src/cursor/paths.ts), so the adapter's
 // runs can be tested without Cursor or a model:
-//   create-chat                      makes an empty chat for this folder and prints its id
+//   --version                        a dated release ($FAKE_CURSOR_VERSION), or Grok Build's with $FAKE_CURSOR_GROK=1
+//   create-chat                      makes an empty chat for this folder and prints its id, then goes on running, as 2026.12.23 does
 //   models                           prints a model list
 //   -p … --resume <id>               reads the words on stdin, records them and "ACK <words>" as a finished turn
 // Every run's arguments (and the words) are appended to $FAKE_CURSOR_LOG as JSON lines. $FAKE_CURSOR_FAIL=1 exits 1
@@ -19,11 +20,14 @@ const chatDir = (id) => join(config, "chats", createHash("md5").update(cwd).dige
 const slug = cwd.replace(/[^a-zA-Z0-9]/g, "-").replace(/-+/g, "-").replace(/^-+|-+$/g, "");
 const log = (o) => { if (process.env.FAKE_CURSOR_LOG) appendFileSync(process.env.FAKE_CURSOR_LOG, JSON.stringify(o) + "\n"); };
 
-if (args[0] === "create-chat") {
+if (args[0] === "--version") {
+  console.log(process.env.FAKE_CURSOR_GROK ? "grok 2.0.31 (6601fc1d2a9d, public 1.0.122) [unified]" : process.env.FAKE_CURSOR_VERSION ?? "2026.12.23-045d656");
+} else if (args[0] === "create-chat") {
   const id = randomUUID();
   mkdirSync(chatDir(id), { recursive: true });
   log({ args, cwd });
   console.log(id);
+  setInterval(() => {}, 1000);
 } else if (args[0] === "models") {
   log({ args });
   console.log("Available models\n\nauto - Auto\ngpt-5.5 - GPT-5.5  (current)\nclaude-opus-5-5-thinking - Opus 5.5 Thinking\n\nTip: use --model <id> to switch.");

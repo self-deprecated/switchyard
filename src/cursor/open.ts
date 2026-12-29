@@ -22,8 +22,11 @@ function lookRunning(platform: NodeJS.Platform): boolean {
   try { return execFileSync("ps", ["-x", "-o", "command="], { encoding: "utf8", timeout: 5000, maxBuffer: 16 * 1024 * 1024 }).split("\n").some(isCursor); }
   catch { return true; } // can't tell: a chat with its WAL counts as open
 }
-/** A command line that's Cursor's agent (its launcher, or the Node it runs, both under a `cursor-agent` folder or named so). */
-export const isCursor = (command: string) => /(?:^|[/\\\s])cursor-agent(?:[/\\\s]|$)/.test(command);
+/**
+ * A command line that's Cursor's agent (its launcher, or the Node it runs, both under a `cursor-agent` folder or named so).
+ * Not the `worker-server` it leaves running after it for a project's index, which has no chat open (seen on 2026.12.23).
+ */
+export const isCursor = (command: string) => /(?:^|[/\\\s])cursor-agent(?:[/\\\s]|$)/.test(command) && !/\sworker-server\s*$/.test(command);
 
 /** Whether Cursor has the chat in `dir` open, as `openChats` tells. */
 export const chatOpen = (dir: string, running: () => boolean = cursorRunning) => existsSync(join(dir, "store.db-wal")) && running();

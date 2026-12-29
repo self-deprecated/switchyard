@@ -119,9 +119,9 @@ test("a one-shot request starts no agent to list its models, and leaves no unuse
     assert.deepEqual(await h.ask(agent, { action: "read" }), { ok: true, report: { text: "Done.", progress: null, question: null } });
     assert.deepEqual(h.starts, [], `${agent} read`);
   }
-  // A send starts the one turn: Cursor's from here, Gemini's from the detached runner, in the session it's for.
+  // A send starts the one turn: Cursor's from here (once it's known to be Cursor), Gemini's from the detached runner, in the session it's for.
   assert.deepEqual(await h.ask("cursor", { action: "send", key: "k1", message: "And this" }), { ok: true });
-  assert.deepEqual(h.starts.map((s) => s.slice(0, 2)), [["cursor-agent", "-p"]]);
+  assert.deepEqual(h.starts.map((s) => s.slice(0, 2)), [["cursor-agent", "--version"], ["cursor-agent", "-p"]]);
   assert.deepEqual(await h.ask("gemini", { action: "send", key: "k1", message: "And this" }), { ok: true });
   assert.deepEqual(h.starts, []);
   assert.deepEqual(readFileSync(h.acpLog, "utf8").trim().split("\n").map((l) => JSON.parse(l).method).filter((m) => /^session\/(new|load|prompt)$/.test(m)), ["session/load", "session/prompt"]);

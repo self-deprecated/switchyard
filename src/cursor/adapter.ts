@@ -20,7 +20,7 @@ import { addWorktree, earlierThan, finished, firstAsk, folderOf, gitRoot, isTher
 import { CursorChat, PROMPT_CHARS } from "./chat.ts";
 import { bucketOf, cursorConfigDir, cursorDataDir } from "./paths.ts";
 import { chatOpen, openChats } from "./open.ts";
-import { chatSettings, createChat, listModels, runArgs } from "./cli.ts";
+import { chatSettings, createChat, cursorRelease, listModels, REFUSES, refusingPlugin, runArgs } from "./cli.ts";
 import { CursorEditor, cursorHookStatus, type EditorChat } from "./editor.ts";
 
 export type Options = {
@@ -47,7 +47,9 @@ export type Options = {
 const hash = (s: string) => createHash("sha256").update(s).digest("hex");
 const UNKNOWN: Receipt = { ok: false, unknown: true, error: "I can't tell whether Cursor received that. 10 & 2 won't send it again." };
 const OPEN = "It's open in Cursor, which 10 & 2 can't send to yet. Say it there, or close it there and ask again.";
-const NO_ASK = "Cursor runs edits without asking when 10 & 2 runs it, so this computer's settings don't allow it. Raise `maxRuntimeMode` to `auto-accept-edits` or higher in its policy file to allow it.";
+const NOT_CURSOR = "`cursor-agent` on this machine is now the Grok Build CLI, which 10 & 2 can't run yet. `cursor-agent update --channel cursor` goes back to Cursor's.";
+const NOT_STARTED = "10 & 2 couldn't start Cursor's CLI (cursor-agent) on this machine. Check that `cursor-agent` is installed and on PATH.";
+const TOO_OLD = `Before ${REFUSES}, 10 & 2 can't be sure Cursor refuses edits that need approval, as this computer's settings ask. Update it (cursor-agent update), or raise \`maxRuntimeMode\` to \`auto-accept-edits\` in its policy file.`;
 const MODELS_MS = 6 * 3600_000;
 
 /** `seen`: which read of the chat it was made from (`CursorChat.seen`). */
@@ -57,12 +59,12 @@ const UNREACHED = "10 & 2 can't reach that chat in Cursor now. Say something in 
 /** The replies and asks a chat holds, whichever way it was read. */
 const projectionOf = (r: Row) => (r.editor ?? r.chat).projection;
 
-/** Cursor's own permission settings for a run, from the most a run may have here: `--force` runs every command, `--auto-review` lets Cursor's classifier run safe ones, and its default runs edits in the folder and allowlisted commands. */
-export function modeFlags(mode: RuntimeMode): string[] | null {
+/** Cursor's own permission settings for a run, from the most a run may have here: `--force` runs every command, `--auto-review` lets Cursor's classifier run safe ones, and its default runs edits in the folder and allowlisted commands. Below that, 10 & 2's own plugin refuses whatever needs approval (`refusingPlugin`, in the folder `refuse` gives). */
+export function modeFlags(mode: RuntimeMode, refuse: () => string): string[] {
   if (mode === "full-access") return ["--force"];
   if (mode === "auto") return ["--auto-review"];
   if (mode === "auto-accept-edits") return [];
-  return null;
+  return ["--plugin-dir", refuse()];
 }
 
 export class CursorAdapter implements Adapter {
@@ -406,7 +408,6 @@ export class CursorAdapter implements Adapter {
       if (action.model !== undefined && !this.models.some((m) => m.id === action.model)) return "Cursor doesn't offer that model now.";
       if (action.profile.workspace === "worktree" && existsSync(join(root, ".cursor", "worktrees")) && !visible(policy, join(root, ".cursor", "worktrees"))) return "That project's worktree folder is outside 10 & 2's visible folders.";
       if (!withinCeiling(policy, action.profile, "cursor")) return ceilingRefusal(policy, action.profile, "cursor", "Cursor");
-      if (!modeFlags(action.profile.runtimeMode)) return NO_ASK;
       return null;
     }
     const row = this.rows.get(action.itemId);
@@ -428,7 +429,6 @@ export class CursorAdapter implements Adapter {
     if (row.editor) return !steers(this.opts.policy, "cursor") ? "It's open in Cursor, and this computer doesn't let 10 & 2 send to open chats." : row.item.status === "running" ? WORKING : this.editor.reachable(id) ? null : UNREACHED;
     if (this.store.run(id)) return "10 & 2 is already running that chat, or can't yet tell that its last run ended.";
     if (row.open) return OPEN;
-    if (!modeFlags(ceilingFor(this.opts.policy, "cursor"))) return NO_ASK;
     if (!isThere(row.cwd, check)) return "That chat's folder isn't on this computer anymore.";
     return null;
   }
@@ -502,6 +502,8 @@ export class CursorAdapter implements Adapter {
       catch (e) { return this.store.finish(key, { ok: false, error: (e as Error).message }); }
     }
     let id: string;
+    // Grok Build would take `create-chat` for a prompt.
+    if (await cursorRelease(this.command, this.childEnv()).catch(() => undefined) === null) return this.store.finish(key, { ok: false, error: NOT_CURSOR });
     try { id = await createChat(this.command, cwd, this.childEnv()); }
     catch { return this.store.finish(key, { ok: false, error: "Cursor's CLI (cursor-agent) couldn't be started. Install cursor-agent from https://cursor.com/cli and sign in with `cursor-agent login` on this machine." }); }
     this.store.db.prepare("INSERT OR IGNORE INTO claude_runs(sessionId) VALUES(?)").run(id);
@@ -519,9 +521,8 @@ export class CursorAdapter implements Adapter {
     // settings can't be read (none yet, or a Cursor release that keeps them differently) runs as Cursor's default, the
     // least any run here has: the ceiling is the most it may have, not what it's known to have had.
     const mode: RuntimeMode = starting ? action.profile.runtimeMode : lower(chatSettings(join(this.chatsDir, bucketOf(cwd), id)).runtimeMode ?? "auto-accept-edits", ceiling);
-    const flags = modeFlags(mode) ?? [];
     const before = this.chats.get(id)?.projection.asks ?? 0;
-    const args = runArgs({ id, flags, plan: starting && action.profile.interactionMode === "plan", model: starting ? action.model : undefined });
+    const args = (flags: string[]) => runArgs({ id, flags, plan: starting && action.profile.interactionMode === "plan", model: starting ? action.model : undefined });
     const token = hash(key).slice(0, 24), out = join(this.opts.stateDir, `${token}.out.log`), err = join(this.opts.stateDir, `${token}.err.log`);
     const finish = (receipt: Receipt): Receipt => {
       const saved = this.store.finish(key, receipt);
@@ -529,16 +530,22 @@ export class CursorAdapter implements Adapter {
       this.scan();
       return saved;
     };
+    const release = await cursorRelease(this.command, this.childEnv()).catch(() => undefined);
+    const no = release === undefined ? NOT_STARTED : release === null ? NOT_CURSOR : mode === "approval-required" && release < REFUSES ? TOO_OLD : null;
+    if (no) { this.store.ended(id); return finish({ ok: false, error: no }); }
+    let flags: string[];
+    try { flags = modeFlags(mode, () => refusingPlugin(this.opts.stateDir)); }
+    catch { this.store.ended(id); return finish({ ok: false, error: "10 & 2 couldn't write what refuses permissions for that run." }); }
     let outFd: number, errFd: number;
     try { outFd = openSync(out, "wx", 0o600); errFd = openSync(err, "wx", 0o600); }
     catch { this.store.ended(id); return finish({ ok: false, error: "10 & 2 couldn't create a private run log." }); }
     const [command, ...prefix] = this.command as [string, ...string[]];
     let child: ChildProcess;
     try {
-      child = spawnCommand(command, [...prefix, ...args], { cwd, detached: true, env: this.childEnv(), stdio: ["pipe", outFd, errFd] });
+      child = spawnCommand(command, [...prefix, ...args(flags)], { cwd, detached: true, env: this.childEnv(), stdio: ["pipe", outFd, errFd] });
     } catch {
       closeSync(outFd); closeSync(errFd); this.store.ended(id);
-      return finish({ ok: false, error: "10 & 2 couldn't start Cursor's CLI (cursor-agent) on this machine. Check that `cursor-agent` is installed and on PATH." });
+      return finish({ ok: false, error: NOT_STARTED });
     }
     closeSync(outFd); closeSync(errFd);
     const pid = child.pid;
