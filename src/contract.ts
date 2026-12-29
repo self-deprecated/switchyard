@@ -69,7 +69,7 @@ export type WorkItem = {
   createdAt?: string | null;
   /**
    * Whether the connector reads this thread's test runs (`Report.checks`, docs/launch/engine.md §11 stage 3.10): true
-   * where it does, false where its work system isn't covered (Pi). Absent from an older connector, which doesn't say:
+   * where it does, false where its work system isn't covered (Cursor). Absent from an older connector, which doesn't say:
    * never read as "no test ran" or as a pass.
    */
   testRuns?: boolean;

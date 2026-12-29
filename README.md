@@ -138,7 +138,7 @@ This lets Codex take messages and leaves Claude Code read-only:
 | List sessions, read replies | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | See its question | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ◐ | ✗ | ✓ | ✗ |
 | Tell a question from a permission | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ◐ | ✗ | ✗ | ✗ |
-| Test, build and lint results | ✓ | ✓ | ✓ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| Test, build and lint results | ✓ | ✓ | ✓ | ✗ | ✓ | ✗ | ✓ | ✗ | ✗ | ✗ |
 | When you last typed | ✓ | ✓ | ✓ | ✗ | ✓ | ✗ | ✓ | ✗ | ✗ | ✗ |
 | **Sending** | | | | | | | | | | |
 | Message an open, idle session | ✓ | ✓ | ✓ | ✓ | ◐ | ◐ | ◐ | ◐ | ✗ | ✗ |
@@ -147,8 +147,8 @@ This lets Codex take messages and leaves Claude Code read-only:
 | Answer its question | ✓ | ✓ | ✓ | ✓ | ◐ | ◐ | ◐ | ✗ | ✗ | ✗ |
 | **Control** | | | | | | | | | | |
 | Stop a run | ✓ | ✓ | ◐ | ✓ | ◐ | ◐ | ◐ | ◐ | ◐ | ◐ |
-| Start new work | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ◐ | ◐ | ✓ | ✓ |
-| Pick the model | ✓ | ✓ | ✓ | ✓ | ✗ | ✓ | ✗ | ✓ | ✓ | ✓ |
+| Start new work | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ◐ | ✓ | ✓ |
+| Pick the model | ✓ | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | Start in plan mode | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ |
 | Hold risky commands for your OK | ◐ | ✗ | ◐ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | Mark as read | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
@@ -159,15 +159,16 @@ Switchyard never approves a permission for you, with any agent.
 
 The limits (◐):
 
-- **T3 Code:** a message to a working thread queues until its run ends. T3 Code has to be running. Only commands in its
-  Claude threads can be held.
+- **T3 Code:** has to be running to send. While it's closed, its threads can be listed and read with Node 22.15 or newer. A
+  message to a working thread joins its run where T3 Code can do that without stopping anything, and otherwise queues until
+  it ends, as with Copilot, Cursor and Antigravity threads. Only commands in its Claude threads can be held.
 - **Claude Code:** approving a plan and holding commands need Switchyard's hook and a host that's running, as does answering
   a question before Claude Code 2.1.332. A session open in a terminal can't be stopped.
 - **VS Code:** it has to be open.
 - **OpenCode:** an open session needs the extension, or a terminal started with `--port`.
 - **Copilot CLI:** an open session needs the extension.
-- **Pi:** an open session needs the extension. So does continuing a closed one, which also needs `full-access`, as does
-  starting new work.
+- **Pi:** a session you opened needs the extension. A closed one is continued with nothing installed, unless a Pi without
+  the extension is running, as that could have it open. Runs Switchyard started can be messaged and stopped either way.
 - **Cursor:** only the editor's chats take a message while open, through the hook, once they've finished. Only the CLI's
   closed chats can be continued. That and new work need `auto-accept-edits` or higher. Only runs Switchyard started can be
   stopped.
@@ -175,12 +176,12 @@ The limits (◐):
 
 ## What each agent needs
 
-- **Pi** runs its tools without asking, so continuing a closed session needs `"maxRuntimeMode": "full-access"`. It also
-  needs the extension below.
+- **Pi** runs its tools without asking, so Switchyard holds its own runs to `maxRuntimeMode`: by default Pi can only read,
+  from `auto-accept-edits` it can also edit files in the project, and only `full-access` lets it run commands.
 - **Cursor** runs edits without asking when a message continues a closed CLI chat, so that needs `auto-accept-edits` or higher.
 - **Gemini CLI, Antigravity and Cursor's CLI** can't take a message while the session is open in a terminal. Close it first.
-- **T3 Code** has to be running. If it's closed the answer is `unavailable`, after about a second. One that's starting gets 40 seconds.
-  Set `T3_CLI` to the executable that matches the running server if it isn't `t3`, and `T3_URL` to its local origin
+- **T3 Code** has to be running to send. If it's closed the answer is `unavailable`, after about a second. One that's starting gets 40 seconds.
+  Switchyard finds `t3` on the PATH or the desktop app's own. Set `T3_CLI` to the executable that matches the running server if it's another, and `T3_URL` to its local origin
   if needed.
 
 Some agents need an extension before an open session can be reached. Switchyard never installs one by itself. Install the
