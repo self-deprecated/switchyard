@@ -20,10 +20,12 @@ export async function loadExtension(root: string): Promise<(pi: any) => void> {
 
 /** One Pi as the extension sees it: the events it raises, and the words the extension hands it. */
 export function openPi(session: { id: string; cwd: string; file: string | null }, ui = false) {
-  const handlers = new Map<string, Handler[]>(), sent: [string, unknown][] = [], notes: string[] = [];
+  const handlers = new Map<string, Handler[]>(), sent: [string, unknown][] = [], notes: string[] = [], commands: string[] = [];
+  const own = ["read", "grep", "find", "ls", "bash", "edit", "write"].map((name) => ({ name, sourceInfo: { source: "builtin" } })), tools = [...own];
   const api = {
     on: (name: string, fn: Handler) => handlers.set(name, [...(handlers.get(name) ?? []), fn]),
-    registerCommand: () => {},
+    registerCommand: (name: string) => { commands.push(name); },
+    getAllTools: () => tools,
     appendEntry: () => {},
     sendUserMessage: (text: string, options: unknown) => { sent.push([text, options]); },
   };
@@ -33,5 +35,7 @@ export function openPi(session: { id: string; cwd: string; file: string | null }
     sessionManager: { getSessionId: () => session.id, getSessionFile: () => session.file, getCwd: () => session.cwd, getSessionName: () => undefined, getBranch: () => [] },
   };
   const emit = async (name: string, event: any = {}) => { for (const fn of handlers.get(name) ?? []) await fn(event, ctx); };
-  return { api, emit, sent, notes };
+  /** What the extension says to a tool's call; undefined lets it run. */
+  const call = (toolName: string, input: any = {}): any => handlers.get("tool_call")?.map((fn) => fn({ toolName, input }, ctx)).find((r) => r);
+  return { api, emit, call, sent, notes, commands, tools };
 }

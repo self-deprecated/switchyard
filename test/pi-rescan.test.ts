@@ -6,7 +6,6 @@ import fs, { appendFileSync, closeSync, copyFileSync, existsSync, mkdirSync, ope
 import { basename, dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { PiSession } from "../src/pi/session.ts";
-import { MARKER } from "../src/pi/extension.ts";
 import { harness, until } from "./fixtures/pi/helpers.ts";
 import { acts, ago, away, counting, countsScans, DAY, early, follows, git, lost, meanwhile, observed, ours, QUIET, quiet, refused, seeded, settle, settledAtOnce, shown, silent, stillAt, ticking, traced, watches } from "./fixtures/rescan.ts";
 
@@ -169,8 +168,7 @@ test("what no session's file tells is seen at the next look", async (t) => {
   const unseen = x.h.completed(undefined, inner); away(inner, hidden); await x.h.live(unseen.id, "idle", { sessionFile: unseen.path, cwd: inner }); x.look(); x.same();
   x.did.full = 0; assert.deepEqual(x.look(), { reads: [], heard: [] }); assert.equal(x.did.full, 0);
   away(inner, hidden); told("in sight", [unseen.id]); rmSync(registry(x.h, unseen.id)); x.look(); x.same();
-  // The extension, a snooze that ended, and another process's records.
-  rmSync(join(x.h.agent, "extensions", "10and2.ts")); x.look(); assert.equal(Object.keys(x.h.adapter.refusals()).length, 6); x.same(); writeFileSync(join(x.h.agent, "extensions", "10and2.ts"), `${MARKER}\n`);
+  // A snooze that ended, and another process's records.
   await x.h.adapter.execute({ kind: "snooze", itemId: one.id, until: new Date(x.h.clock.now + 5000).toISOString() }, "s1"); x.look();
   x.h.clock.now += 6000; told("woken", [one.id]);
   const beside = x.h.reopen() as any; beside.store.apply(one.id, "settle", new Date(x.h.clock.now + 60_000).toISOString()); told("settled beside", [one.id]);
@@ -278,7 +276,7 @@ test("after any changes, all of their events lost, a look leaves nothing for a s
     records: () => beside.store.apply(there().id, r.pick(["settle", "snooze", "unsettle", "unsnooze"]), at(), new Date(h.clock.now + 3000).toISOString()), archive: () => beside.store.apply(there().id, "archive", at()),
     run: () => { try { beside.store.begin(`run-${++k}`, "h", there().id); } catch { /* running already */ } }, ran: () => { for (const run of beside.store.runs()) if (!runs.mine(run.sessionId)) beside.store.ended(run.sessionId); },
     away: () => { const c = r.pick(cwds.slice(1)); away(c, hidden); }, git: () => git(r.pick([...cwds, h.root])), projects: () => { policy.projects = r.pick([[], [h.root], [cwds[1]!]]); }, off: () => { policy.pi = false; },
-    registered: () => { policy.registeredProjects = r.pick([[], [cwds[1]!], [cwds[2]!]]); }, extension: () => { const p = join(h.agent, "extensions", "10and2.ts"); if (existsSync(p)) rmSync(p); else writeFileSync(p, `${MARKER}\n`); },
+    registered: () => { policy.registeredProjects = r.pick([[], [cwds[1]!], [cwds[2]!]]); },
   }, () => { policy.projects = projects; policy.pi = true; while (x.a.rows.size < 5) { files.push(h.completed()); now(files.at(-1)!); x.a.scan(); } }, runs);
   t.diagnostic(`${sooner} told early`);
 });

@@ -1,27 +1,32 @@
-// Pi (the `pi` coding agent, measured on 1.5.1): its sessions, read from their files; what an open Pi is doing, from
-// 10 & 2's Pi extension (extensions/pi/10and2.ts, `10and2 pi install`); follow-ups through that extension's socket to a
-// session that's open, and headless turns (`10and2 pi-turn`) for one nothing has open and for new work.
+// Pi (the `pi` coding agent, measured on 1.5.1 and 1.11.0): its sessions, read from their files; what an open Pi is doing,
+// from 10 & 2's Pi extension (extensions/pi/10and2.ts, `10and2 pi install`); follow-ups through that extension's socket to
+// a session that's open, and headless turns (`10and2 pi-turn`) for one nothing has open and for new work. Those need
+// nothing installed: with no Pi running but the ones the extension registered, every other session is closed (open.ts).
 import { watch, existsSync, readdirSync, readFileSync, statSync, mkdirSync, openSync, closeSync, readSync, unlinkSync } from "node:fs";
 import type { FSWatcher } from "node:fs";
 import { basename, isAbsolute, join, resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
-import type { Action, ActionKind, Adapter, FirstAsk, PastReply, Place, Receipt, Report, WorkItem } from "../contract.ts";
-import { allows, answers, registeredPlaces, steers, visible, withinCeiling } from "../policy.ts";
-import type { Policy, ProjectCheck } from "../policy.ts";
+import type { Action, ActionKind, Adapter, CodingModel, FirstAsk, PastReply, Place, Receipt, Report, WorkItem } from "../contract.ts";
+import { allows, answers, ceilingFor, ceilingRefusal, registeredPlaces, RUNTIME_MODES, steers, visible, withinCeiling } from "../policy.ts";
+import type { Policy, ProjectCheck, RuntimeMode } from "../policy.ts";
 import type { ThreadDocContext } from "../documents.ts";
 import { addWorktree, changedAt, earlierThan, finished, firstAsk, folderOf, gitRoot, isThere, lastActive, listedAt, seenFolders, Soon, whenEnded, type Held } from "../work.ts";
 import { isOverlay, Store } from "../claude/store.ts";
 import { pidState, procStart } from "../claude/registry.ts";
+import { agentProcesses, readAnew } from "../acp/processes.ts";
+import { Waits, type Lister, type Proof, type Rests } from "../listing.ts";
 import { answersFor } from "../claude/adapter.ts";
 import { ended } from "../command.ts";
-import { ANSWERED, choicesOf, promptRefusal } from "../util.ts";
+import { ANSWERED, choicesOf, describe, promptRefusal } from "../util.ts";
 import { PiSession, textOf } from "./session.ts";
 import { PiCache } from "./cache.ts";
 import { piSessionId, readRegistry, talk } from "./bridge.ts";
 import type { Live } from "./bridge.ts";
-import { MARKER, installedPath, piAgentDir, piPath } from "./extension.ts";
-import { NOT_STARTED } from "./turn.ts";
+import { piAgentDir, piPath } from "./extension.ts";
+import { isPi } from "./open.ts";
+import { piModels } from "./models.ts";
+import { NOT_LIMITED, NOT_STARTED } from "./turn.ts";
 import type { Turn } from "./turn.ts";
 import type { Write } from "../typed.ts";
 
@@ -48,6 +53,10 @@ export type Options = {
   entryScript?: string;
   /** The system it's on (tests try Windows' way on Linux). */
   platform?: NodeJS.Platform;
+  /** How running Pis are told (acp/processes.ts): shared with the other agents' where a command lists them. */
+  processes?: ReturnType<typeof agentProcesses>;
+  /** Whether Pi is asked which models it has, which starts one for a moment. */
+  readModels?: boolean;
 };
 
 const hash = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -78,9 +87,9 @@ const UNKNOWN: Receipt = { ok: false, unknown: true, error: "I can't tell whethe
 const NO_STEERING = "It's open in Pi, and this computer doesn't let 10 & 2 send to open sessions.";
 const NO_ANSWERING = "It's waiting for an answer in Pi, and this computer doesn't let 10 & 2 answer.";
 const OTHER_DIALOG = "It's waiting for an answer in Pi that 10 & 2 can't give. Answer it in Pi.";
-const NO_FULL_ACCESS_START = "Pi runs its tools without asking, so this computer's settings don't allow starting it. Set `maxRuntimeMode` to `full-access` in its policy file to allow it.";
-const NO_FULL_ACCESS_CONTINUE = "Pi runs its tools without asking, so this computer's settings don't allow continuing it while it's closed. Set `maxRuntimeMode` to `full-access` in its policy file to allow it.";
-const NO_EXTENSION = "10 & 2 can't tell whether that session is open in Pi. Installing 10 & 2's Pi extension on this computer fixes that.";
+const MAYBE_OPEN = "A Pi without 10 & 2's extension is running on this computer, and it could have that session open. Close it, or install the extension and start that Pi again.";
+const UNLISTED = "10 & 2 can't tell whether that session is open in Pi: it couldn't list what's running on this computer.";
+const MODELS_EVERY_MS = 6 * 3_600_000, MODELS_AGAIN_MS = 5 * 60_000;
 const UNREACHABLE = "10 & 2 couldn't reach that session. Is it still open?";
 
 type Row = { session: PiSession | null; cwd: string; live: Live | null; item: WorkItem };
@@ -118,7 +127,12 @@ export class PiAdapter implements Adapter {
   private writes = new Set<Promise<Receipt>>();
   /** Sends that answered a question, which is no message at all (`sendLeftOut`). */
   private answered = new Set<string>();
-  private extension = false;
+  private readonly processes: ReturnType<typeof agentProcesses>;
+  private models: CodingModel[] = [];
+  /** The Pi being asked for them. */
+  private modelsPid: number | undefined;
+  private modelsTimer: NodeJS.Timeout | null = null;
+  private readonly modelsStop = new AbortController();
   /** No file named for `only` held it: every file is read, as without it. */
   private wide = false;
   private scannedAt = 0;
@@ -128,7 +142,10 @@ export class PiAdapter implements Adapter {
     this.agentDir = resolve(opts.agentDir ?? piAgentDir());
     const envSessions = process.env.PI_CODING_AGENT_SESSION_DIR;
     this.sessionsDir = resolve(opts.sessionsDir ?? (envSessions ? piPath(envSessions) : null) ?? this.settingsSessionDir() ?? join(this.agentDir, "sessions"));
-    this.store = new Store(opts.db); this.cache = new PiCache(join(opts.stateDir, "sessions.db"));
+    this.store = new Store(opts.db); this.cache = new PiCache(join(opts.stateDir, "sessions.db"), opts.policy.checks);
+    this.processes = opts.processes ?? agentProcesses([isPi]);
+    // What Driver started a session with, so a follow-up never runs with more.
+    this.store.db.exec("CREATE TABLE IF NOT EXISTS pi_started (sessionId TEXT PRIMARY KEY, runtime TEXT NOT NULL)");
   }
   /** The `sessionDir` setting in Pi's settings.json, when it names one. */
   private settingsSessionDir(): string | null {
@@ -163,7 +180,24 @@ export class PiAdapter implements Adapter {
     }
     this.scan(); this.loaded = true;
     this.rescan = setInterval(() => this.safeScan(), 30_000); this.rescan.unref();
+    if (this.opts.readModels) void this.readModels();
   }
+  /** What new work can start on, asked in a private folder of the connector's, so no project's settings are read. */
+  private async readModels(): Promise<void> {
+    const dir = join(this.opts.stateDir, "models"), limit = AbortSignal.any([this.modelsStop.signal, AbortSignal.timeout(30_000)]);
+    let again = MODELS_EVERY_MS;
+    try {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const models = await piModels(this.command(), dir, this.childEnv(), limit, (child) => { this.modelsPid = child.pid; child.once("close", () => { this.modelsPid = undefined; }); });
+      if (JSON.stringify(models) !== JSON.stringify(this.models)) { this.models = models; for (const l of this.listeners) l([], false); }
+    } catch (e) {
+      again = MODELS_AGAIN_MS;
+      if (!this.closing) this.opts.log(`pi: couldn't read its models (${describe(e)}); new work starts on its own`);
+    }
+    if (this.closing) return;
+    this.modelsTimer = setTimeout(() => void this.readModels(), again); this.modelsTimer.unref();
+  }
+  private command() { return (this.opts.piCommand ?? ["pi"]) as [string, ...string[]]; }
   get isLoaded(): boolean { return this.loaded; }
   connected(): boolean {
     return this.loaded && !this.closed && !this.closing && this.opts.policy.pi && (existsSync(this.sessionsDir) || existsSync(join(this.agentDir, "10and2")) || this.roots.size > 0);
@@ -226,7 +260,6 @@ export class PiAdapter implements Adapter {
   private holders(): { live: Map<string, Live>; held: string; records: string } {
     const live = readRegistry(this.agentDir, this.opts.platform);
     for (const run of this.store.runs()) if (run.pid && pidState(run.pid, run.procStart) === "dead") this.store.ended(run.sessionId, run.pid);
-    this.extension = (() => { try { return readFileSync(installedPath(this.agentDir), "utf8").startsWith(MARKER); } catch { return false; } })();
     return { live, held: JSON.stringify([this.opts.policy.pi, [...live.values()].map((l) => [l.sessionId, l.sessionFile])]), records: this.store.version() };
   }
   private cutoff() { return this.now() - (this.opts.days ?? 14) * 86_400_000; }
@@ -264,7 +297,7 @@ export class PiAdapter implements Adapter {
     if (reader?.stub && !this.other(reader.id) && !this.hidden(reader)) reader = null;
     if (!reader) {
       // Sessions can be hundreds of MB. The header says where it ran, so one Driver may not see is read no further.
-      reader = new PiSession(path);
+      reader = new PiSession(path, this.opts.policy.checks);
       reader.read(HEAD_BYTES);
     }
     if (!reader.offset || !this.hidden(reader)) return reader;
@@ -396,6 +429,8 @@ export class PiAdapter implements Adapter {
     const cwd = session?.cwd ?? l?.cwd;
     const folder = policy.pi && cwd ? seen(cwd) : null;
     if (!cwd || !folder || (l && !seen(l.cwd))) return null;
+    // A program's Pi that keeps no session (one asked for its models, say) is nobody's work.
+    if (!session && l?.mode === "rpc" && !l.sessionFile) return null;
     const overlay = this.store.overlay(id);
     if (overlay.archived) return null;
     const p = session?.projection ?? null;
@@ -488,9 +523,11 @@ export class PiAdapter implements Adapter {
     const counts = new Map<string, number>();
     for (const [, root] of roots) counts.set(basename(root), (counts.get(basename(root)) ?? 0) + 1);
     return roots.map(([id, root]) => ({ id, name: basename(root) + ((counts.get(basename(root)) ?? 0) > 1 ? ` (${id})` : ""), folder: folderOf(root),
-      activeAt: latest.get(root) ?? null, models: [] }));
+      activeAt: latest.get(root) ?? null, models: this.models.map((m) => ({ ...m })) }));
   }
   async list(): Promise<WorkItem[]> { this.fresh(); return [...this.rows.values()].map((r) => ({ ...r.item })); }
+  /** It reads its sessions' test runs (`Report.checks`). */
+  readonly readsChecks = true;
   /** What a person typed in a session (session.ts's `writes`): `WorkItem.typed`. */
   personWrites(id: string): Write[] { return this.rows.get(id)?.session?.projection.writes ?? []; }
   /**
@@ -528,7 +565,8 @@ export class PiAdapter implements Adapter {
     // Pi asks one question at a time, each with its own id: a tap answers the one asked now.
     return { text: last?.text ?? "", progress: r.item.status === "running" ? p?.progress ?? null : null, question,
       choices: r.item.pendingQuestion && q ? choicesOf([q]) : null,
-      reply: last ? { runId: last.runId, messageId: last.messageId, at: last.at } : null, ...earlierThan(last?.at, p?.times ?? []) };
+      reply: last ? { runId: last.runId, messageId: last.messageId, at: last.at } : null, ...earlierThan(last?.at, p?.times ?? []),
+      ...(p?.checks ? { checks: p.checks } : {}), ...(r.item.status === "running" && p?.soFar ? { running: p.soFar, ...(p.askedId ? { runningId: p.askedId } : {}), ...(p.wroteAt ? { runningSince: p.wroteAt } : {}) } : {}) };
   }
   async replies(id: string): Promise<PastReply[]> {
     this.fresh();
@@ -555,28 +593,42 @@ export class PiAdapter implements Adapter {
       ...this.store.runs().flatMap((r): Held[] => r.pid ? [[r.pid, r.procStart]] : [])]);
   }
 
-  async check(action: Action): Promise<string | null> { return this.preflight(action); }
-  private preflight(action: Action): string | null {
+  /** Which Pis could have any session open: running ones that aren't registered, nor Driver's own (its runs', by their runner, and the one asked for models). Any other that this process started counts: its host may run Pis too. */
+  private strangers(): { some: boolean; failed: boolean } {
+    const { procs, failed } = this.processes(isPi), known = new Set([this.modelsPid, ...[...readRegistry(this.agentDir, this.opts.platform).values()].map((l) => l.pid)]), ours = new Set(this.store.runs().flatMap((r) => r.pid ?? []));
+    return { some: procs.some((p) => !known.has(p.pid) && !(p.ppid !== undefined && ours.has(p.ppid))), failed };
+  }
+  private listing(): Lister | null { return "begin" in this.processes ? this.processes : null; }
+  /** A send to a session that looks closed rests on a listing of what runs begun after its check, where a command makes it; not on Linux. */
+  private rests(action: Action): Rests {
+    const listing = this.listing(), row = action.kind === "follow_up" ? this.rows.get(action.itemId) : undefined;
+    if (!listing || !row || row.live) return { needs: [], mark: "" };
+    return { needs: [listing], mark: JSON.stringify([row.session?.mtime, row.session?.offset, this.store.run(row.item.id)?.pid ?? null]) };
+  }
+  private readonly waits = new Waits<Action>({ ready: () => undefined, rests: (a) => this.rests(a), preflight: (a, proof) => this.preflight(a, proof), up: () => this.loaded && !this.closing, policy: () => this.opts.policy });
+
+  async check(action: Action): Promise<string | null> { return (await this.waits.checked(action)).why; }
+  private preflight(action: Action, proof: Proof | null): string | null {
     if (this.closed || this.closing || !this.loaded) return "Pi sessions aren't loaded right now.";
-    if (isOverlay(action)) this.lookAt(action.itemId); else this.scan();
+    if (isOverlay(action)) this.lookAt(action.itemId);
+    // A Pi started a moment ago counts too.
+    else { readAnew(); this.scan(); }
     const policy = this.opts.policy;
     if (!policy.pi) return "Pi sessions are disabled on this machine.";
     if (!allows(policy, action.kind, "pi")) return "This machine's local policy doesn't allow that action.";
     if (action.kind === "start_work") {
       if (!this.roots.has(action.placeId)) return "That project isn't visible to 10 & 2.";
       const worktrees = join(this.roots.get(action.placeId)!, ".pi", "worktrees");
-      // It lists no models to 10 & 2 yet (docs/launch/thread-model.md), so none can be chosen.
-      if (action.model !== undefined) return "Pi can't start on a chosen model through 10 & 2 yet.";
+      // Pi takes a name it doesn't know as a model of the provider's, and only fails once it calls it.
+      if (action.model !== undefined && !this.models.some((m) => m.id === action.model)) return "Pi doesn't offer that model on this computer right now.";
       if (action.profile.workspace === "worktree" && existsSync(worktrees) && !visible(this.opts.policy, worktrees)) return "That project's worktree folder is outside 10 & 2's visible folders.";
       if (action.profile.interactionMode === "plan") return "Pi has no plan mode, so 10 & 2 can't start it with a plan first. Choose a profile without one.";
-      if (!withinCeiling(policy, { runtimeMode: "full-access" }, "pi")) return NO_FULL_ACCESS_START;
-      if (action.profile.runtimeMode !== "full-access") return "Pi runs its tools without asking, so it only starts with a full-access profile.";
-      return null;
+      return withinCeiling(policy, action.profile, "pi") ? null : ceilingRefusal(policy, action.profile, "pi", "Pi");
     }
     const row = this.rows.get(action.itemId);
     if (!row) return "That session isn't visible to 10 & 2.";
     if (action.kind === "snooze" && !Number.isFinite(Date.parse(action.until))) return "That snooze time isn't valid.";
-    if (action.kind === "follow_up") return promptRefusal(action, row.item) ?? this.followUpRefusal(action.itemId, row);
+    if (action.kind === "follow_up") return promptRefusal(action, row.item) ?? this.followUpRefusal(action.itemId, row) ?? this.waits.unproven(action, proof);
     if (action.kind === "stop") return this.stopRefusal(action.itemId, row);
     return null;
   }
@@ -590,7 +642,7 @@ export class PiAdapter implements Adapter {
     if (row.item.status === "running" && run && run.pid !== null && pidState(run.pid, run.procStart) === "verified") return null;
     return "That session isn't running right now.";
   }
-  private followUpRefusal(id: string, row: Row, check?: ProjectCheck): string | null {
+  private followUpRefusal(id: string, row: Row, check?: ProjectCheck, strangers = () => this.strangers()): string | null {
     const policy = this.opts.policy;
     // An open session: the extension's question takes the answer; otherwise its socket takes the words. One open where
     // 10 & 2 can't reach it (an administrator's terminal on Windows) gets neither, and isn't run headless either.
@@ -601,20 +653,26 @@ export class PiAdapter implements Adapter {
       return steers(policy, "pi") ? null : NO_STEERING;
     }
     if (this.store.run(id)) return "10 & 2 is already running that session, or can't yet tell that its last run ended.";
-    if (!withinCeiling(policy, { runtimeMode: "full-access" }, "pi")) return NO_FULL_ACCESS_CONTINUE;
-    // Without the extension an open Pi is invisible, and a second Pi on the session would split it into branches.
-    if (!this.extension) return NO_EXTENSION;
     if (!row.session) return "That session has nothing in it yet.";
     if ((row.session.version ?? 0) > 3) return "This session uses a Pi session format 10 & 2 doesn't understand yet.";
     if (!isThere(row.cwd, check)) return "That session's folder isn't on this computer anymore.";
-    return null;
+    // A second Pi on an open session would split it into branches.
+    const { some, failed } = strangers();
+    return some ? MAYBE_OPEN : failed ? this.listing()?.unsure ?? UNLISTED : null;
+  }
+  /** The most a run may do: what the user's settings allow, and for a session Driver started no more than it started with. */
+  private runtimeOf(id: string): RuntimeMode {
+    const ceiling = ceilingFor(this.opts.policy, "pi"), { runtime } = (this.store.db.prepare("SELECT runtime FROM pi_started WHERE sessionId=?").get(id) ?? {}) as { runtime?: RuntimeMode };
+    return runtime && RUNTIME_MODES.indexOf(runtime) < RUNTIME_MODES.indexOf(ceiling) ? runtime : ceiling;
   }
   /** Follow-ups this machine would refuse right now, per session, from the last scan; checked again on execute. */
   refusals(check?: ProjectCheck): Record<string, { follow_up?: string }> {
     if (!this.loaded || this.closed || !allows(this.opts.policy, "follow_up", "pi")) return {};
-    const out: Record<string, { follow_up?: string }> = {};
+    const out: Record<string, { follow_up?: string }> = {}, found = this.strangers();
+    // Where a command lists them that's done behind this; until one worked, only the send's own check says.
+    if ("ready" in this.processes) void this.processes.ready(() => true);
     for (const [id, row] of this.rows) {
-      const why = this.followUpRefusal(id, row, check);
+      const why = this.followUpRefusal(id, row, check, () => ({ some: found.some, failed: false }));
       if (why) out[id] = { follow_up: why };
     }
     return out;
@@ -625,14 +683,14 @@ export class PiAdapter implements Adapter {
     const digest = hash(JSON.stringify(action));
     const prior = this.repeat(key, digest);
     if (prior) return prior;
-    const why = await this.check(action);
+    const { why, proof } = await this.waits.checked(action, this.waits.limits());
     if (why) return { ok: false, error: why };
     // Another call may have reserved this key while preflight yielded. Its outcome is never a second dispatch.
     const reserved = this.repeat(key, digest);
     if (reserved) return reserved;
     // Checked again, with what's on disk now: the session may have been opened or closed while that yielded. What
     // follows uses this same scan.
-    const changed = this.preflight(action);
+    const changed = this.preflight(action, proof);
     if (changed) return { ok: false, error: changed };
     if (isOverlay(action)) {
       const { receipt, version } = this.store.overlaid(this.records, key, digest, action, this.now());
@@ -656,8 +714,7 @@ export class PiAdapter implements Adapter {
     }
     const id = action.kind === "start_work" ? sessionForKey(key) : action.itemId;
     if (this.store.run(id)) return { ok: false, error: "10 & 2 is already running that session." };
-    // Without the extension nothing says that Pi is trying again after an error, so its run goes on until its runner ends.
-    const before = !this.extension ? null : action.kind === "start_work" ? "" : this.rows.get(id)?.item.lastRunAt ?? "";
+    const before = action.kind === "start_work" ? "" : this.rows.get(id)?.item.lastRunAt ?? "";
     if (!this.store.begin(key, digest, id, before)) return this.repeat(key, digest) ?? { ok: false, error: "10 & 2 is already running that session." };
     return this.tracked(this.launch(action, key, id));
   }
@@ -743,8 +800,10 @@ export class PiAdapter implements Adapter {
     let baseline = 0;
     if (sessionPath) { try { baseline = statSync(sessionPath).size; } catch { /* gone: everything in it is new */ } }
     if (!cwd || (!starting && !sessionPath)) { this.store.ended(id); return this.store.finish(key, { ok: false, error: "That session isn't visible to 10 & 2." }); }
-    const turn: Turn = { pi: this.opts.piCommand ?? ["pi"], cwd, message: action.message,
-      ...(starting ? { sessionId: id, ...(action.title ? { name: action.title } : {}) } : { session: sessionPath! }) };
+    const runtime = starting ? action.profile.runtimeMode : this.runtimeOf(id);
+    if (starting) this.store.db.prepare("INSERT OR REPLACE INTO pi_started(sessionId, runtime) VALUES(?,?)").run(id, runtime);
+    const turn: Turn = { pi: this.command(), cwd, message: action.message, ...(runtime === "full-access" ? {} : { limit: runtime }),
+      ...(starting ? { sessionId: id, ...(action.title ? { name: action.title } : {}), ...(action.model !== undefined ? { model: action.model } : {}) } : { session: sessionPath! }) };
     const token = hash(key).slice(0, 24), stderrPath = join(this.opts.stateDir, `${token}.stderr.log`);
     const finish = (receipt: Receipt): Receipt => {
       const saved = this.store.finish(key, receipt);
@@ -783,6 +842,7 @@ export class PiAdapter implements Adapter {
         }
       }
       if (failed || code === NOT_STARTED) return finish({ ok: false, error: "Pi couldn't be started. Check that it's installed on this machine." });
+      if (code === NOT_LIMITED) return finish({ ok: false, error: "This Pi didn't take the limits this computer's settings put on it, so nothing was sent. Updating Pi may fix that." });
       // The file is the only evidence, and Pi writes it itself: once Pi and its runner have ended, nothing more comes.
       if (last) break;
       await new Promise((r) => setTimeout(r, code === undefined ? 25 : 40));
@@ -810,6 +870,8 @@ export class PiAdapter implements Adapter {
     this.closing = true;
     this.shutdown = (async () => {
       if (this.rescan) clearInterval(this.rescan);
+      if (this.modelsTimer) clearTimeout(this.modelsTimer);
+      this.modelsStop.abort();
       this.watchHeld();
       if (this.debounce) clearTimeout(this.debounce); this.soon.stop();
       for (const watcher of this.watchers.values()) watcher.close(); this.watchers.clear();

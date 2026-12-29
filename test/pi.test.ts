@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFile, readFileSync, rmSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, readdirSync, readFile, readFileSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -14,6 +14,8 @@ import { procStart } from "../src/claude/registry.ts";
 import { sessionForKey, shortTitle } from "../src/pi/adapter.ts";
 import { PI_PIPE, readRegistry, talk } from "../src/pi/bridge.ts";
 import { installPiExtension, MARKER, piExtensionStatus, piPath, uninstallPiExtension, extensionSource } from "../src/pi/extension.ts";
+import { isPi } from "../src/pi/open.ts";
+import { sharedProcesses } from "../src/acp/processes.ts";
 import { NOT_STARTED, promptText, runPiTurn, startable } from "../src/pi/turn.ts";
 import type { Action, LaunchProfile } from "../src/contract.ts";
 import { harness, until } from "./fixtures/pi/helpers.ts";
@@ -290,7 +292,8 @@ test("a session nothing has open is continued headless by the runner, in its own
   assert.equal(await h.adapter.check(follow(s.id, "Now add tests")), null);
   assert.deepEqual(await h.adapter.execute(follow(s.id, "Now add tests"), "closed"), { ok: true });
   const call = h.calls().find((c) => c.args)!;
-  assert.deepEqual(call.args, ["--mode", "rpc", "--session", s.path]);
+  assert.deepEqual(call.args, ["--mode", "rpc", "-e", extensionSource(), "--session", s.path]);
+  assert.equal(call.limit, null);
   assert.equal(call.cwd, h.cwd);
   assert.equal(call.headless, "1");
   await until(async () => (await h.adapter.report(s.id)).text === "ACK Now add tests");
@@ -402,15 +405,143 @@ test("a missing pi is said plainly, and nothing counts as sent", async (t) => {
   assert.deepEqual(await a.execute(follow(s.id, "Hello"), "no-pi"), { ok: false, error: "Pi couldn't be started. Check that it's installed on this machine." });
 });
 
-test("continuing a closed session needs the extension, and a ceiling that allows Pi's full access", async (t) => {
-  const bare = harness(t, { extension: false }), b = bare.completed(); await bare.adapter.start();
-  assert.match((await bare.adapter.check(follow(b.id, "x")))!, /Installing 10 & 2's Pi extension/);
+test("a closed session is continued with nothing installed, held to what this computer allows and to what Driver started it with", async (t) => {
+  for (const [mode, limit] of [["approval-required", "approval-required"], ["auto", "auto"], ["full-access", null]] as const) {
+    const h = harness(t, { policy: { limits: { pi: { maxRuntimeMode: mode } } } }), s = h.completed(); await h.adapter.start();
+    assert.deepEqual(await h.adapter.execute(follow(s.id, "More"), "k"), { ok: true });
+    assert.equal(h.calls().find((c) => c.args)!.limit, limit);
+    await h.finished(s.id);
+    if (mode !== "full-access") continue;
+    const started: any = await h.adapter.execute({ kind: "start_work", placeId: h.adapter.places()[0]!.id, message: "Look", profile: { ...normal, runtimeMode: "approval-required" } }, "start");
+    assert.equal(started.ok, true); await h.finished(started.itemId);
+    assert.deepEqual(await h.adapter.execute(follow(started.itemId, "And this"), "again"), { ok: true }); await h.finished(started.itemId);
+    assert.deepEqual(h.calls().filter((c) => c.args).slice(1).map((c) => c.limit), ["approval-required", "approval-required"]);
+  }
+});
 
-  const capped = harness(t, { policy: { maxRuntimeMode: "auto" } }), c = capped.completed(); await capped.adapter.start();
-  assert.equal(await capped.adapter.check(follow(c.id, "x")), "Pi runs its tools without asking, so this computer's settings don't allow continuing it while it's closed. Set `maxRuntimeMode` to `full-access` in its policy file to allow it.");
-  const limited = harness(t, { policy: { limits: { pi: { maxRuntimeMode: "approval-required" } } } }), l = limited.completed(); await limited.adapter.start();
-  assert.match((await limited.adapter.check(follow(l.id, "x")))!, /runs its tools without asking/);
-  assert.equal(capped.calls().length + limited.calls().length + bare.calls().length, 0);
+test("a Pi that doesn't say it holds to its limit is sent nothing", async (t) => {
+  const h = harness(t, { policy: { maxRuntimeMode: "approval-required" } }), s = h.completed(), before = readFileSync(s.path, "utf8"); await h.adapter.start();
+  process.env.FAKE_PI_NO_LIMIT = "1"; t.after(() => { delete process.env.FAKE_PI_NO_LIMIT; });
+  const r: any = await h.adapter.execute(follow(s.id, "More"), "k");
+  assert.equal(r.ok, false); assert.equal(r.unknown, undefined); assert.match(r.error, /nothing was sent/);
+  assert.equal(h.calls().some((c) => c.prompt), false); assert.equal(readFileSync(s.path, "utf8"), before);
+});
+
+test("a running Pi that isn't registered could have any session open, so none that looks closed is continued", async (t) => {
+  const h = harness(t), closed = h.completed(), open = h.completed(); await h.live(open.id, "idle"); await h.adapter.start();
+  const pi = (pid: number, ppid = 1) => ({ pid, ppid, args: ["pi"], cwd: "/elsewhere", startMs: 0 });
+  h.running.procs = [pi(process.pid)];
+  assert.equal(await h.adapter.check(follow(closed.id, "x")), null, "the registered one has its own session open");
+  h.running.procs = [pi(4_000_001, process.pid)];
+  assert.match((await h.adapter.check(follow(closed.id, "x")))!, /could have that session open/, "one the program Driver runs in started");
+  (h.adapter as any).modelsPid = 4_000_001;
+  assert.equal(await h.adapter.check(follow(closed.id, "x")), null, "Driver's own, asked for its models");
+  h.running.procs = [pi(4_000_002)];
+  assert.match((await h.adapter.execute(follow(closed.id, "x"), "k") as any).error, /could have that session open/);
+  assert.match(h.adapter.refusals()[closed.id]!.follow_up!, /could have that session open/);
+  assert.equal(await h.adapter.check(follow(open.id, "x")), null, "one it can reach still takes words");
+  const hidden = randomUUID(); await h.live(hidden, "idle", { cwd: h.root, pid: process.ppid }); h.running.procs = [pi(process.ppid)];
+  assert.equal((await h.adapter.list()).some((i) => i.id === hidden), false);
+  assert.equal(await h.adapter.check(follow(closed.id, "x")), null, "nor does one registered in a folder Driver may not see");
+  h.running.procs = []; h.running.failed = true;
+  assert.match((await h.adapter.check(follow(closed.id, "x")))!, /couldn't list what's running/);
+  assert.deepEqual(h.adapter.refusals(), {});
+  h.running.failed = false;
+  // Its own run of one session doesn't keep the others waiting.
+  process.env.FAKE_PI_HOLD_MS = "1500"; t.after(() => { delete process.env.FAKE_PI_HOLD_MS; });
+  assert.deepEqual(await h.adapter.execute(follow(closed.id, "Go"), "run"), { ok: true });
+  const other = h.completed(); await h.adapter.list();
+  h.running.procs = [pi(4_000_003, (h.adapter as any).store.run(closed.id).pid)];
+  assert.equal(await h.adapter.check(follow(other.id, "x")), null);
+  assert.equal(h.calls().filter((c) => c.args).length, 1);
+  await h.finished(closed.id);
+});
+
+test("where a command lists processes, a send rests on a list begun after its check", async (t) => {
+  const h = harness(t), s = h.completed();
+  let rows: any[] = [], lists = 0;
+  const processes = sharedProcesses([isPi], "win32", 10_000, Date.now, async () => { lists++; return rows; });
+  const a = h.reopen({ processes }); await a.start(); await a.list();
+  assert.equal(lists, 0, "reading needs none");
+  assert.equal(await a.check(follow(s.id, "x")), null);
+  rows = [{ pid: 4_000_001, args: ["node.exe", "C:\\npm\\node_modules\\@earendil-works\\pi-coding-agent\\dist\\bundle\\cli.js"], startMs: 0 }];
+  assert.match((await a.execute(follow(s.id, "x"), "k") as any).error, /could have that session open/, "one opened since the last list");
+  processes.begin = async () => {};
+  rows = [];
+  assert.equal((await a.execute(follow(s.id, "x"), "k2")).ok, false, "with no new list, nothing is sent");
+  assert.equal(h.calls().length, 0);
+});
+
+test("a Pi is told by the name it takes, or by its script", () => {
+  for (const args of [["pi"], ["pi-rpc"], ["/opt/bin/pi", "--resume"], ["C:\\Tools\\pi.exe"], ["node", "/usr/bin/pi", "-c"], ["C:\\Program Files\\nodejs\\node.exe", "C:\\n\\@earendil-works\\pi-coding-agent\\dist\\bundle\\cli.js"],
+    ["bun", "/src/pi/packages/coding-agent/src/cli.ts"], ["node", "--max-old-space-size=4096", "/n/@mariozechner/pi-coding-agent/dist/cli.js"]]) assert.equal(isPi(args), true, args.join(" "));
+  for (const args of [[], ["pipewire"], ["pip"], ["vim", "/home/me/pi"], ["node", "/home/me/pi/server.js"], ["node", "10and2", "pi-turn"], ["bash", "-c", "pi"]]) assert.equal(isPi(args), false, args.join(" "));
+});
+
+test("Pi's models are offered, its own choice first, and new work starts on the one named", async (t) => {
+  const h = harness(t); h.completed();
+  const a = h.reopen({ readModels: true }); await a.start(); await until(() => a.places()[0]!.models!.length > 0);
+  assert.deepEqual(a.places()[0]!.models, [{ id: "acme/two:b", name: "Two", provider: "acme" }, { id: "acme/one", name: "One", provider: "acme" }]);
+  const placeId = a.places()[0]!.id, started: any = await a.execute({ kind: "start_work", placeId, message: "Go", profile: { ...build, workspace: "root" }, model: "acme/two:b" }, "m");
+  assert.equal(started.ok, true);
+  assert.deepEqual(h.calls().filter((c) => c.args).at(-1)!.args.slice(-2), ["--model", "acme/two:b"]);
+  assert.match((await a.check({ kind: "start_work", placeId, message: "Go", profile: build, model: "acme/three" }))!, /doesn't offer that model/);
+  await h.finished(started.itemId);
+});
+
+test("a program's Pi that keeps no session isn't listed", async (t) => {
+  const h = harness(t); await h.live(randomUUID(), "idle", { mode: "rpc" }); const own = randomUUID(); await h.live(own, "idle", { mode: "tui" }); await h.adapter.start();
+  assert.deepEqual((await h.adapter.list()).map((i) => i.id), [own]);
+});
+
+test("a run's checks come from its commands' exits, and are the same after a restart, with no word of them kept", async (t) => {
+  const h = harness(t), s = h.session(); let n = 0;
+  const run = (name: string, args: any, text: string, isError = false) => {
+    const id = `call-${++n}`;
+    s.add({ type: "message", message: { role: "assistant", content: [{ type: "toolCall", id, name, arguments: args }], stopReason: "toolUse" } });
+    s.add({ type: "message", message: { role: "toolResult", toolCallId: id, toolName: name, content: [{ type: "text", text }], isError } });
+  };
+  const checks = async (a = h.adapter) => (await a.report(s.id)).checks;
+  s.user("Fix it"); run("bash", { command: "npm test" }, "1 failing\n\nCommand exited with code 1", true); s.assistant("It fails.");
+  await h.adapter.start();
+  assert.deepEqual(await checks(), { tests: { ok: false, runs: 1, failed: 1, label: "npm test" } });
+  s.user("Again"); run("edit", { path: "a" }, "ok"); run("bash", { command: "npm test" }, "fine"); run("bash", { command: "npm run lint -- secret-word" }, "no\n\nCommand timed out after 5 seconds", true); s.assistant("It passes.");
+  const passed = { tests: { ok: true, runs: 1, failed: 0, label: "npm test", edited: true } };
+  assert.deepEqual(await checks(), passed);
+  // While a run goes on: its checks so far, and whose they are.
+  const asked = s.user("And now"); run("bash", { command: "npm test" }, "1 failing\n\nCommand exited with code 1", true); await h.live(s.id, "busy");
+  const going = await h.adapter.report(s.id);
+  assert.deepEqual([going.running!.tests!.ok, going.runningId, going.checks], [false, asked, passed]);
+  rmSync(join(h.agent, "10and2", `${s.id}.json`)); run("bash", { command: "npm test" }, "fine"); s.assistant("Good.");
+  const mended = { tests: { ok: true, runs: 2, failed: 1, label: "npm test" } };
+  assert.deepEqual(await checks(), mended);
+  // A call another process reads the end of.
+  s.user("Once more"); s.add({ type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "late", name: "bash", arguments: { command: "npm test -- secret-word" } }], stopReason: "toolUse" } });
+  await h.adapter.list(); await h.adapter.close();
+  assert.equal(readdirSync(join(h.root, "state")).filter((f) => f.startsWith("sessions.db")).some((f) => readFileSync(join(h.root, "state", f)).includes("secret-word")), false);
+  const next = h.reopen(); await next.start();
+  assert.deepEqual(await checks(next), mended);
+  s.add({ type: "message", message: { role: "toolResult", toolCallId: "late", toolName: "bash", content: [{ type: "text", text: "1 failing\n\nCommand exited with code 1" }], isError: true } }); s.assistant("Broken.");
+  assert.equal((await checks(next))!.tests!.ok, false);
+});
+
+test("a limited run may only read, or also edit in its folder; anything else is refused, whoever's tool it is", async (t) => {
+  const h = harness(t), extension = await loadExtension(h.root), outside = join(h.root, "outside"); mkdirSync(outside); mkdirSync(join(h.cwd, "src")); writeFileSync(join(h.cwd, "src", "a.ts"), "");
+  t.after(() => { delete process.env.TENANDTWO_PI_LIMIT; });
+  const held = (limit?: string) => { if (limit) process.env.TENANDTWO_PI_LIMIT = limit; else delete process.env.TENANDTWO_PI_LIMIT; const p = openPi({ id: randomUUID(), cwd: h.cwd, file: null }); extension(p.api); return p; };
+  const free = held(); assert.deepEqual([free.commands, free.call("bash")], [[], undefined]);
+  const reads = held("approval-required"); assert.deepEqual(reads.commands, ["10and2-limit-approval-required"]);
+  for (const name of ["read", "grep", "find", "ls"]) assert.equal(reads.call(name), undefined);
+  for (const name of ["bash", "edit", "write", "codemode", "mcp__x__y"]) assert.equal(reads.call(name, { path: "src/a.ts" }).block, true, name);
+  reads.tools.splice(0, 1, { name: "read", sourceInfo: { source: "local" } }); assert.equal(reads.call("read").block, true, "another extension's, of the same name");
+
+  const edits = held("auto-accept-edits"), change = (path: unknown, tool = "write") => { const input = { path }; return edits.call(tool, input)?.block ? null : input.path; };
+  assert.equal(edits.call("bash").block, true);
+  assert.equal(change("src/a.ts", "edit"), join(h.cwd, "src", "a.ts")); assert.equal(change(join(h.cwd, "new", "b.ts")), join(h.cwd, "new", "b.ts"));
+  for (const path of ["../outside/x", join(outside, "x"), "~/x", "@x", "file:///x", "", ".", 5, ".git/hooks/pre-commit", ".pi/extensions/x.ts", "src/../../outside/x", "src/a.ts/x"]) assert.equal(change(path), null, String(path));
+  symlinkSync(outside, join(h.cwd, "link"), "junction"); assert.equal(change("link/x"), null, "a link out of the folder");
+  if (!WINDOWS) { symlinkSync(join(outside, "gone"), join(h.cwd, "dangling")); assert.equal(change("dangling"), null); }
+  writeFileSync(join(outside, "shared"), ""); linkSync(join(outside, "shared"), join(h.cwd, "shared")); assert.equal(change("shared"), null, "a file with another name elsewhere");
 });
 
 test("new work starts headless under a session id from its key, named, in the place's folder", async (t) => {
@@ -423,7 +554,7 @@ test("new work starts headless under a session id from its key, named, in the pl
   assert.deepEqual(started, { ok: true, itemId: id });
   assert.notEqual(id, sessionForKey("start-2"));
   const call = h.calls().find((c) => c.args)!;
-  assert.deepEqual(call.args, ["--mode", "rpc", "--session-id", id]);
+  assert.deepEqual(call.args, ["--mode", "rpc", "-e", extensionSource(), "--session-id", id]);
   assert.equal(call.cwd, h.cwd);
   await until(() => h.calls().some((c) => c.prompt));
   const order = h.calls().filter((c) => !c.args);
@@ -437,11 +568,10 @@ test("new work starts headless under a session id from its key, named, in the pl
   const untitled = await h.adapter.execute({ kind: "start_work", placeId: place, message: "Tidy the README", profile: build }, "start-untitled");
   assert.deepEqual(untitled, { ok: true, itemId: untitledId });
   await h.finished(untitledId);
-  assert.deepEqual(h.calls().filter((c) => c.args)[1]?.args, ["--mode", "rpc", "--session-id", untitledId]);
+  assert.deepEqual(h.calls().filter((c) => c.args)[1]?.args, ["--mode", "rpc", "-e", extensionSource(), "--session-id", untitledId]);
   assert.equal(h.calls().filter((c) => c.name).length, 1, "untitled work isn't named");
-  // It lists no models to 10 & 2 yet, so a start can't name one.
-  assert.deepEqual(h.adapter.places()[0]!.models, []);
-  assert.deepEqual(await h.adapter.execute({ kind: "start_work", placeId: place, message: "Go", profile: build, model: "anthropic/opus" }, "start-model"), { ok: false, error: "Pi can't start on a chosen model through 10 & 2 yet." });
+  assert.deepEqual(h.adapter.places()[0]!.models, [], "none until Pi has listed them, so none can be named");
+  assert.deepEqual(await h.adapter.execute({ kind: "start_work", placeId: place, message: "Go", profile: build, model: "anthropic/opus" }, "start-model"), { ok: false, error: "Pi doesn't offer that model on this computer right now." });
   assert.equal(h.calls().filter((c) => c.args).length, 2);
 });
 
@@ -524,6 +654,9 @@ test("the extension registers an open Pi where the connector reads it, takes wor
   assert.deepEqual(first.sent, [["Also the README", { deliverAs: "steer" }]]);
 
   // A second Pi on the same session would split its file into branches: it says so, and stays out of Driver's way.
+  await second.emit("session_start");
+  assert.deepEqual(second.notes, [], "the extension loaded twice in one Pi isn't a second Pi");
+  writeFileSync(entry, JSON.stringify({ ...JSON.parse(readFileSync(entry, "utf8")), pid: process.ppid }));
   await second.emit("session_start");
   assert.equal(second.notes.length, 1);
   assert.equal(readRegistry(h.agent).get(s.id)?.socket, live.socket);
@@ -614,16 +747,16 @@ test("on Windows Pi is run only when it's on PATH, never from the project's fold
   assert.equal(startable("pi", env(""), "linux"), true, "elsewhere spawn reports a missing one");
 });
 
-test("new work is refused for plan mode, a profile short of full access, or a ceiling below it", async (t) => {
+test("new work is refused for plan mode, or a profile above the ceiling", async (t) => {
   const h = harness(t); h.completed(); await h.adapter.start();
   const place = h.adapter.places()[0]!.id;
   assert.match((await h.adapter.check({ kind: "start_work", placeId: place, message: "x", profile: plan }))!, /no plan mode/);
-  assert.match((await h.adapter.check({ kind: "start_work", placeId: place, message: "x", profile: normal }))!, /full-access profile/);
   assert.equal((await h.adapter.execute({ kind: "start_work", placeId: place, message: "x", profile: plan }, "plan")).ok, false);
 
   const capped = harness(t, { policy: { maxRuntimeMode: "auto" } }); capped.completed(); await capped.adapter.start();
   const cappedPlace = capped.adapter.places()[0]!.id;
-  assert.equal(await capped.adapter.check({ kind: "start_work", placeId: cappedPlace, message: "x", profile: build }), "Pi runs its tools without asking, so this computer's settings don't allow starting it. Set `maxRuntimeMode` to `full-access` in its policy file to allow it.");
+  assert.equal(await capped.adapter.check({ kind: "start_work", placeId: cappedPlace, message: "x", profile: build }), "The Build profile (full-access) asks for more access than this machine allows (permission ceiling: auto). Raise `maxRuntimeMode` in this computer's policy file to allow it.");
+  assert.equal(await capped.adapter.check({ kind: "start_work", placeId: cappedPlace, message: "x", profile: normal }), null);
   assert.equal(h.calls().length + capped.calls().length, 0);
 
   const noStart = harness(t, { policy: { limits: { pi: { actions: ["follow_up"] } } } }); noStart.completed(); await noStart.adapter.start();
@@ -647,7 +780,10 @@ test("settle, snooze and archive are kept by the connector", async (t) => {
 });
 
 test("the extension is installed, updated and removed only where the file is ours", async (t) => {
-  const h = harness(t, { extension: false }), path = join(h.agent, "extensions", "10and2.ts");
+  const h = harness(t), path = join(h.agent, "extensions", "10and2.ts");
+  // Or by Pi itself: `pi install npm:@self-deprecated/switchyard` loads this file alone, not the other agents' beside it.
+  const root = join(import.meta.dirname, ".."), { pi } = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+  assert.deepEqual(pi.extensions.map((f: string) => join(root, f)), [extensionSource()]);
   assert.equal(piExtensionStatus(h.agent).state, "missing");
   assert.deepEqual(installPiExtension(h.agent), { state: "installed", path });
   assert.equal(readFileSync(path, "utf8"), readFileSync(extensionSource(), "utf8"));

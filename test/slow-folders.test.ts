@@ -15,7 +15,6 @@ import { bucketOf, transcriptPaths } from "../src/cursor/paths.ts";
 import { Local, type LocalAdapter } from "../src/local.ts";
 import { OpenCodeAdapter } from "../src/opencode/adapter.ts";
 import { PiAdapter } from "../src/pi/adapter.ts";
-import { MARKER } from "../src/pi/extension.ts";
 import { viewCheck, visible, type Policy, type ProjectCheck } from "../src/policy.ts";
 import { gitRoot, group, isThere } from "../src/work.ts";
 import { FakeDb } from "./fixtures/opencode/db.ts";
@@ -44,7 +43,6 @@ async function home(t: TestContext, each: number, at: (n: number) => string, pro
   const db = new FakeDb(join(root, "opencode.db")), found: Found[] = [];
   // One write to the disk for them all: this runs beside tests that a busy Windows computer already slows.
   db.db.exec("BEGIN");
-  put(join(root, "pi", "extensions", "10and2.ts")); writeFileSync(join(root, "pi", "extensions", "10and2.ts"), `${MARKER}\n`);
   for (let n = 0; n < each * AGENTS.length; n++) {
     const cwd = join(work, at(n)), id = randomUUID(); mkdirSync(cwd, { recursive: true });
     const agent = AGENTS[n % AGENTS.length]!;

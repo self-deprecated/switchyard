@@ -16,6 +16,7 @@
  *       {"type":"settled","aborted","stopReason","text","errorMessage"?}, {"type":"question","questionId","title","options"},
  *       {"type":"question_closed","questionId"}
  *   → {"type":"answer","questionId":"…","value":"SQLite"}   ← {"type":"ack","delivered":"answer"}  (first answer wins)
+ * In a headless run of 10 & 2's own that names a limit ($TENANDTWO_PI_LIMIT), it also stops the tools that go past it.
  * status: "idle" | "busy" | "waiting" (Pi is blocked on any extension's dialog; `prompt` says which, and since when).
  */
 import { randomUUID } from "node:crypto";
@@ -42,7 +43,53 @@ function alive(pid: number): boolean {
 	}
 }
 
+// The file in `cwd` a tool may change, by its real path, or null: not one outside it, by a link either, one with another
+// name elsewhere, nor one that Git or Pi would run something from. Paths Pi may read in its own way (~, @, spaces that
+// aren't plain ones) are left out rather than guessed at.
+function ownFile(cwd: string, given: unknown): string | null {
+	if (typeof given !== "string" || !given || /^[~@]|^file:|[\u00a0\u2000-\u200a\u202f\u205f\u3000]/i.test(given)) return null;
+	try {
+		const root = fs.realpathSync.native(cwd), missing: string[] = [];
+		let at = path.resolve(cwd, given);
+		while (!fs.lstatSync(at, { throwIfNoEntry: false })) {
+			missing.unshift(path.basename(at));
+			at = path.dirname(at);
+		}
+		const file = path.join(fs.realpathSync.native(at), ...missing), parts = path.relative(root, file).split(path.sep);
+		if (path.isAbsolute(parts.join(path.sep)) || !parts[0] || parts[0] === "..") return null;
+		// Windows has other names for a file: a stream (`a:b`), a short name (`GIT~1`), dots and spaces at the end.
+		if (parts.some((p) => /^\.(?:git|pi|agents)$/i.test(p) || (WINDOWS && /[:~]|[. ]$/.test(p)))) return null;
+		const there = fs.statSync(file, { throwIfNoEntry: false });
+		return there && (!there.isFile() || there.nlink > 1) ? null : file;
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Holds a run to `limit`: Pi's own tools that read, and unless each edit needs approval, its own that edit, in the folder.
+ * Any other call is refused, since nobody is there to approve it. Not `--tools`: Pi writes a shorter tool list into the
+ * session, which then stays without them when the user opens it again (measured on 1.11.0). The approach is T3 Code's.
+ */
+function holdTo(pi: ExtensionAPI, limit: string) {
+	pi.on("tool_call", (event, c) => {
+		const own = pi.getAllTools().some((t) => t.name === event.toolName && t.sourceInfo?.source === "builtin");
+		if (own && ["read", "grep", "find", "ls"].includes(event.toolName)) return;
+		if (own && limit !== "approval-required" && ["edit", "write"].includes(event.toolName)) {
+			const input = event.input as { path?: unknown }, file = ownFile(c.cwd, input.path);
+			if (file) {
+				input.path = file;
+				return;
+			}
+		}
+		return { block: true, reason: "This computer's settings don't allow that in a session 10 & 2 runs. The user can do it in Pi, or allow more in those settings." };
+	});
+	// How the runner knows, before it sends anything (src/pi/turn.ts).
+	pi.registerCommand(`10and2-limit-${limit}`, { description: "10 & 2: what this run may do", handler: async () => {} });
+}
+
 export default function (pi: ExtensionAPI) {
+	if (process.env.TENANDTWO_PI_LIMIT) holdTo(pi, process.env.TENANDTWO_PI_LIMIT);
 	let server: net.Server | undefined;
 	let ctx: ExtensionContext | undefined;
 	let status: Status = "idle";
@@ -296,6 +343,14 @@ export default function (pi: ExtensionAPI) {
 		return typeof entry.socket === "string" && PIPE.test(entry.socket) && (await ownerAlive(entry.socket));
 	}
 
+	function registeredHere(): boolean {
+		try {
+			return JSON.parse(fs.readFileSync(regPath, "utf8")).pid === process.pid;
+		} catch {
+			return false;
+		}
+	}
+
 	// Takes this Pi's files away: its entry, then its socket's file, which closing the server removes. All of it at once and
 	// in that order, so another Pi that opens the session from then on keeps its own.
 	function forget(closed?: () => void) {
@@ -324,8 +379,9 @@ export default function (pi: ExtensionAPI) {
 			fs.mkdirSync(dir(), { recursive: true, mode: 0o700 });
 			if (await openElsewhere()) {
 				// Another Pi has this session open and stays the one Driver talks to. Both would write to the same
-				// file and split it into branches, so the user hears about it.
-				if (c.hasUI) c.ui.notify("This session is already open in another Pi. Close one of them, or your messages will end up on separate branches.", "warning");
+				// file and split it into branches, so the user hears about it. Not when it's this Pi, with the extension
+				// loaded twice (its file, and a package or a headless run's own).
+				if (c.hasUI && !registeredHere()) c.ui.notify("This session is already open in another Pi. Close one of them, or your messages will end up on separate branches.", "warning");
 				sockPath = regPath = "";
 				ctx = undefined;
 				return;

@@ -13,7 +13,6 @@ import { request, type AgentName, type Result } from "../src/request.ts";
 import { procStart } from "../src/claude/registry.ts";
 import { Store } from "../src/claude/store.ts";
 import { bucketOf, transcriptPaths } from "../src/cursor/paths.ts";
-import { MARKER } from "../src/pi/extension.ts";
 import { FakeCodex } from "./fixtures/codex/fake-daemon.ts";
 import { FakeDb } from "./fixtures/opencode/db.ts";
 import { removeDir, WINDOWS } from "./fixtures/platform.ts";
@@ -103,7 +102,6 @@ test("Pi: a send finds a newer copy of its session under another's name, and rea
   const h = home(t, "pi"), sessions = join(h.root, "pi", "sessions", "--p--"), one = randomUUID(), asking = randomUUID();
   const session = (id: string, file: string, version = 3) => put(join(sessions, `2026-12-25T10-00-00-000Z_${file}.jsonl`), [{ type: "session", version, id, cwd: h.project, timestamp: at(9) },
     ...Array.from({ length: 40 }, (_, i) => ({ type: "message", id: `${i}`, parentId: i ? `${i - 1}` : null, timestamp: at(8), message: { role: "assistant", stopReason: "stop", content: "x".repeat(5000) } }))]);
-  put(join(h.root, "pi", "extensions", "10and2.ts"), []); writeFileSync(join(h.root, "pi", "extensions", "10and2.ts"), `${MARKER}\n`);
   writeFileSync(join(h.root, "policy.json"), JSON.stringify({ projects: [h.project], actions: ["follow_up"], maxRuntimeMode: "full-access", agents: { pi: true } }));
   const others = Array.from({ length: 5 }, () => session(randomUUID(), randomUUID()));
   // The newest copy is in a format 10 & 2 doesn't know, so the send is refused; the older one alone would have been sent to.

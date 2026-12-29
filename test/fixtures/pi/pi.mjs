@@ -2,7 +2,8 @@
 // Synthetic `pi --mode rpc`: it never calls a model or reads the user's Pi configuration. It keeps sessions the way Pi
 // 1.5.1 does (<agentDir>/sessions/--<cwd>--/<ts>_<id>.jsonl) under $PI_CODING_AGENT_DIR, and records each call, title
 // (`set_session_name`) and prompt in calls.jsonl there. FAKE_PI_NEVER_ECHO=1: takes the prompt but writes nothing.
-// FAKE_PI_HOLD_MS: how long a turn takes.
+// FAKE_PI_HOLD_MS: how long a turn takes. FAKE_PI_NO_LIMIT=1: the extension never says it holds the run to its limit.
+// With `--no-session` it keeps nothing and lists two models.
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -13,7 +14,7 @@ const value = (flag) => (args.includes(flag) ? args[args.indexOf(flag) + 1] : un
 const agent = process.env.PI_CODING_AGENT_DIR;
 if (!agent || value("--mode") !== "rpc") process.exit(2);
 endWith(agent);
-appendFileSync(join(agent, "calls.jsonl"), JSON.stringify({ args, cwd: process.cwd(), pid: process.pid, headless: process.env.TENANDTWO_PI_HEADLESS ?? null }) + "\n");
+appendFileSync(join(agent, "calls.jsonl"), JSON.stringify({ args, cwd: process.cwd(), pid: process.pid, headless: process.env.TENANDTWO_PI_HEADLESS ?? null, limit: process.env.TENANDTWO_PI_LIMIT ?? null }) + "\n");
 
 const hex = () => randomBytes(4).toString("hex");
 const now = () => new Date().toISOString();
@@ -21,7 +22,7 @@ let file = value("--session"), last = null;
 if (file) {
   const lines = readFileSync(file, "utf8").trim().split(/\r?\n/).map((l) => JSON.parse(l));
   last = lines.at(-1)?.id ?? null;
-} else {
+} else if (!args.includes("--no-session")) {
   const id = value("--session-id"), cwd = process.cwd();
   const folder = join(agent, "sessions", `--${cwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`);
   mkdirSync(folder, { recursive: true });
@@ -39,6 +40,10 @@ process.stdin.on("data", (chunk) => {
   buf += chunk;
   for (let i = buf.indexOf("\n"); i !== -1; i = buf.indexOf("\n")) {
     const cmd = JSON.parse(buf.slice(0, i)); buf = buf.slice(i + 1);
+    const says = (data) => out({ id: cmd.id, type: "response", command: cmd.type, success: true, data });
+    if (cmd.type === "get_commands") says({ commands: [{ name: "10and2-limit-x", source: "prompt" }, ...(process.env.FAKE_PI_NO_LIMIT ? [] : [{ name: `10and2-limit-${process.env.TENANDTWO_PI_LIMIT}`, source: "extension" }])] });
+    if (cmd.type === "get_state") says({ model: { provider: "acme", id: "two:b" } });
+    if (cmd.type === "get_available_models") says({ models: [{ provider: "acme", id: "one", name: "One" }, { provider: "acme", id: "one-2026", name: "One" }, { provider: "acme", id: "two:b", name: "Two" }] });
     if (cmd.type === "set_session_name") {
       appendFileSync(join(agent, "calls.jsonl"), JSON.stringify({ name: cmd.name, pid: process.pid }) + "\n");
       entry({ type: "session_info", name: cmd.name.trim() });
