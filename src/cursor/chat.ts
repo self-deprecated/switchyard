@@ -106,6 +106,13 @@ export class CursorChat {
   private cached: Projection | null = null;
   /** When the transcript was last written, in whole ms. */
   private wrote = Infinity;
+  /** When 10 & 2's hook says a turn of it last finished, in ms (editor.ts): `turn_ended` comes only after the hook, or never if Cursor is closed first. */
+  private done: number | null = null;
+  /** Takes what the hook's log says, if anything. */
+  hook(finishedAt: string | null): void {
+    const at = finishedAt === null ? null : Date.parse(finishedAt);
+    if (at !== this.done) { this.done = at; this.cached = null; }
+  }
   constructor(id: string, dir: string) { this.id = id; this.dir = dir; }
 
   /** Whether both files are as they were when it was last read, so that reading it again would change nothing. */
@@ -196,6 +203,9 @@ export class CursorChat {
       else if (l.k === "a") { if (l.text) { reply = l.text; progress = l.text.slice(0, NOTE_CHARS); } }
       else if (open) end(l.status === "success" ? "completed" : l.status === "aborted" ? "cancelled" : "failed");
     }
+    // The hook runs once the reply is written, so anything written later is another turn's.
+    const { done: hooked } = this, asked = (prompt as Ask | null)?.sent ?? created;
+    if (open && reply && hooked !== null && hooked >= asked && this.wrote <= hooked + 1000) end("completed");
     // Named by which of the user's messages started the turn, which a rewrite keeps, never by a line's place.
     const ends = endsOf(this.lines.flatMap((l) => (l.k === "u" ? [l.at] : [])), created);
     // The chat's own time moves on when it's renamed too, so the last turn's is the transcript's: unless that's from before
@@ -203,7 +213,9 @@ export class CursorChat {
     // it's the turn's end, which Cursor writes only once the user's `stop` hooks are done; after longer ones a rename still
     // makes the reply new. Without a time of the chat's, it's the transcript's too.
     const wrote = this.wrote < ((prompt as Ask | null)?.sent ?? created) ? Infinity : this.wrote;
-    const updated = this.meta?.updatedAtMs ?? (wrote < Infinity ? wrote : created), ran = wrote - updated <= 60_000 ? wrote : updated;
+    const updated = this.meta?.updatedAtMs ?? (wrote < Infinity ? wrote : created);
+    // By the hook's word where it has it: `turn_ended`, written when the hook lets go, would make the reply new again.
+    const ran = !open && hooked !== null && hooked >= asked && hooked <= wrote + 1000 ? hooked : wrote - updated <= 60_000 ? wrote : updated;
     // An older one is before both: either can be a later turn's end already, that isn't in the transcript yet. Two ms apart,
     // and one less while a turn is open, so what's written next leaves each after those that were before it.
     const before = (n: number) => Math.min(ends[n]!, Math.min(wrote, updated) - 2 * (asks - 1 - n) + (open ? 1 : 0));

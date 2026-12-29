@@ -1,15 +1,17 @@
-// The Cursor editor's agent chats, through Cursor's own hooks (extensions/cursor/10and2.mjs; measured against Cursor
-// 3.27): the hook keeps a private log of each chat, and waits once a chat has finished so words can go in as its next
-// message. Cursor offers nothing else to other programs: its CLI can't open an editor chat, and its remote control is
-// for its own phone app. So a chat is known from its first message after the hook is installed, one that's working takes
-// nothing until it's done, and what it asks in the middle (a question, a permission) isn't seen.
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+// Cursor's open chats, in its editor and in a terminal, through Cursor's own hooks (extensions/cursor/10and2.mjs; measured
+// against Cursor 3.27 and its CLI 2026.12.23): the hook keeps a private log of each chat, and waits once a chat has
+// finished so words can go in as its next message. Words for one that's working are left for the hook to take as the turn
+// ends. An editor chat is known from its first message after the hook is installed; what either asks in the middle (a
+// question, a permission) isn't told to hooks, so isn't seen. Cursor's own way in, its agent host's socket
+// (`agent.v1.AgentHostService`), is undocumented and on only for the accounts Cursor picks (read in 3.36.19).
+import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { JsonLines, project, type Msg, type Projection } from "../acp/session.ts";
 import { talk } from "../pi/bridge.ts";
 import { pidState } from "../claude/registry.ts";
+import { digestOf, newest, type Write } from "../typed.ts";
 import { replaceFile } from "../util.ts";
 
 /** The first line of 10 & 2's copy: a file without it is someone else's and is never replaced or removed. */
@@ -81,7 +83,7 @@ export function uninstallCursorHook(cursorDir: string): void {
   if (read(installedPath(cursorDir))?.startsWith(MARKER)) rmSync(hookDir(cursorDir), { recursive: true, force: true });
 }
 
-type Event = { e: string; at: string; gen: string | null; text?: string; roots?: unknown; status?: string };
+type Event = { e: string; at: string; gen: string | null; cli?: true; text?: string; roots?: unknown; status?: string };
 type Waiting = { pid: number; socket: string; token: string };
 
 export class EditorChat {
@@ -107,8 +109,14 @@ export class EditorChat {
   get updatedAt(): string { return this.events.at(-1)?.at ?? new Date(0).toISOString(); }
   get createdAt(): string { return this.events[0]?.at ?? this.updatedAt; }
   get closed(): boolean { return this.events.at(-1)?.e === "closed"; }
-  /** A turn has started and its end hasn't been told. */
-  get busy(): boolean { return this.events.findLastIndex((e) => e.e === "ask") > this.events.findLastIndex((e) => e.e === "end" || e.e === "closed"); }
+  /** A turn has started and its end hasn't been told. In a terminal, words the hook gave start one with no prompt hook. */
+  get busy(): boolean { return this.events.findLastIndex((e) => e.e === "ask" || (e.e === "sent" && !!e.cli)) > this.events.findLastIndex((e) => e.e === "end" || e.e === "closed"); }
+  /** It's a chat of Cursor's CLI, listed from its own files (chat.ts). */
+  get cli(): boolean { return this.events.some((e) => e.cli); }
+  /** When its last turn finished, if that's the last thing told of it. */
+  get finishedAt(): string | null { const e = this.events.findLast((e) => e.e !== "closed" && e.e !== "said"); return e?.e === "end" && e.status === "completed" ? e.at : null; }
+  /** What was typed in it. The editor's prompt hook tells of 10 & 2's own words too, which the ledger knows (typed.ts). */
+  get writes(): Write[] { return newest(this.events.flatMap((e) => e.e === "ask" && e.text?.trim() ? [{ at: e.at, digest: digestOf(e.text), desk: true }] : [])); }
   private view() {
     if (this.cached) return this.cached;
     const msgs: Msg[] = [];
@@ -127,7 +135,7 @@ export class EditorChat {
   get asks(): string[] { return this.view().msgs.flatMap((m) => m.k === "u" ? [m.text] : []); }
 }
 
-export type Sent = "ok" | "unknown" | "moved on" | "unreachable";
+export type Sent = "ok" | "unknown" | "moved on" | "unreachable" | "busy";
 
 export class CursorEditor {
   readonly dir: string;
@@ -156,23 +164,48 @@ export class CursorEditor {
     } catch { return null; }
   }
   reachable(id: string): boolean { return this.waiting(id) !== null; }
-  /** Sends words as the chat's next message. It counts once Cursor's own prompt hook has told of them. */
-  async send(chat: EditorChat, words: string, timeoutMs: number): Promise<Sent> {
-    const w = this.waiting(chat.id);
-    if (!w) return "unreachable";
+  get(id: string): EditorChat | undefined { return this.chats.get(id); }
+  /**
+   * Sends words as the chat's next message: to the hook that waits, or left for it when the chat is working. `asksSince`
+   * reads a terminal chat's own transcript for the messages after the first `n`, as no hook tells of these there.
+   */
+  async send(chat: EditorChat, words: string, timeoutMs: number, asksSince?: (n: number) => string[]): Promise<Sent> {
     chat.read();
-    const before = chat.asks.length, end = Date.now() + timeoutMs;
-    const r = await talk(w.socket, { id: randomUUID(), type: "user", token: w.token, text: words }, Math.min(timeoutMs, 10_000));
-    if (r === "unreachable") return "unreachable";
-    if (r !== "silent" && r?.type !== "ack") return "moved on";
-    while (Date.now() < end) {
-      chat.read();
-      const asks = chat.asks.slice(before);
+    const since = asksSince ?? ((n: number) => { chat.read(); return chat.asks.slice(n); }), before = since(0).length, w = this.waiting(chat.id);
+    if (!w) {
+      if (!chat.busy) return "unreachable";
+      const left = await this.leave(chat.id, words, timeoutMs);
+      if (left) return left;
+    } else {
+      const r = await talk(w.socket, { id: randomUUID(), type: "user", token: w.token, text: words }, Math.min(timeoutMs, 10_000));
+      if (r === "unreachable") return "unreachable";
+      if (r !== "silent" && r?.type !== "ack") return "moved on";
+    }
+    // It counts once Cursor's own prompt hook, or the transcript, has told of them.
+    for (const end = Date.now() + timeoutMs; Date.now() < end; await new Promise((r) => setTimeout(r, 50))) {
+      const asks = since(before);
       if (asks.includes(words.trim())) return "ok";
-      // Cursor drops it when something newer was typed there first.
-      if (asks.length) return "moved on";
-      await new Promise((r) => setTimeout(r, 50));
+      // The editor drops it when something newer was typed there first; a terminal runs both.
+      if (asks.length && !asksSince) return "moved on";
     }
     return "unknown";
+  }
+  /**
+   * Leaves words for a working chat's hook to take as its turn ends, for `timeoutMs`; null once it has. Never longer: a
+   * message that turned up hours on, once its sender had given up, would be worse than none. Taking them and taking them
+   * back are both a rename of the one file, so it's one or the other.
+   */
+  private async leave(id: string, words: string, timeoutMs: number): Promise<Sent | null> {
+    const dir = join(this.dir, "outbox"), path = join(dir, `${id}.json`), own = `${path}.${randomUUID()}`, until = Date.now() + timeoutMs;
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    // One left by a sender that's gone would block the rest.
+    try { if (JSON.parse(readFileSync(path, "utf8")).until < Date.now()) rmSync(path, { force: true }); } catch { /* none */ }
+    writeFileSync(own, JSON.stringify({ text: words, until }), { mode: 0o600 });
+    // Whole or not at all, and never over another's.
+    try { linkSync(own, path); } catch { return "busy"; } finally { rmSync(own, { force: true }); }
+    for (; Date.now() < until; await new Promise((r) => setTimeout(r, 50))) if (!existsSync(path)) return null;
+    try { renameSync(path, own); } catch { return null; }
+    rmSync(own, { force: true });
+    return "busy";
   }
 }

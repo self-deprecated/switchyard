@@ -1,9 +1,9 @@
-// Cursor's CLI agent (`cursor-agent`, measured on 2026.11.19) as a work system. Its chats are read from their own files
+// Cursor's CLI agent (`cursor-agent`, measured on 2026.12.23) as a work system. Its chats are read from their own files
 // (chat.ts): `meta.json` for where and when, the transcript for what was said. A chat a Cursor process has open (its
-// `store.db` held by `cursor-agent`, open.ts) can't be reached from outside, so it's listed but not sent to. A chat
-// nothing has open is continued, and new work started, by a detached `cursor-agent -p --resume <id>` of 10 & 2's own,
-// within this computer's ceiling. Settle, snooze and archive are kept here (cursor.db), as Cursor has none. The Cursor
-// editor's own chats are listed too once 10 & 2's hook is installed there (editor.ts), and take words once they're done.
+// `store.db` held by `cursor-agent`, open.ts) is reached through 10 & 2's hook, if it's installed (editor.ts): as its next
+// message once it's done, or as the turn it's on ends. A chat nothing has open is continued, and new work started, by a
+// detached `cursor-agent -p --resume <id>` of 10 & 2's own, within this computer's ceiling. Settle, snooze and archive are
+// kept here (cursor.db), as Cursor has none. The Cursor editor's own chats are listed and reached by the same hook.
 import { watch, existsSync, readdirSync, statSync, mkdirSync, openSync, closeSync, unlinkSync } from "node:fs";
 import type { FSWatcher } from "node:fs";
 import { basename, join, resolve, sep } from "node:path";
@@ -16,6 +16,7 @@ import { isOverlay, Store } from "../claude/store.ts";
 import { pidState, procStart, sessionId } from "../claude/registry.ts";
 import { spawnCommand } from "../command.ts";
 import type { ThreadDocContext } from "../documents.ts";
+import type { Write } from "../typed.ts";
 import { addWorktree, earlierThan, finished, firstAsk, folderOf, gitRoot, isThere, lastActive, seenFolders, Soon, whenEnded, type Held, type Stamp } from "../work.ts";
 import { CursorChat, PROMPT_CHARS } from "./chat.ts";
 import { bucketOf, cursorConfigDir, cursorDataDir } from "./paths.ts";
@@ -46,15 +47,16 @@ export type Options = {
 
 const hash = (s: string) => createHash("sha256").update(s).digest("hex");
 const UNKNOWN: Receipt = { ok: false, unknown: true, error: "I can't tell whether Cursor received that. 10 & 2 won't send it again." };
-const OPEN = "It's open in Cursor, which 10 & 2 can't send to yet. Say it there, or close it there and ask again.";
+const OPEN = "It's open in Cursor, where 10 & 2 can't reach it now. Say it there, or close it there and ask again. With 10 & 2's Cursor hook, a chat opened after that takes messages.";
 const NOT_CURSOR = "`cursor-agent` on this machine is now the Grok Build CLI, which 10 & 2 can't run yet. `cursor-agent update --channel cursor` goes back to Cursor's.";
 const NOT_STARTED = "10 & 2 couldn't start Cursor's CLI (cursor-agent) on this machine. Check that `cursor-agent` is installed and on PATH.";
 const TOO_OLD = `Before ${REFUSES}, 10 & 2 can't be sure Cursor refuses edits that need approval, as this computer's settings ask. Update it (cursor-agent update), or raise \`maxRuntimeMode\` to \`auto-accept-edits\` in its policy file.`;
 const MODELS_MS = 6 * 3600_000;
 
 /** `seen`: which read of the chat it was made from (`CursorChat.seen`). */
-type Row = { chat: CursorChat; seen: Stamp | null; editor?: undefined; cwd: string; open: boolean; item: WorkItem } | { chat?: undefined; editor: EditorChat; cwd: string; open: boolean; item: WorkItem };
-const WORKING = "It's still working in Cursor, which takes nothing from 10 & 2 until it's done. Ask again then, or say it there.";
+type Row = { chat: CursorChat; seen: Stamp | null; /** What the hook had told of it. */ told: string | null; editor?: undefined; cwd: string; open: boolean; item: WorkItem } | { chat?: undefined; editor: EditorChat; cwd: string; open: boolean; item: WorkItem };
+const WORKING = "It's still working in Cursor, which takes a message only as its turn ends, so nothing was sent. Ask again then, or say it there.";
+const NO_STEER = "It's open in Cursor, and this computer doesn't let 10 & 2 send to open chats.";
 const UNREACHED = "10 & 2 can't reach that chat in Cursor now. Say something in it there first.";
 /** The replies and asks a chat holds, whichever way it was read. */
 const projectionOf = (r: Row) => (r.editor ?? r.chat).projection;
@@ -184,7 +186,7 @@ export class CursorAdapter implements Adapter {
       }
     }
     for (const id of this.chats.keys()) if (!seen.has(id)) this.chats.delete(id);
-    const next = new Map<string, Row>();
+    const next = new Map<string, Row>(), hooked = policy.cursor ? this.editor.scan(cutoff, only) : [];
     for (const [id, chat] of this.chats) {
       const row = this.rowOf(chat, open.has(id), runs.has(id), cutoff, folders, kept?.get(id));
       if (!row) continue;
@@ -192,8 +194,8 @@ export class CursorAdapter implements Adapter {
       // Its folder: Cursor rewrites meta.json there as the chat changes, and its WAL comes and goes as it's opened.
       wanted.add(chat.dir);
     }
-    for (const chat of policy.cursor ? this.editor.scan(cutoff, only) : []) {
-      const row = next.has(chat.id) ? null : this.editorRow(chat, folders);
+    for (const chat of hooked) {
+      const row = chat.cli || next.has(chat.id) ? null : this.editorRow(chat, folders);
       if (row) next.set(chat.id, row);
     }
     for (const dir of this.editor.dirs()) if (existsSync(dir)) wanted.add(dir);
@@ -243,6 +245,7 @@ export class CursorAdapter implements Adapter {
       const { chat } = was, held = this.held(chat), ours = !!this.store.run(id);
       if (statSync(join(chat.dir, "meta.json")).mtimeMs < cutoff && !held && !ours) return false;
       if (!chat.unchanged()) chat.read(this.dataDir);
+      this.editor.get(id)?.read();
       row = this.rowOf(chat, held, ours, cutoff, folders, early === undefined ? was : undefined);
     }
     if (!row || (early !== undefined && (row.open || !finished(row.item)))) return false;
@@ -260,14 +263,16 @@ export class CursorAdapter implements Adapter {
   /** A CLI chat's row, or null for one 10 & 2 doesn't list. `held`: a Cursor has it open; `ours`: 10 & 2 runs it. `was`: the one it had, kept while all it's made from is as it was. */
   private rowOf(chat: CursorChat, held: boolean, ours: boolean, cutoff: number, folders: ReturnType<typeof seenFolders>, was?: Row): Row | null {
     const { id, meta: m } = chat, cwd = m?.cwd;
+    const log = this.editor.get(id), told = log ? `${log.finishedAt} ${log.busy}` : null;
     // A subagent's chat belongs to its parent's turn; one with nothing said yet isn't work.
     if (!this.opts.policy.cursor || !m || m.isSubagent || !cwd || !folders(cwd)) return null;
-    if (was?.chat && was.chat === chat && was.seen === chat.seen && chat.seen && !ours && was.open === held && was.item.group === folders(cwd)!.group
+    if (was?.chat && was.chat === chat && was.seen === chat.seen && chat.seen && was.told === told && !ours && was.open === held && was.item.group === folders(cwd)!.group
       && !(was.item.snoozedUntil && Date.parse(was.item.snoozedUntil) <= this.now()) && Date.parse(was.item.updatedAt) >= cutoff) return was;
     // The chat is filed under its folder's hash: one filed elsewhere isn't where its meta says.
     if (basename(join(chat.dir, "..")) !== bucketOf(cwd)) return null;
     const overlay = this.store.overlay(id);
     if (overlay.archived) return null;
+    chat.hook(log?.finishedAt ?? null);
     const run = ours ? this.store.run(id) : undefined, p = chat.projection;
     if (!m.hasConversation && !run && !held) return null;
     const updatedAt = new Date(m.updatedAtMs ?? m.createdAtMs).toISOString();
@@ -282,7 +287,7 @@ export class CursorAdapter implements Adapter {
       snoozedUntil: overlay.snoozedUntil && Date.parse(overlay.snoozedUntil) > this.now() && !newer(overlay.snoozedAt) ? overlay.snoozedUntil : null,
       parentId: null, pendingQuestion: false, questionId: null, lastRunAt, wroteAt: p.prompt ? updatedAt : null, createdAt: new Date(m.createdAtMs).toISOString(),
     };
-    return { chat, seen: chat.seen, cwd, open: held && !run, item };
+    return { chat, seen: chat.seen, told, cwd, open: held && !run, item };
   }
   private refreshPlaces(folders: ReturnType<typeof seenFolders>) {
     const roots = new Set([...this.rows.values()].flatMap((row) => folders(row.cwd)?.root ?? []));
@@ -386,6 +391,10 @@ export class CursorAdapter implements Adapter {
     return r.chat.first ? firstAsk(r.chat.first, new Date(r.chat.meta!.createdAtMs).toISOString(), true) : null;
   }
   async markRead(): Promise<"unsupported"> { return "unsupported"; }
+  /** What was typed in a chat, from the hook's log: a transcript has Cursor's own notices as the user's messages too. */
+  personWrites(id: string): Write[] { return this.editor.get(id)?.writes ?? []; }
+  /** Only the editor's hook tells of 10 & 2's own words as typed. */
+  sendLeftOut(action: Action): boolean { return action.kind === "start_work" || (action.kind === "follow_up" && !this.rows.get(action.itemId)?.editor); }
   watch(onChange: (ids: string[], urgent: boolean) => void): () => void {
     this.listeners.add(onChange); this.watchHeld();
     return () => { this.listeners.delete(onChange); this.watchHeld(); };
@@ -426,9 +435,10 @@ export class CursorAdapter implements Adapter {
     return "10 & 2 can't stop that Cursor chat.";
   }
   private followUpRefusal(id: string, row: Row, check?: ProjectCheck): string | null {
-    if (row.editor) return !steers(this.opts.policy, "cursor") ? "It's open in Cursor, and this computer doesn't let 10 & 2 send to open chats." : row.item.status === "running" ? WORKING : this.editor.reachable(id) ? null : UNREACHED;
+    const reached = () => this.editor.reachable(id) || !!this.editor.get(id)?.busy;
+    if (row.editor) return !steers(this.opts.policy, "cursor") ? NO_STEER : reached() ? null : UNREACHED;
     if (this.store.run(id)) return "10 & 2 is already running that chat, or can't yet tell that its last run ended.";
-    if (row.open) return OPEN;
+    if (row.open) return !steers(this.opts.policy, "cursor") ? NO_STEER : reached() ? null : OPEN;
     if (!isThere(row.cwd, check)) return "That chat's folder isn't on this computer anymore.";
     return null;
   }
@@ -453,8 +463,8 @@ export class CursorAdapter implements Adapter {
     }
     if (action.kind === "stop") return this.tracked(this.stopChat(action.itemId, key, digest));
     if (action.kind === "follow_up") {
-      const { editor } = this.rows.get(action.itemId)!;
-      if (editor) return this.tracked(this.tell(editor, action.message, key, digest));
+      const row = this.rows.get(action.itemId)!, open = row.editor ?? (row.open ? this.editor.get(action.itemId) : undefined);
+      if (open) return this.tracked(this.tell(open, row.chat, action.message, key, digest));
       if (!this.store.begin(key, digest, action.itemId)) return this.repeat(key, digest) ?? { ok: false, error: "10 & 2 is already running that chat." };
       return this.tracked(this.launch(action, key, action.itemId, this.rows.get(action.itemId)!.cwd));
     }
@@ -470,11 +480,12 @@ export class CursorAdapter implements Adapter {
     try { return await pending; } finally { this.writes.delete(pending); }
   }
 
-  /** Words to a finished chat in the editor, as its next message. */
-  private async tell(chat: EditorChat, message: string, key: string, digest: string): Promise<Receipt> {
+  /** Words to an open chat, as its next message: the editor's, or `cli` in a terminal, which keeps them cut as `launch` says. */
+  private async tell(chat: EditorChat, cli: CursorChat | undefined, message: string, key: string, digest: string): Promise<Receipt> {
     if (!this.store.begin(key, digest)) return this.repeat(key, digest) ?? UNKNOWN;
-    const sent = await this.editor.send(chat, message, this.opts.acceptanceTimeoutMs ?? 30_000);
-    const receipt = this.store.finish(key, sent === "ok" ? { ok: true } : sent === "unknown" ? UNKNOWN : { ok: false, error: sent === "unreachable" ? UNREACHED : "That chat has moved on in Cursor. Nothing was sent. Check it before replying." });
+    const sent = await this.editor.send(chat, message, this.opts.acceptanceTimeoutMs ?? 30_000,
+      cli && ((n) => { cli.read(this.dataDir); const kept = message.trim().slice(0, PROMPT_CHARS).trim(); return cli.asksSince(n).map((a) => a === kept ? message.trim() : a); }));
+    const receipt = this.store.finish(key, sent === "ok" ? { ok: true } : sent === "unknown" ? UNKNOWN : { ok: false, error: sent === "unreachable" ? cli ? OPEN : UNREACHED : sent === "busy" ? WORKING : "That chat has moved on in Cursor. Nothing was sent. Check it before replying." });
     this.scan();
     return receipt;
   }
