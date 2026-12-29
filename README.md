@@ -8,8 +8,8 @@ and sends them your messages, whichever agent you use.
 It's the part of [10 & 2](https://10and2.app) and [Slipway](https://slipway.link) that talks to your agents. You can also
 build on it yourself.
 
-**Works with** Claude Code, Codex, Copilot CLI, GitHub Copilot in VS Code, Cursor, Antigravity CLI, OpenCode, Pi, T3 Code
-and Gemini CLI, on Linux, macOS and Windows.
+**Works with** Claude Code, Codex, Copilot CLI, GitHub Copilot in VS Code, Cursor and Grok Build, Antigravity CLI, OpenCode,
+Pi, T3 Code and Gemini CLI, on Linux, macOS and Windows.
 
 ## Do you need to install it?
 
@@ -60,7 +60,8 @@ Ask me which agents and projects to allow before you change anything.
    switchyard install cursor     # or copilot, pi, opencode
    ```
 
-   Antigravity on Linux needs [one setting](docs/agents.md) instead. The other agents need nothing.
+   Antigravity on Linux needs [one setting](docs/agents.md) instead. The other agents need nothing, nor does Grok Build, which
+   Cursor has become.
 
 4. **Check it.** This lists your Codex sessions:
 
@@ -74,21 +75,22 @@ For Slipway, finish with `slipway connect`, which passes your replies on while i
 
 ## What works with each agent
 
-✓ works · ◐ works with a limit · ✗ not yet. [The limits, agent by agent](docs/agents.md).
+✓ works · ◐ works with a limit · ✗ not yet. The Cursor column covers Grok Build too, which has none of its limits.
+[The limits, agent by agent](docs/agents.md).
 
 | | T3 Code | Codex | Claude Code | VS Code | OpenCode | Copilot CLI | Pi | Cursor | Antigravity | Gemini CLI |
 | --- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
 | **Reading** | | | | | | | | | | |
 | List sessions, read replies | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| See its question | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ◐ | ✗ | ✓ | ✗ |
-| Tell a question from a permission | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ◐ | ✗ | ✓ | ✗ |
-| Test, build and lint results | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✓ | ✗ |
+| See its question | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ◐ | ✓ | ✓ | ✗ |
+| Tell a question from a permission | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ◐ | ◐ | ✓ | ✗ |
+| Test, build and lint results | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ◐ | ✓ | ✗ |
 | When you last typed | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ◐ | ✓ | ✗ |
 | **Sending** | | | | | | | | | | |
 | Message an open, idle session | ✓ | ✓ | ✓ | ✓ | ◐ | ◐ | ◐ | ◐ | ◐ | ✗ |
 | Message it while it's working | ◐ | ◐ | ✓ | ✓ | ◐ | ◐ | ◐ | ◐ | ◐ | ✗ |
 | Continue a closed session | ◐ | ✓ | ✓ | ◐ | ✓ | ✓ | ◐ | ◐ | ✓ | ✓ |
-| Answer its question | ✓ | ◐ | ✓ | ✓ | ◐ | ◐ | ◐ | ✗ | ◐ | ✗ |
+| Answer its question | ✓ | ◐ | ✓ | ✓ | ◐ | ◐ | ◐ | ◐ | ◐ | ✗ |
 | **Control** | | | | | | | | | | |
 | Stop a run | ✓ | ◐ | ◐ | ✓ | ◐ | ◐ | ◐ | ◐ | ◐ | ◐ |
 | Start new work | ✓ | ✓ | ✓ | ◐ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |

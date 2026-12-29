@@ -22,8 +22,8 @@ npm ls -g --depth=0
 
 Node has to be 22.13 or newer. If it isn't, stop and ask how the user would like to update it.
 
-See which of these commands exist: `claude`, `codex`, `copilot`, `code`, `cursor-agent`, `agy`, `opencode`, `pi`, `t3`,
-`gemini`. Then see which of the tools that use Switchyard are here: `10and2`, `slipway`.
+See which of these commands exist: `claude`, `codex`, `copilot`, `code`, `cursor-agent`, `grok`, `agy`, `opencode`, `pi`,
+`t3`, `gemini`. Then see which of the tools that use Switchyard are here: `10and2`, `slipway`.
 
 If there's a `switchyard` command already, `switchyard --version` says which. One that only prints how to use the command is an
 old one. Find where it came from before you replace it: another tool may have installed it for itself.
@@ -56,7 +56,7 @@ example from nvm.
 ## 4. Write the policy
 
 The names for `agents` are `claude`, `codex`, `copilot`, `vscode`, `cursor`, `antigravity`, `opencode`, `pi`, `t3` and
-`gemini`. This allows reading and sending for two agents in one project:
+`gemini`. Grok Build is `cursor`, which it used to be. This allows reading and sending for two agents in one project:
 
 ```json
 {
@@ -79,7 +79,7 @@ Only for agents in the policy, and only if it may send:
 | Agent | What to do |
 | --- | --- |
 | `copilot` | `switchyard install copilot`. The user restarts Copilot, and says yes if it asks to launch the extension |
-| `cursor` | `switchyard install cursor`. The user restarts Cursor in open terminals |
+| `cursor` | Nothing for Grok Build (`grok --version` says 2 or newer). For Cursor's editor or `cursor-agent`: `switchyard install cursor`. The user restarts Cursor in open terminals |
 | `pi` | `switchyard install pi`. The user restarts Pi |
 | `opencode` | Version 1 only (`opencode --version`): `switchyard install opencode`. The user restarts OpenCode |
 | `antigravity` | On Linux only: the user sets Shared Server to `auto-start` in Antigravity's `/config`, and restarts it |

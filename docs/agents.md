@@ -12,7 +12,8 @@ Switchyard never approves a permission for you, with any agent.
 | T3 Code | T3 Code running | `t3` on the PATH, or the desktop app. `T3_CLI` names another one, and `T3_URL` its local address |
 | Antigravity | **Linux:** set Shared Server to `auto-start` in its `/config`, then restart it. macOS and Windows: nothing | Nothing |
 | Copilot CLI | `switchyard install copilot`, then restart it and say yes if it asks to launch the extension | Nothing |
-| Cursor | `switchyard install cursor`, then restart open terminals | Version 2026.12.23 or newer at `approval-required` |
+| Grok Build | Nothing | Nothing |
+| Cursor, before Grok Build | `switchyard install cursor`, then restart open terminals | Version 2026.12.23 or newer at `approval-required` |
 | Pi | `switchyard install pi`, then restart it | Nothing |
 | OpenCode | **Version 2:** nothing. **Version 1:** `switchyard install opencode`, then restart it | Nothing |
 | Gemini CLI | Can't be reached: close the session first | Nothing |
@@ -43,9 +44,15 @@ so you never have two copies listening.
   access than `maxRuntimeMode` are refused.
 - **Pi:** a session you opened needs the extension. A closed one is continued with nothing installed, unless a Pi without
   the extension is running, as that could have it open. Runs Switchyard started can be messaged and stopped either way.
-- **Cursor:** an open chat, in the editor or a terminal, needs the hook, which also says when you last typed. A message to
-  one that's working goes in as its turn ends, or is refused if that takes over 30 seconds. Only terminal chats can be
-  continued once closed. Only runs Switchyard started can be stopped. Its newer Grok Build program isn't supported yet.
+- **Cursor and Grok Build:** Cursor became Grok Build in November 2026, and both are `cursor` here.
+  - **Grok Build:** everything works, with nothing to install. What a message starts can only do what `maxRuntimeMode`
+    allows. By default that's reading and asking.
+    On Windows, a message to a session that's in one long step is refused after 30 seconds, with nothing sent.
+  - **Cursor's own terminal program:** an open chat needs the extension to take messages. One sent while it's working goes in
+    as its turn ends, or is refused if that takes over 30 seconds. Its questions can be seen, but have to be answered there.
+    Only runs Switchyard started can be stopped.
+  - **The editor:** the extension is needed for its chats, which can't be continued once closed. Where Cursor has turned on
+    its background service for your account, its questions can be answered and its runs stopped too.
 - **Antigravity:** on Linux, an open session needs Shared Server set to `auto-start` in Antigravity's `/config`, and a
   restart. macOS and Windows need nothing. What a message starts is held to `maxRuntimeMode`: at `approval-required`, its
   edits and commands wait for you in the terminal. A question can't be answered from here if its turn runs with more access
@@ -56,6 +63,6 @@ When Switchyard runs an agent itself, what the agent may do is held to the polic
 
 - **Pi** can only read by default. From `auto-accept-edits` it can also edit files in the project, and only `full-access`
   lets it run commands.
-- **Cursor** can't ask anyone, so what needs your approval is refused.
+- **Cursor and Grok Build** can't ask anyone, so what needs your approval is refused.
 
 `MINIMUM` in the package lists the oldest version of each agent that each feature was measured with.
