@@ -29,7 +29,12 @@ import { NOT_STARTED } from "./turn.ts";
 
 /** One session as a source read it. */
 export type Found = {
-  id: string; cwd: string; title: string | null; createdAt: string | null; mtimeMs: number;
+  id: string; cwd: string;
+  /** The project it's shown (or hidden) and grouped by, where that isn't its folder: a worktree kept outside it (VS Code's). */
+  root?: string;
+  /** The agent's own id for it, where `id` is another program's (VS Code's). */
+  loadAs?: string;
+  title: string | null; createdAt: string | null; mtimeMs: number;
   /** The agent's own session folder (Copilot session-state/<id>, Gemini tmp/<project>), if any. */
   sessionDir?: string;
   projection: Projection;
@@ -49,7 +54,7 @@ export type Found = {
 export type Which = { look?: boolean; only?: undefined } | { only: string; look?: undefined };
 
 export interface Source {
-  readonly agent: "gemini" | "copilot" | "antigravity";
+  readonly agent: "gemini" | "copilot" | "antigravity" | "vscode";
   /** As the user says it: "Gemini CLI". */
   readonly name: string;
   /** The agent's ACP mode, as its program and arguments. */
@@ -138,6 +143,7 @@ const questionText = (q: Question) => `${q.title}${q.options.length ? ` Options:
 /** The narrower of two runtime modes. */
 const lower = (a: RuntimeMode, b: RuntimeMode): RuntimeMode => RUNTIME_MODES.indexOf(a) <= RUNTIME_MODES.indexOf(b) ? a : b;
 
+const rootOf = (f: Found) => f.root ?? f.cwd;
 type Row = { found: Found; open: boolean; unsure: boolean; live: Reach | null; item: WorkItem };
 
 export class AcpAdapter implements Adapter {
@@ -225,7 +231,7 @@ export class AcpAdapter implements Adapter {
     if (!listing && !pids) return undefined;
     const runs = this.store.runs(), asked = pids ? runsAsked(runs) : [], seen = seenFolders(this.opts.policy);
     const waits = [asked.length ? pids!.ready(asked) : undefined,
-      listing?.ready(() => this.sessions(this.cutoff(), new Set(runs.filter((r) => r.pid).map((r) => r.sessionId)), true).some((f) => f.started && seen(f.cwd) && this.source.asks!(f)))].filter((w) => !!w);
+      listing?.ready(() => this.sessions(this.cutoff(), new Set(runs.filter((r) => r.pid).map((r) => r.sessionId)), true).some((f) => f.started && seen(rootOf(f)) && this.source.asks!(f)))].filter((w) => !!w);
     return waits.length ? Promise.all(waits) : undefined;
   }
   /**
@@ -348,7 +354,7 @@ export class AcpAdapter implements Adapter {
   }
   /** The rows of these sessions, of those that are listed. `keep`: one is kept while all it's made from is as it was. */
   private rowsOf(sessions: Found[], running: Map<string, number>, cutoff: number, seen: ReturnType<typeof seenFolders>, keep: boolean): Map<string, Row> {
-    const policy = this.opts.policy, agent = this.source.agent, found = sessions.filter((f) => f.started && seen(f.cwd));
+    const policy = this.opts.policy, agent = this.source.agent, found = sessions.filter((f) => f.started && seen(rootOf(f)));
     const open = this.source.open(found, new Set(running.values()));
     const lives = this.source.live?.() ?? new Map<string, Reach>();
     const next = new Map<string, Row>();
@@ -361,7 +367,7 @@ export class AcpAdapter implements Adapter {
       const elsewhere = !running.has(f.id) && !(ranAt !== null && f.mtimeMs <= ranAt + 3000);
       const p = f.projection, isOpen = !!live || (open.has(f.id) && elsewhere), unsure = !isOpen && elsewhere && !!this.source.unsure?.has(f.id);
       const was = keep ? this.rows.get(f.id) : undefined;
-      if (was?.found === f && !was.live && !live && was.open === isOpen && was.unsure === unsure && was.item.group === seen(f.cwd)!.group
+      if (was?.found === f && !was.live && !live && was.open === isOpen && was.unsure === unsure && was.item.group === seen(rootOf(f))!.group
         && !(was.item.snoozedUntil && Date.parse(was.item.snoozedUntil) <= this.now()) && Date.parse(was.item.updatedAt) >= cutoff) { next.set(f.id, was); continue; }
       const overlay = this.store.overlay(f.id);
       if (overlay.archived) continue;
@@ -374,9 +380,9 @@ export class AcpAdapter implements Adapter {
       if (!isOpen && !running.has(f.id) && Date.parse(updatedAt) < cutoff) continue;
       const lastRunAt = p.lastRunAt;
       const newer = (at: string | null) => !!at && !!lastRunAt && lastRunAt > at;
-      const title = f.title ?? this.remembered(f.id).title ?? (p.first ? shortTitle(p.first.text) : null) ?? `a ${this.source.name} session in ${seen(f.cwd)!.group}`;
+      const title = f.title ?? this.remembered(f.id).title ?? (p.first ? shortTitle(p.first.text) : null) ?? `a ${this.source.name} session in ${seen(rootOf(f))!.group}`;
       const item: WorkItem = {
-        id: f.id, title, group: seen(f.cwd)!.group,
+        id: f.id, title, group: seen(rootOf(f))!.group,
         status: pending ? "waiting" : busy ? "running" : p.status,
         updatedAt, settled: !!overlay.settledAt && !newer(overlay.settledAt), settledAt: overlay.settledAt,
         snoozedUntil: overlay.snoozedUntil && Date.parse(overlay.snoozedUntil) > this.now() && !pending && !newer(overlay.snoozedAt) ? overlay.snoozedUntil : null,
@@ -388,7 +394,7 @@ export class AcpAdapter implements Adapter {
     return next;
   }
   private refreshPlaces(seen: ReturnType<typeof seenFolders>) {
-    const roots = new Set([...this.rows.values()].flatMap((row) => seen(row.found.cwd)?.root ?? []));
+    const roots = new Set([...this.rows.values()].flatMap((row) => seen(rootOf(row.found))?.root ?? []));
     this.roots.clear();
     // A visible subfolder must not grant a launch into its hidden repository parent.
     for (const root of roots) if (seen(root)) this.roots.set(hash(root).slice(0, 12), root);
@@ -434,7 +440,7 @@ export class AcpAdapter implements Adapter {
     if (!this.loaded || this.closed || !this.opts.policy[agent] || !allows(this.opts.policy, "start_work", agent)) return [];
     const roots = [...this.roots].filter(([, root]) => check(this.opts.policy, root));
     if (!roots.length) return [];
-    const latest = lastActive([...this.rows.values()].map((r) => ({ cwd: r.found.cwd, at: r.item.updatedAt })), undefined, check);
+    const latest = lastActive([...this.rows.values()].map((r) => ({ cwd: rootOf(r.found), at: r.item.updatedAt })), undefined, check);
     const counts = new Map<string, number>();
     for (const [, root] of roots) counts.set(basename(root), (counts.get(basename(root)) ?? 0) + 1);
     return roots.map(([id, root]) => ({ id, name: basename(root) + ((counts.get(basename(root)) ?? 0) > 1 ? ` (${id})` : ""), folder: folderOf(root),
@@ -444,12 +450,12 @@ export class AcpAdapter implements Adapter {
   async list(): Promise<WorkItem[]> { await this.fresh(); return [...this.rows.values()].map((r) => ({ ...r.item })); }
   private row(id: string): Row {
     const row = this.rows.get(id);
-    if (!row || !visible(this.opts.policy, row.found.cwd)) throw new Error("That session isn't visible to 10 & 2.");
+    if (!row || !visible(this.opts.policy, rootOf(row.found))) throw new Error("That session isn't visible to 10 & 2.");
     return row;
   }
   docContext(id: string, check: ProjectCheck = visible): ThreadDocContext | null {
     const row = this.rows.get(id);
-    if (!row || !check(this.opts.policy, row.found.cwd)) return null;
+    if (!row || !check(this.opts.policy, rootOf(row.found))) return null;
     return { agent: this.source.agent, cwd: row.found.cwd, projectRoot: gitRoot(row.found.cwd, check) ?? row.found.cwd, sessionDir: row.found.sessionDir ?? null };
   }
   async report(id: string, purpose?: "setup"): Promise<Report> {
@@ -661,7 +667,7 @@ export class AcpAdapter implements Adapter {
     if (!cwd || (!starting && !row)) { this.store.ended(runId); return this.store.finish(key, { ok: false, error: "That session isn't visible to 10 & 2." }); }
     const model = starting ? (action as Extract<Action, { kind: "start_work" }>).model : undefined;
     const run = this.settingsFor(action);
-    const turn: Turn = { command: [...this.source.command, ...(run.exact ? run.settings?.args ?? [] : [])], cwd, message: promptText(action.message), ...(starting ? {} : { load: runId }),
+    const turn: Turn = { command: [...this.source.command, ...(run.exact ? run.settings?.args ?? [] : [])], cwd, message: promptText(action.message), ...(starting ? {} : { load: row!.found.loadAs ?? runId }),
       ...run, ...(model ? { model } : {}) };
     const before = row?.found.userCount ?? 0;
     const token = hash(key).slice(0, 24), stderrPath = join(this.opts.stateDir, `${token}.stderr.log`);
