@@ -55,6 +55,8 @@ function ownFile(cwd: string, given: unknown): string | null {
 			missing.unshift(path.basename(at));
 			at = path.dirname(at);
 		}
+		// Nothing goes under a file. Windows says only that such a path isn't there.
+		if (missing.length && !fs.statSync(at).isDirectory()) return null;
 		const file = path.join(fs.realpathSync.native(at), ...missing), parts = path.relative(root, file).split(path.sep);
 		if (path.isAbsolute(parts.join(path.sep)) || !parts[0] || parts[0] === "..") return null;
 		// Windows has other names for a file: a stream (`a:b`), a short name (`GIT~1`), dots and spaces at the end.
