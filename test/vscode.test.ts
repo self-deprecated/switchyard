@@ -401,4 +401,7 @@ test("Copilot CLI's reader leaves VS Code's sessions to VS Code's own adapter, a
   writeFileSync(join(dir, "events.jsonl"), JSON.stringify({ type: "user.message", data: { content: "Hi" }, id: "1", timestamp: at(1) }) + "\n");
   assert.equal(new CopilotSource({ dir: home, vscode: false }).find(id), null);
   assert.equal(new CopilotSource({ dir: home }).find(id)?.cwd, "/work/app");
+  // Gone on with elsewhere while VS Code was closed: still the one conversation, and still VS Code's.
+  writeFileSync(join(dir, "workspace.yaml"), `id: ${id}\ncwd: /work/app\nclient_name: vscode-agent-host\nlast_client_name: 10and2\n`);
+  assert.equal(new CopilotSource({ dir: home, vscode: false }).find(id), null);
 });
