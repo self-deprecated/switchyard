@@ -118,6 +118,10 @@ sending again with a new key.
 | `steer` | Whether a message may go to a session that's open or running | `true` |
 | `maxRuntimeMode` | The most access a turn may run with: `approval-required`, `auto-accept-edits`, `auto` or `full-access` | `approval-required` |
 
+`maxRuntimeMode` limits what Switchyard starts. A session you opened yourself keeps the access you gave it there. For
+Codex, Copilot CLI, Antigravity, OpenCode 2 and Cursor's terminal chats, Switchyard refuses a message to one it can tell has
+more, or holds that message to the limit. For the others, set `steer` to `false` to keep messages out of open sessions.
+
 This lets Codex take messages and leaves Claude Code read-only:
 
 ```json
@@ -137,14 +141,14 @@ This lets Codex take messages and leaves Claude Code read-only:
 | **Reading** | | | | | | | | | | |
 | List sessions, read replies | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | See its question | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ◐ | ✗ | ✓ | ✗ |
-| Tell a question from a permission | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ◐ | ✗ | ✗ | ✗ |
-| Test, build and lint results | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✗ | ✗ |
-| When you last typed | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ◐ | ✗ | ✗ |
+| Tell a question from a permission | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ◐ | ✗ | ✓ | ✗ |
+| Test, build and lint results | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✓ | ✗ |
+| When you last typed | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ◐ | ✓ | ✗ |
 | **Sending** | | | | | | | | | | |
-| Message an open, idle session | ✓ | ✓ | ✓ | ✓ | ◐ | ◐ | ◐ | ◐ | ✗ | ✗ |
-| Message it while it's working | ◐ | ◐ | ✓ | ✓ | ◐ | ◐ | ◐ | ◐ | ✗ | ✗ |
+| Message an open, idle session | ✓ | ✓ | ✓ | ✓ | ◐ | ◐ | ◐ | ◐ | ◐ | ✗ |
+| Message it while it's working | ◐ | ◐ | ✓ | ✓ | ◐ | ◐ | ◐ | ◐ | ◐ | ✗ |
 | Continue a closed session | ◐ | ✓ | ✓ | ◐ | ✓ | ✓ | ◐ | ◐ | ✓ | ✓ |
-| Answer its question | ✓ | ◐ | ✓ | ✓ | ◐ | ◐ | ◐ | ✗ | ✗ | ✗ |
+| Answer its question | ✓ | ◐ | ✓ | ✓ | ◐ | ◐ | ◐ | ✗ | ◐ | ✗ |
 | **Control** | | | | | | | | | | |
 | Stop a run | ✓ | ◐ | ◐ | ✓ | ◐ | ◐ | ◐ | ◐ | ◐ | ◐ |
 | Start new work | ✓ | ✓ | ✓ | ◐ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
@@ -180,7 +184,11 @@ The limits (◐):
 - **Cursor:** an open chat, in the editor or a terminal, needs the hook, which also says when you last typed. A message to
   one that's working goes in as its turn ends, or is refused if that takes over 30 seconds. Only terminal chats can be
   continued once closed. Only runs Switchyard started can be stopped. Its newer Grok Build program isn't supported yet.
-- **Antigravity and Gemini CLI:** only runs Switchyard started can be stopped.
+- **Antigravity:** on Linux, an open session needs Shared Server set to `auto-start` in Antigravity's `/config`, and a
+  restart. macOS and Windows need nothing. What a message starts is held to `maxRuntimeMode`: at `approval-required`, its
+  edits and commands wait for you in the terminal. A question can't be answered from here if its turn runs with more access
+  than that, and one that skips permissions takes no messages.
+- **Gemini CLI:** only runs Switchyard started can be stopped. Google moved individual accounts to Antigravity in June 2026.
 
 ## What each agent needs
 
@@ -188,7 +196,7 @@ The limits (◐):
   from `auto-accept-edits` it can also edit files in the project, and only `full-access` lets it run commands.
 - **Cursor** can't ask anyone when Switchyard runs it, so what needs your approval is refused. At `approval-required` that
   takes version 2026.12.23 or newer.
-- **Gemini CLI and Antigravity** can't take a message while the session is open in a terminal. Close it first.
+- **Gemini CLI** can't take a message while the session is open in a terminal. Close it first.
 - **T3 Code** has to be running to send. If it's closed the answer is `unavailable`, after about a second. One that's starting gets 40 seconds.
   Switchyard finds `t3` on the PATH or the desktop app's own. Set `T3_CLI` to the executable that matches the running server if it's another, and `T3_URL` to its local origin
   if needed.
