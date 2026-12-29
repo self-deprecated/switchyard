@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, linkSync, mkdirSync, readdirSync, readFile, readFileSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, readdirSync, readFile, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -537,7 +537,9 @@ test("a limited run may only read, or also edit in its folder; anything else is 
 
   const edits = held("auto-accept-edits"), change = (path: unknown, tool = "write") => { const input = { path }; return edits.call(tool, input)?.block ? null : input.path; };
   assert.equal(edits.call("bash").block, true);
-  assert.equal(change("src/a.ts", "edit"), join(h.cwd, "src", "a.ts")); assert.equal(change(join(h.cwd, "new", "b.ts")), join(h.cwd, "new", "b.ts"));
+  // Its real name: Windows can give the folder by a short one (`RUNNER~1`).
+  const real = realpathSync.native(h.cwd);
+  assert.equal(change("src/a.ts", "edit"), join(real, "src", "a.ts")); assert.equal(change(join(h.cwd, "new", "b.ts")), join(real, "new", "b.ts"));
   for (const path of ["../outside/x", join(outside, "x"), "~/x", "@x", "file:///x", "", ".", 5, ".git/hooks/pre-commit", ".pi/extensions/x.ts", "src/../../outside/x", "src/a.ts/x"]) assert.equal(change(path), null, String(path));
   symlinkSync(outside, join(h.cwd, "link"), "junction"); assert.equal(change("link/x"), null, "a link out of the folder");
   if (!WINDOWS) { symlinkSync(join(outside, "gone"), join(h.cwd, "dangling")); assert.equal(change("dangling"), null); }
