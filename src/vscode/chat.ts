@@ -2,6 +2,7 @@
 // each finished turn's reply with the words that started it, and what it waits on the user for.
 import type { ItemStatus, PastReply } from "../contract.ts";
 import { limited } from "../work.ts";
+import { digestOf, newest as newestOf, type Write } from "../typed.ts";
 
 type Part = { kind?: string; content?: unknown; request?: any; response?: unknown; toolCall?: any };
 type Turn = { id: string; startedAt?: string; duration?: number; message?: any; responseParts?: Part[]; state?: string };
@@ -18,6 +19,11 @@ export type Projection = {
   status: ItemStatus; turnId: string | null; startedAt: string | null; progress: string | null; asked: Asked | null;
   lastRunAt: string | null; wroteAt: string | null; first: { text: string; at: string; complete: boolean } | null;
   replies: PastReply[];
+  /**
+   * The messages marked the user's. None as typed at a computer: VS Code doesn't say which program a message came from,
+   * and its sessions take them from a phone and from other programs too.
+   */
+  writes: Write[];
   /** The window has only the newest turns of it here. */
   more: boolean;
   /** The model the newest turn was sent to, which the next one keeps. */
@@ -83,6 +89,6 @@ export function project(chat: ChatState): Projection {
     turnId: active?.id ?? null, startedAt: active?.startedAt ?? null, progress: active ? saidLast(active.responseParts).slice(0, NOTE_CHARS) || null : null, asked,
     lastRunAt: last ? ended(last) : null, wroteAt: mine.at(-1)?.startedAt ?? null,
     first: mine[0]?.startedAt ? { text: limited(byUser(mine[0])!), at: mine[0].startedAt, complete: !chat.turnsNextCursor } : null,
-    replies, more: !!chat.turnsNextCursor, model: newest?.message?.model,
+    replies, writes: newestOf(mine.flatMap((t, n) => t.startedAt ? [{ at: t.startedAt, digest: digestOf(byUser(t)!), desk: false, ...(n === 0 && !chat.turnsNextCursor ? { first: true } : {}) }] : [])), more: !!chat.turnsNextCursor, model: newest?.message?.model,
   };
 }

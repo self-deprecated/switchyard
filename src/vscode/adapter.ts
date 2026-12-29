@@ -16,6 +16,8 @@ import { Store } from "../claude/store.ts";
 import { describe, promptRefusal } from "../util.ts";
 import { earlierThan, firstAsk, folderOf, gitRoot, group, lastActive } from "../work.ts";
 import { entryDirs, Host, readEntries, ROOT, type Entry, type Said } from "./host.ts";
+import { callsOf, checksOf } from "./checks.ts";
+import type { Write } from "../typed.ts";
 import { project, type ChatState, type Projection } from "./chat.ts";
 
 const PROVIDER = "copilotcli", NAME = "VS Code";
@@ -59,6 +61,7 @@ export const configFor = (runtime: RuntimeMode, plan: boolean, worktree: boolean
 
 export class VSCodeAdapter implements Adapter {
   readonly name = "vscode";
+  readonly readsChecks = true;
   readonly actions = ["follow_up", "settle", "snooze", "archive", "start_work", "unsnooze", "unsettle", "stop"] as const;
   private readonly opts: Options;
   private readonly store: Store;
@@ -304,12 +307,16 @@ export class VSCodeAdapter implements Adapter {
     return row && check(this.opts.policy, row.session.root) ? { agent: "vscode", cwd: row.session.cwd, projectRoot: gitRoot(row.session.cwd, check) ?? row.session.cwd, sessionDir: null } : null;
   }
   async report(id: string): Promise<Report> {
-    const { projection: p } = (await this.fresh(id)).chat, last = p.replies[0] ?? null;
+    const { projection: p, state } = (await this.fresh(id)).chat, last = p.replies[0] ?? null;
+    const turns = [...state.turns ?? [], ...(state.activeTurn ? [state.activeTurn] : [])].map((t) => ({ id: t.id, calls: callsOf(t.responseParts) }));
+    const own = this.opts.policy.checks, checks = last?.runId ? checksOf(turns, last.runId, own) : undefined, running = p.turnId ? checksOf(turns, p.turnId, own) : undefined;
     return { text: last?.text ?? "", progress: p.status === "running" ? p.progress : null, question: p.asked?.text ?? null, choices: p.asked?.choices ?? null,
-      reply: last ? { runId: last.runId, messageId: last.messageId, at: last.at } : null, ...earlierThan(last?.at, p.replies, p.more) };
+      reply: last ? { runId: last.runId, messageId: last.messageId, at: last.at } : null, ...earlierThan(last?.at, p.replies, p.more),
+      ...(checks ? { checks } : {}), ...(running ? { running } : {}), ...(p.turnId ? { runningId: p.turnId, ...(p.startedAt ? { runningSince: p.startedAt } : {}) } : {}) };
   }
   async replies(id: string): Promise<PastReply[]> { return (await this.fresh(id)).chat.projection.replies.map((r) => ({ ...r })); }
   async firstAsk(id: string): Promise<FirstAsk | null> { const f = (await this.fresh(id)).chat.projection.first; return f ? firstAsk(f.text, f.at, f.complete) : null; }
+  personWrites(id: string): Write[] { return this.rows.get(id)?.chat?.projection.writes ?? []; }
   async markRead(): Promise<"unsupported"> { return "unsupported"; }
   watch(onChange: (ids: string[], urgent: boolean) => void): () => void { this.listeners.add(onChange); return () => { this.listeners.delete(onChange); }; }
 

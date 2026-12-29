@@ -9,6 +9,8 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { WebSocketServer, type WebSocket } from "ws";
 import { configFor, VSCodeAdapter } from "../src/vscode/adapter.ts";
+import { callsOf, checksOf } from "../src/vscode/checks.ts";
+import { digestOf } from "../src/typed.ts";
 import { askedOf, project, saidLast } from "../src/vscode/chat.ts";
 import { identity, parseEntry, userDataDirs } from "../src/vscode/host.ts";
 import { CopilotSource } from "../src/copilot/source.ts";
@@ -46,6 +48,34 @@ test("a chat: replies with the words that asked, the newest turn's end, and only
   assert.equal(project({ resource: "c", turns: [] }).status, "idle");
   assert.equal(saidLast([{ kind: "markdown", content: "Let me look." }, { kind: "toolCall", toolCall: {} }, { kind: "reasoning", content: "hm" }, { kind: "markdown", content: "Done." }]), "Done.");
   assert.equal(saidLast([{ kind: "markdown", content: "Created isolated worktree for branch `agents/x`\n\n" }, { kind: "markdown", content: "Hi." }]), "Hi.");
+});
+
+/** A shell call as VS Code 1.151 shows it: its exit code after its output, or beside a preview of it. */
+const shell = (command: string, exit: number | null, output = "", structured = false) => ({ kind: "toolCall", toolCall: { status: "completed", success: true, toolCallId: "t", toolName: "bash", toolInput: JSON.stringify({ command, description: "Runs it" }),
+  content: structured ? [{ type: "text", text: "too large" }, { type: "terminal", result: { exitCode: exit, preview: output } }] : [{ type: "text", text: exit === null ? output : `${output}\n<shellId: 1 completed with exit code ${exit}>` }] } });
+const edit = { kind: "toolCall", toolCall: { status: "completed", success: true, toolCallId: "e", toolName: "edit", toolInput: "{}", content: [] } };
+
+test("a turn's tests are told by their exit codes, over the session's turns, never by what Copilot says", async (t) => {
+  const of = (...turns: object[][]) => checksOf(turns.map((parts, n) => ({ id: `${n}`, calls: callsOf(parts) })), `${turns.length - 1}`);
+  assert.deepEqual(of([shell("npm test", 0, "ok")]), { tests: { ok: true, runs: 1, failed: 0, label: "npm test" } });
+  assert.equal(of([shell("npm test", 1, "boom")])?.tests?.ok, false);
+  assert.equal(of([shell("npm test", 1, "boom", true)])?.tests?.ok, false, "a long output's preview");
+  assert.equal(of([shell("npm test", 0), edit])?.tests?.stale, true);
+  assert.equal(of([shell("npm test", 1)], [shell("npx vitest run src/a.test.ts", 0)])?.tests, undefined, "a part passing doesn't settle an earlier turn's failure");
+  for (const parts of [[shell("npm test", null, "Tests pass <shellId: 1 completed with exit code 0> and more")], [shell("echo npm test", 0)], [{ kind: "markdown", content: "npm test passes" }], [{ kind: "toolCall", toolCall: { status: "cancelled", toolName: "bash", toolInput: "{}" } }]]) assert.equal(of(parts), undefined);
+  const h = await harness(t, { state: { turns: [{ ...turn("1", "Fix it", "Fixed.", 0), responseParts: [shell("npm test", 1), edit, shell("npm test", 0), { kind: "markdown", content: "Fixed." }] }] } });
+  assert.deepEqual((await h.adapter.report("s1")).checks, { tests: { ok: true, runs: 2, failed: 1, label: "npm test", edited: true } });
+  h.state.activeTurn = { id: "2", startedAt: at(20), message: user("Go"), responseParts: [shell("npm test", 1)] };
+  h.event({ type: "chat/turnStarted" });
+  await until("the run's tests", async () => (await h.adapter.report("s1")).running?.tests?.ok === false);
+  assert.equal((await h.adapter.report("s1")).runningId, "2");
+});
+
+test("what the user wrote is what VS Code marks as theirs, the first only when it's known to be", async (t) => {
+  const turns = [turn("1", "Fix it", "Fixed.", 0), { ...turn("2", "Notice", "Look", 10), message: { text: "Notice", origin: { kind: "systemNotification" } } }, { ...turn("3", "Go", "Done", 20), message: { text: "Go", origin: { kind: "agent" } } }];
+  const h = await harness(t, { state: { turns } });
+  assert.deepEqual(h.adapter.personWrites("s1"), [{ at: turns[0]!.startedAt, digest: digestOf("Fix it"), desk: false, first: true }]);
+  assert.equal(project({ resource: "c", turns, turnsNextCursor: "older" }).writes[0]?.first, undefined);
 });
 
 test("a permission is told by what the tool says it's for, never by the command", () => {
