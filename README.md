@@ -138,8 +138,8 @@ This lets Codex take messages and leaves Claude Code read-only:
 | List sessions, read replies | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | See its question | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ◐ | ✗ | ✓ | ✗ |
 | Tell a question from a permission | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ◐ | ✗ | ✗ | ✗ |
-| Test, build and lint results | ✓ | ✓ | ✓ | ✗ | ✓ | ✗ | ✓ | ✗ | ✗ | ✗ |
-| When you last typed | ✓ | ✓ | ✓ | ✗ | ✓ | ✗ | ✓ | ✗ | ✗ | ✗ |
+| Test, build and lint results | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✓ | ✗ | ✗ | ✗ |
+| When you last typed | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✓ | ✗ | ✗ | ✗ |
 | **Sending** | | | | | | | | | | |
 | Message an open, idle session | ✓ | ✓ | ✓ | ✓ | ◐ | ◐ | ◐ | ◐ | ✗ | ✗ |
 | Message it while it's working | ◐ | ◐ | ✓ | ✓ | ◐ | ◐ | ◐ | ✗ | ✗ | ✗ |
@@ -167,7 +167,8 @@ The limits (◐):
   stopped there.
 - **Claude Code:** approving a plan and holding commands need Switchyard's hook and a host that's running, as does answering
   a question before Claude Code 2.1.332. A session open in a terminal can't be stopped.
-- **VS Code:** it has to be open.
+- **VS Code:** its sessions can be listed and read while it's closed. Continuing one then needs Copilot CLI, installed and
+  signed in. Starting new work needs VS Code open.
 - **OpenCode:** an open session needs the extension, or a terminal started with `--port`.
 - **Copilot CLI:** an open session needs the extension.
 - **Pi:** a session you opened needs the extension. A closed one is continued with nothing installed, unless a Pi without
