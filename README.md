@@ -108,6 +108,51 @@ This lets Codex take messages and leaves Claude Code read-only:
 }
 ```
 
+## What works with each agent
+
+✓ works · ◐ works with a limit, listed below · ✗ not yet
+
+| | T3 Code | Codex | Claude Code | VS Code | OpenCode | Copilot CLI | Pi | Cursor | Antigravity | Gemini CLI |
+| --- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
+| **Reading** | | | | | | | | | | |
+| List sessions, read replies | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| See its question | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ◐ | ✗ | ✓ | ✗ |
+| Tell a question from a permission | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ◐ | ✗ | ✗ | ✗ |
+| Test, build and lint results | ✓ | ✓ | ✓ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| When you last typed | ✓ | ✓ | ✓ | ✗ | ✓ | ✗ | ✓ | ✗ | ✗ | ✗ |
+| **Sending** | | | | | | | | | | |
+| Message an open, idle session | ✓ | ✓ | ✓ | ✓ | ◐ | ◐ | ◐ | ◐ | ✗ | ✗ |
+| Message it while it's working | ◐ | ✓ | ✓ | ✓ | ◐ | ◐ | ◐ | ✗ | ✗ | ✗ |
+| Continue a closed session | ◐ | ✓ | ✓ | ◐ | ✓ | ✓ | ◐ | ◐ | ✓ | ✓ |
+| Answer its question | ✓ | ✓ | ◐ | ✓ | ◐ | ◐ | ◐ | ✗ | ✗ | ✗ |
+| **Control** | | | | | | | | | | |
+| Stop a run | ✓ | ✓ | ◐ | ✓ | ◐ | ◐ | ◐ | ◐ | ◐ | ◐ |
+| Start new work | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ◐ | ◐ | ✓ | ✓ |
+| Pick the model | ✓ | ✓ | ✓ | ✓ | ✗ | ✓ | ✗ | ✓ | ✓ | ✓ |
+| Start in plan mode | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ |
+| Hold risky commands for your OK | ◐ | ✗ | ◐ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| Mark as read | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| Token usage and limits | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+
+The CLI and `request` cover listing, reading and sending. The rest needs a [long-running host](#sdk) using `createAdapters`.
+Switchyard never approves a permission for you, with any agent.
+
+The limits (◐):
+
+- **T3 Code:** a message to a working thread queues until its run ends. T3 Code has to be running. Only commands in its
+  Claude threads can be held.
+- **Claude Code:** answering questions and holding commands need Switchyard's hook and a host that's running. A session open
+  in a terminal can't be stopped.
+- **VS Code:** it has to be open.
+- **OpenCode:** an open session needs the extension, or a terminal started with `--port`.
+- **Copilot CLI:** an open session needs the extension.
+- **Pi:** an open session needs the extension. So does continuing a closed one, which also needs `full-access`, as does
+  starting new work.
+- **Cursor:** only the editor's chats take a message while open, through the hook, once they've finished. Only the CLI's
+  closed chats can be continued. That and new work need `auto-accept-edits` or higher. Only runs Switchyard started can be
+  stopped.
+- **Antigravity and Gemini CLI:** only runs Switchyard started can be stopped.
+
 ## What each agent needs
 
 - **Pi** runs its tools without asking, so continuing a closed session needs `"maxRuntimeMode": "full-access"`. It also
