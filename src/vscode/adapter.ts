@@ -1,22 +1,25 @@
 // GitHub Copilot in VS Code (measured on 1.148), through the agent host every VS Code window runs (vscode/host.ts). Nothing
 // is installed in VS Code: its sessions are listed, read, followed up, steered, stopped and started as its own window does
-// it, and shown there as they go. Only while VS Code (or its `code agent host`) runs: it's what holds the sessions.
+// it, and shown there as they go. While VS Code is closed its sessions are read from disk, and Copilot CLI goes on with
+// them where that's installed (vscode/closed.ts).
 //
 // VS Code's host also runs Claude and Codex, and lists sessions of Copilot CLI's. Those are the user's in their own agents,
 // which have adapters here, so only Copilot's sessions made in VS Code are this one's. A permission is never given.
 import { existsSync, watch, type FSWatcher } from "node:fs";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { Action, Adapter, CodingModel, FirstAsk, PastReply, Place, Receipt, Report, WorkItem } from "../contract.ts";
 import { allows, answers, ceilingRefusal, registeredPlaces, steers, viewCheck, visible, withinCeiling, type Policy, type ProjectCheck, type RuntimeMode } from "../policy.ts";
 import type { ThreadDocContext } from "../documents.ts";
+import { AcpAdapter } from "../acp/adapter.ts";
 import { answersFor } from "../claude/adapter.ts";
 import { Store } from "../claude/store.ts";
 import { describe, promptRefusal } from "../util.ts";
 import { earlierThan, firstAsk, folderOf, gitRoot, group, lastActive } from "../work.ts";
 import { entryDirs, Host, readEntries, ROOT, type Entry, type Said } from "./host.ts";
 import { callsOf, checksOf } from "./checks.ts";
+import { ClosedSource, storePaths } from "./closed.ts";
 import type { Write } from "../typed.ts";
 import { chatIdOf, project, type ChatState, type Projection } from "./chat.ts";
 
@@ -35,6 +38,8 @@ export type Options = {
   /** How long inactive sessions remain in the briefing. */
   days?: number;
   dirs?: string[]; requestMs?: number; rescanMs?: number; settleMs?: number;
+  /** For its closed sessions: the databases that keep them, Copilot's folder and its ACP mode, and what runs a turn (acp/adapter.ts). */
+  stores?: string[]; copilotDir?: string; copilot?: string[]; stateDir?: string; only?: string; entryScript?: string; acceptanceTimeoutMs?: number;
 };
 
 /** One chat: a session's own, by the session's id, or another in it (added, forked or a side chat), by its own. */
@@ -69,6 +74,9 @@ export class VSCodeAdapter implements Adapter {
   private readonly opts: Options;
   private readonly store: Store;
   private readonly now: () => number;
+  private readonly source: ClosedSource;
+  /** The sessions no window has. It keeps its records in the same store, so a send is one send whichever way it goes. */
+  private readonly closedOnes: AcpAdapter;
   private readonly dirs: string[];
   private readonly links = new Map<string, Link>();
   /** Windows being connected to, each asked once at a time, and every connection open, theirs too. */
@@ -95,12 +103,30 @@ export class VSCodeAdapter implements Adapter {
   constructor(opts: Options) {
     this.opts = opts; this.now = opts.now ?? Date.now; this.dirs = opts.dirs ?? entryDirs();
     this.store = new Store(opts.db);
+    this.source = new ClosedSource({ stores: opts.stores ?? (opts.dirs ? [] : storePaths()), elsewhere: () => this.held(), log: opts.log, dir: opts.copilotDir, command: opts.copilot });
+    this.closedOnes = new AcpAdapter({ policy: opts.policy, source: this.source, db: opts.db, stateDir: opts.stateDir ?? join(dirname(opts.db), "vscode"), log: opts.log, now: opts.now, only: opts.only, days: opts.days,
+      entryScript: opts.entryScript, acceptanceTimeoutMs: opts.acceptanceTimeoutMs, readModels: false, readCacheMs: 0 });
   }
+  /** The sessions a window has, listed or not (an archived one, say). */
+  private held(): Set<string> {
+    const ids = new Set<string>(this.rows.keys());
+    for (const link of this.links.values()) for (const [uri, s] of link.sessions) {
+      const id = idOf(uri);
+      if (id) ids.add(id);
+      for (const c of Array.isArray(s.chats) ? s.chats : []) { const chat = chatIdOf(c?.resource); if (chat && c.resource !== this.chatUri(s)) ids.add(chat); }
+    }
+    return ids;
+  }
+  /** Whether a session is read and sent to without a window: none has it, or a turn begun while none did is still running. */
+  private isClosed(id: string, held = this.held()): boolean { return !held.has(id) || !!this.store.run(id); }
   async start(): Promise<void> {
     if (this.closed) throw new Error("VS Code adapter is closed");
     if (this.loaded) return;
     await this.refresh();
+    await this.closedOnes.start();
+    if (this.closed) return;
     this.loaded = true;
+    this.closedOnes.watch((ids, urgent) => { const held = this.held(), changed = ids.filter((id) => this.isClosed(id, held)); if (changed.length) for (const l of this.listeners) l(changed, urgent); });
     // A window opening or closing changes these folders; the interval covers one that isn't there yet.
     for (const dir of this.dirs) try { const w = watch(dir, { persistent: false }, () => this.schedule()); w.on("error", () => w.close()); this.watchers.push(w); } catch { /* not there yet */ }
     this.timer = setInterval(() => this.schedule(), this.opts.rescanMs ?? 15_000); this.timer.unref();
@@ -273,6 +299,8 @@ export class VSCodeAdapter implements Adapter {
     const offered = JSON.stringify(this.places().map((p) => [p.id, p.name, p.models])), other = offered !== this.offered;
     this.offered = offered;
     if (changed.length || other) for (const l of this.listeners) l(changed, urgent);
+    // What a window that closed had, or one that opened has now: this tells its own listener.
+    if (this.loaded) await this.closedOnes.list();
   }
   private row(session: Session, chat: Chat | null, check?: ProjectCheck): Row | null {
     const overlay = this.store.overlay(session.id), s = session.summary, p = chat?.projection;
@@ -289,7 +317,10 @@ export class VSCodeAdapter implements Adapter {
     } };
   }
 
-  async list(): Promise<WorkItem[]> { return [...this.rows.values()].map((r) => ({ ...r.item })); }
+  async list(): Promise<WorkItem[]> {
+    const closed = await this.closedOnes.list(), held = this.held();
+    return [...[...this.rows.values()].filter((r) => !this.isClosed(r.session.id, held)).map((r) => ({ ...r.item })), ...closed.filter((i) => this.isClosed(i.id, held))];
+  }
   places(check?: ProjectCheck): Place[] {
     if (!this.loaded || this.closed || !allows(this.opts.policy, "start_work", "vscode")) return [];
     // Signed out, or no window open: it could start nothing.
@@ -313,10 +344,16 @@ export class VSCodeAdapter implements Adapter {
     return { row: this.row(row.session, chat) ?? row, chat, link, uri };
   }
   docContext(id: string, check: ProjectCheck = visible): ThreadDocContext | null {
+    if (this.isClosed(id)) return this.closedOnes.docContext(id, check);
     const row = this.rows.get(id);
     return row && check(this.opts.policy, row.session.root) ? { agent: "vscode", cwd: row.session.cwd, projectRoot: gitRoot(row.session.cwd, check) ?? row.session.cwd, sessionDir: null } : null;
   }
-  async report(id: string): Promise<Report> {
+  async report(id: string, purpose?: "setup" | "read"): Promise<Report> {
+    if (this.isClosed(id)) {
+      const r = await this.closedOnes.report(id, purpose === "setup" ? purpose : undefined), own = this.opts.policy.checks;
+      const checks = r.reply?.runId ? this.source.checks(id, r.reply.runId, own) : undefined, running = this.store.run(id) ? this.source.checks(id, null, own) : undefined;
+      return { ...r, ...(checks ? { checks } : {}), ...(running ? { running } : {}) };
+    }
     const { projection: p, state } = (await this.fresh(id)).chat, last = p.replies[0] ?? null;
     const turns = [...state.turns ?? [], ...(state.activeTurn ? [state.activeTurn] : [])].map((t) => ({ id: t.id, calls: callsOf(t.responseParts) }));
     const own = this.opts.policy.checks, checks = last?.runId ? checksOf(turns, last.runId, own) : undefined, running = p.turnId ? checksOf(turns, p.turnId, own) : undefined;
@@ -324,16 +361,18 @@ export class VSCodeAdapter implements Adapter {
       reply: last ? { runId: last.runId, messageId: last.messageId, at: last.at } : null, ...earlierThan(last?.at, p.replies, p.more),
       ...(checks ? { checks } : {}), ...(running ? { running } : {}), ...(p.turnId ? { runningId: p.turnId, ...(p.startedAt ? { runningSince: p.startedAt } : {}) } : {}) };
   }
-  async replies(id: string): Promise<PastReply[]> { return (await this.fresh(id)).chat.projection.replies.map((r) => ({ ...r })); }
-  async firstAsk(id: string): Promise<FirstAsk | null> { const f = (await this.fresh(id)).chat.projection.first; return f ? firstAsk(f.text, f.at, f.complete) : null; }
-  personWrites(id: string): Write[] { return this.rows.get(id)?.chat?.projection.writes ?? []; }
+  async replies(id: string): Promise<PastReply[]> { return this.isClosed(id) ? this.closedOnes.replies(id) : (await this.fresh(id)).chat.projection.replies.map((r) => ({ ...r })); }
+  async firstAsk(id: string): Promise<FirstAsk | null> { if (this.isClosed(id)) return this.closedOnes.firstAsk(id); const f = (await this.fresh(id)).chat.projection.first; return f ? firstAsk(f.text, f.at, f.complete) : null; }
+  personWrites(id: string): Write[] { return this.isClosed(id) ? this.source.writes(id) : this.rows.get(id)?.chat?.projection.writes ?? []; }
   async markRead(): Promise<"unsupported"> { return "unsupported"; }
   watch(onChange: (ids: string[], urgent: boolean) => void): () => void { this.listeners.add(onChange); return () => { this.listeners.delete(onChange); }; }
 
   async check(action: Action): Promise<string | null> {
+    if (this.goesClosed(action)) return this.closedOnes.check(action);
     if ("itemId" in action && this.rows.has(action.itemId)) try { this.rows.set(action.itemId, (await this.fresh(action.itemId)).row); } catch { /* said below, or by what's known */ }
     return this.preflight(action);
   }
+  private goesClosed(action: Action): boolean { return this.loaded && !this.closed && "itemId" in action && this.isClosed(action.itemId); }
   private preflight(action: Action): string | null {
     const policy = this.opts.policy;
     if (this.closed || !this.loaded) return "VS Code sessions aren't loaded right now.";
@@ -361,15 +400,23 @@ export class VSCodeAdapter implements Adapter {
     if (asked) return !asked.question ? "It's waiting for your answer in VS Code. Answer it there." : answers(this.opts.policy, "vscode") ? null : "It's waiting for an answer in VS Code, and this computer doesn't let 10 & 2 answer.";
     return steers(this.opts.policy, "vscode") ? null : "It's open in VS Code, and this computer doesn't let 10 & 2 send to open sessions.";
   }
-  refusals(): Record<string, { follow_up?: string }> {
+  refusals(check?: ProjectCheck): Record<string, { follow_up?: string }> {
     if (!this.loaded || this.closed || !allows(this.opts.policy, "follow_up", "vscode")) return {};
-    return Object.fromEntries([...this.rows].flatMap(([id, row]) => { const why = this.followUpRefusal(row); return why ? [[id, { follow_up: why }]] : []; }));
+    const held = this.held(), out: Record<string, { follow_up?: string }> = {};
+    for (const [id, why] of Object.entries(this.closedOnes.refusals(check))) if (this.isClosed(id, held)) out[id] = why;
+    for (const [id, row] of this.rows) { const why = this.isClosed(id, held) ? null : this.followUpRefusal(row); if (why) out[id] = { follow_up: why }; }
+    return out;
   }
 
   async execute(action: Action, key: string): Promise<Receipt> {
     if (this.closed) return { ok: false, error: "VS Code adapter is closed." };
     const digest = hash(JSON.stringify(action)), prior = this.repeat(key, digest);
     if (prior) return prior;
+    if (this.goesClosed(action)) {
+      const receipt = await this.closedOnes.execute(action, key);
+      this.schedule();
+      return receipt;
+    }
     const why = await this.check(action);
     if (why) return { ok: false, error: why };
     if (action.kind !== "follow_up" && action.kind !== "start_work" && action.kind !== "stop") {
@@ -454,6 +501,7 @@ export class VSCodeAdapter implements Adapter {
     for (const h of [...this.hosts]) h.close();
     await this.refreshing?.catch(() => {});
     await Promise.all(this.joining.values());
+    await this.closedOnes.close();
     this.listeners.clear(); this.loaded = false;
     this.store.close();
   }

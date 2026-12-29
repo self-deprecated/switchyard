@@ -95,6 +95,8 @@ export interface Source {
   allowed(ceiling: RuntimeMode): { modes: string[]; options: Record<string, string[]> };
   /** Why a run allowed only this much can't be kept to it here, by the user's own settings for the agent. */
   exceeds?(runtime: RuntimeMode): string | null;
+  /** Why this session alone can't be gone on with here. */
+  refuses?(id: string): string | null;
   /** The agent's environment for Driver's runs. */
   env(): NodeJS.ProcessEnv;
   /**
@@ -545,7 +547,7 @@ export class AcpAdapter implements Adapter {
     if (this.store.run(id)) return "10 & 2 is already running that session, or can't yet tell that its last run ended.";
     if (row.unsure) return this.source.listing?.unsure ?? "10 & 2 can't verify whether a terminal holds that session right now.";
     if (!isThere(row.found.cwd, check)) return "That session's folder isn't on this computer anymore.";
-    return this.source.exceeds?.(this.runtimeOf(id)) ?? null;
+    return this.source.refuses?.(id) ?? this.source.exceeds?.(this.runtimeOf(id)) ?? null;
   }
   /** The most a follow-up to a session may run with: what Driver started it with, within the ceiling. */
   private runtimeOf(id: string): RuntimeMode {
