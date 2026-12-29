@@ -142,11 +142,11 @@ This lets Codex take messages and leaves Claude Code read-only:
 | When you last typed | ✓ | ✓ | ✓ | ✗ | ✓ | ✗ | ✓ | ✗ | ✗ | ✗ |
 | **Sending** | | | | | | | | | | |
 | Message an open, idle session | ✓ | ✓ | ✓ | ✓ | ◐ | ◐ | ◐ | ◐ | ✗ | ✗ |
-| Message it while it's working | ◐ | ✓ | ✓ | ✓ | ◐ | ◐ | ◐ | ✗ | ✗ | ✗ |
+| Message it while it's working | ◐ | ◐ | ✓ | ✓ | ◐ | ◐ | ◐ | ✗ | ✗ | ✗ |
 | Continue a closed session | ◐ | ✓ | ✓ | ◐ | ✓ | ✓ | ◐ | ◐ | ✓ | ✓ |
-| Answer its question | ✓ | ✓ | ✓ | ✓ | ◐ | ◐ | ◐ | ✗ | ✗ | ✗ |
+| Answer its question | ✓ | ◐ | ✓ | ✓ | ◐ | ◐ | ◐ | ✗ | ✗ | ✗ |
 | **Control** | | | | | | | | | | |
-| Stop a run | ✓ | ✓ | ◐ | ✓ | ◐ | ◐ | ◐ | ◐ | ◐ | ◐ |
+| Stop a run | ✓ | ◐ | ◐ | ✓ | ◐ | ◐ | ◐ | ◐ | ◐ | ◐ |
 | Start new work | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ◐ | ✓ | ✓ |
 | Pick the model | ✓ | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | Start in plan mode | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ |
@@ -162,6 +162,9 @@ The limits (◐):
 - **T3 Code:** has to be running to send. While it's closed, its threads can be listed and read with Node 22.15 or newer. A
   message to a working thread joins its run where T3 Code can do that without stopping anything, and otherwise queues until
   it ends, as with Copilot, Cursor and Antigravity threads. Only commands in its Claude threads can be held.
+- **Codex:** everything works in a session on Codex's shared daemon, where its terminal runs by default from 0.157.0. One open
+  in another Codex, such as an older terminal or an editor, takes a message once it's idle, and has to be answered and
+  stopped there.
 - **Claude Code:** approving a plan and holding commands need Switchyard's hook and a host that's running, as does answering
   a question before Claude Code 2.1.332. A session open in a terminal can't be stopped.
 - **VS Code:** it has to be open.
