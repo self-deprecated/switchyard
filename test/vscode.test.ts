@@ -156,10 +156,13 @@ test("a session's other chats are listed by their own ids and sent to by them; a
   assert.deepEqual(["ahp-chat:/a-1", "ahp-chat://a-1/Y29w", "ahp-chat://default/Y29w", "ahp-chat://subagent/Y29w", "ahp-session:/a-1", null].map(chatIdOf), ["a-1", "a-1", null, null, null, null]);
 });
 
-test("a session on a model VS Code no longer has is sent nothing", async (t) => {
+test("a session on a model VS Code no longer has, or with Copilot signed out, is sent nothing", async (t) => {
   const h = await harness(t, { state: { turns: [{ ...turn("1", "Fix it", "Fixed.", 0), message: { ...user("Fix it"), model: { id: "modelsource~1/gone" } } }] } });
   const r = await h.adapter.execute(follow("More"), "k1");
   assert.equal(r.ok, false); assert.match((r as any).error, /no longer has the model/); assert.equal(h.sent.length, 0);
+  h.event({ type: "root/agentsChanged", agents: [{ provider: "copilotcli", models: [] }] }, "ahp-root://");
+  await until("it to be signed out", () => h.adapter.places().length === 0);
+  assert.match((await h.adapter.execute(follow("More"), "k2") as any).error, /isn't signed in/); assert.equal(h.sent.length, 0);
 });
 
 test("a report says when the replies before its own finished, nine at most, each as `replies` has it", async (t) => {

@@ -43,7 +43,9 @@ function userTexts(body) {
   // 1.17.9 wraps words sent to a busy session in one ("The user sent the following message: …"): those are the user's.
   const opencodeQueued = /<system-reminder>\s*The user sent the following message:\s*([\s\S]*?)\s*Please address this message and continue with your tasks\.\s*<\/system-reminder>/g;
   // Copilot CLI puts the time in front of the user's words (`<current_datetime>…</current_datetime>`): not theirs either.
-  if (Array.isArray(body.messages)) for (let i = 0; i < out.length; i++) out[i] = out[i].replace(opencodeQueued, "$1").replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, "").replace(/<current_datetime>[\s\S]*?<\/current_datetime>/g, "").trim();
+  if (Array.isArray(body.messages)) for (let i = 0; i < out.length; i++) out[i] = out[i].replace(opencodeQueued, "$1").replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, "").replace(/<current_datetime>[\s\S]*?<\/current_datetime>/g, "")
+    // And VS Code 1.152's notes to the model, after them.
+    .replace(/<system_reminder>[\s\S]*?<\/system_reminder>/g, "").trim();
   const input = body.input;
   if (typeof input === "string") out.push(input);
   else if (Array.isArray(input)) for (const m of input) if (m?.role === "user" || m?.type === "message" && m?.role === "user") out.push(text(m.content));

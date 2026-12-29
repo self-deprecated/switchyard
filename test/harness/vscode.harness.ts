@@ -4,7 +4,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { VSCodeAdapter } from "../../src/vscode/adapter.ts";
@@ -17,7 +18,7 @@ async function until(what: string, test: () => boolean | Promise<boolean>, ms = 
   throw new Error(`timed out waiting for ${what}`);
 }
 
-test("Copilot in VS Code: start, follow up, steer, answer, permission, stop, worktree", { skip: data ? false : "SWITCHYARD_VSCODE_DATA isn't set", timeout: 120_000 }, async (t) => {
+test("Copilot in VS Code: start, follow up, steer, answer, permission, stop, checks, fork, worktree", { skip: data ? false : "SWITCHYARD_VSCODE_DATA isn't set", timeout: 120_000 }, async (t) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "vscode-harness-"))), cwd = join(root, "project"), dirs = entryDirs([data!]);
   mkdirSync(cwd); execFileSync("git", ["init", "-q", cwd]);
   execFileSync("git", ["-C", cwd, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "start"]);
@@ -73,6 +74,23 @@ test("Copilot in VS Code: start, follow up, steer, answer, permission, stop, wor
   const full = await start("TOUCH=made please", { runtimeMode: "full-access" });
   await reads(full, /ACK RESULT/);
   assert.ok(existsSync(join(cwd, "made")));
+  writeFileSync(join(cwd, "package.json"), JSON.stringify({ scripts: { test: "exit 3" } }));
+  await say(full, "RUNCMD[npm test]");
+  await until("its tests to have failed", async () => (await adapter.report(full)).checks?.tests?.ok === false);
+  writeFileSync(join(cwd, "package.json"), JSON.stringify({ scripts: { test: "exit 0" } }));
+  await say(full, "Now RUNCMD[npm test]");
+  await until("its tests to have passed", async () => (await adapter.report(full)).checks?.tests?.ok === true);
+  await until("what the user wrote", () => adapter.personWrites(full).length === 3);
+
+  // A fork of it, as its window makes one: a session of its own here.
+  const fork = randomUUID(), of = (await window.request("listSessions", { channel: ROOT })).items.find((s: any) => s.resource === `ahp-session:/${full}`);
+  const turns = (await window.request("subscribe", { channel: of.defaultChat, view: { turns: 1 } })).snapshot.state.turns;
+  const chat = { channel: of.resource, chat: `ahp-chat:/${fork}`, title: "Forked" };
+  // 1.151.1 itself can't fork one that's on a user's own model ("no longer registered"; 1.152 can): an added chat then.
+  await window.request("createChat", { ...chat, source: { kind: "fork", chat: of.defaultChat, turnId: turns.at(-1).id } }).catch((e) => { t.diagnostic(`no fork: ${e.message}`); return window.request("createChat", { ...chat, initialMessage: { text: "Added", origin: { kind: "user" }, model: { id: mock } } }); });
+  await until("the fork", async () => (await item(fork))?.title === "Forked");
+  await say(fork, "Only here"); await reads(fork, "ACK Only here");
+  assert.match((await adapter.report(full)).text, /ACK RESULT/);
   const tree = await start("In a worktree", { workspace: "worktree" });
   await reads(tree, "ACK In a worktree");
   assert.equal((await item(tree))?.group, "project");
