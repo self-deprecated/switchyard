@@ -588,29 +588,38 @@ test("Gemini through ACP: a mode the agent refuses stops the turn before anythin
   assert.ok(!h.requests().some((q) => q.method === "session/prompt"));
 });
 
-test("10 & 2's Copilot extension: installed with Copilot's experimental features on, kept up to date, removed with them off again", () => {
+test("10 & 2's Copilot extension: installed with only Copilot's extensions turned on, kept up to date, removed with them off again", () => {
   const home = mkdtempSync(join(tmpdir(), "copilot-ext-"));
   assert.equal(copilotExtensionStatus(home).state, "missing");
   writeFileSync(join(home, "settings.json"), JSON.stringify({ theme: "dark" }));
   assert.equal(installCopilotExtension(home).state, "installed");
-  assert.deepEqual(JSON.parse(readFileSync(join(home, "settings.json"), "utf8")), { theme: "dark", experimental: true }, "the user's own settings kept");
+  assert.deepEqual(JSON.parse(readFileSync(join(home, "settings.json"), "utf8")), { theme: "dark", enabledFeatureFlags: { EXTENSIONS: true } }, "the user's own settings kept, and nothing else of Copilot's turned on");
   assert.ok(readFileSync(join(home, "extensions", "10and2", "extension.mjs"), "utf8").startsWith(MARKER));
   // Turned off by hand: Copilot loads no extension, which status says.
-  writeFileSync(join(home, "settings.json"), JSON.stringify({ theme: "dark", experimental: false }));
+  writeFileSync(join(home, "settings.json"), JSON.stringify({ theme: "dark", enabledFeatureFlags: { OTHER: true, EXTENSIONS: false } }));
   assert.equal(copilotExtensionStatus(home).state, "off");
   installCopilotExtension(home);
   writeFileSync(join(home, "extensions", "10and2", "extension.mjs"), `${MARKER}\nold`);
   assert.equal(copilotExtensionStatus(home).state, "outdated");
   assert.equal(updateCopilotExtension(home), true);
   assert.equal(copilotExtensionStatus(home).state, "installed");
-  // Removed: the experimental features off again, as 10 & 2 turned them on.
+  // Removed: extensions off again, as 10 & 2 turned them on.
   assert.equal(uninstallCopilotExtension(home).state, "missing");
-  assert.deepEqual(JSON.parse(readFileSync(join(home, "settings.json"), "utf8")), { theme: "dark", experimental: false });
+  assert.deepEqual(JSON.parse(readFileSync(join(home, "settings.json"), "utf8")), { theme: "dark", enabledFeatureFlags: { OTHER: true } });
   // On already: left on when it goes. Someone else's file there, or settings that aren't plain JSON: never touched.
   writeFileSync(join(home, "settings.json"), JSON.stringify({ experimental: true }));
   installCopilotExtension(home); uninstallCopilotExtension(home);
   assert.equal(JSON.parse(readFileSync(join(home, "settings.json"), "utf8")).experimental, true);
-  mkdirSync(join(home, "extensions", "10and2"), { recursive: true }); writeFileSync(join(home, "extensions", "10and2", "extension.mjs"), "// mine");
+  // From before, when 10 & 2 turned on all the experimental features: those go off again, and only extensions stay on.
+  const folder = join(home, "extensions", "10and2"), settings = () => JSON.parse(readFileSync(join(home, "settings.json"), "utf8"));
+  const before = () => { mkdirSync(folder, { recursive: true }); writeFileSync(join(folder, "extension.mjs"), `${MARKER}\nold`); writeFileSync(join(folder, "experimental-turned-on-by-10and2"), ""); writeFileSync(join(home, "settings.json"), JSON.stringify({ theme: "dark", experimental: true })); };
+  before(); assert.equal(installCopilotExtension(home).state, "installed"); assert.deepEqual(settings(), { theme: "dark", enabledFeatureFlags: { EXTENSIONS: true } });
+  uninstallCopilotExtension(home); assert.deepEqual(settings(), { theme: "dark" });
+  before(); uninstallCopilotExtension(home); assert.deepEqual(settings(), { theme: "dark" });
+  // The user turned extensions off in Copilot itself: that stands.
+  writeFileSync(join(home, "settings.json"), JSON.stringify({ extensions: { enabled: false } }));
+  assert.equal(installCopilotExtension(home).state, "off"); assert.deepEqual(settings().extensions, { enabled: false }); uninstallCopilotExtension(home);
+  mkdirSync(folder, { recursive: true }); writeFileSync(join(folder, "extension.mjs"), "// mine");
   assert.equal(copilotExtensionStatus(home).state, "foreign");
   assert.throws(() => installCopilotExtension(home), /another extension/);
   assert.equal(uninstallCopilotExtension(home).state, "foreign");

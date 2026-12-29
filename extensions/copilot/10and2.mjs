@@ -1,8 +1,8 @@
 // 10and2 Copilot extension (installed by `10and2 copilot install`)
 /**
- * Lets 10 & 2's connector reach this Copilot (measured on Copilot CLI 1.0.112). Copilot starts it in every Copilot it
- * runs, as a child joined to that Copilot's session (`joinSession`), once extensions are on (`"experimental": true` in
- * its settings.json). It listens on a private local socket and keeps a registry file saying where:
+ * Lets 10 & 2's connector reach this Copilot (measured on Copilot CLI 1.0.112 and 1.0.129). Copilot starts it in every
+ * Copilot it runs, as a child joined to that Copilot's session (`joinSession`), once extensions are on
+ * (`"enabledFeatureFlags": { "EXTENSIONS": true }` in its settings.json) and, in newer ones, the user allows it. It listens on a private local socket and keeps a registry file saying where:
  *   <COPILOT_HOME or ~/.copilot>/10and2/<pid>.sock  (on Windows a named pipe, \\.\pipe\10and2-copilot-<random uuid>)
  *   <COPILOT_HOME or ~/.copilot>/10and2/<pid>.json  { sessionId, cwd, pid, status, questions, socket, updatedAt }
  *
@@ -12,7 +12,9 @@
  *   ← {"type":"ack","id":"x"}  or  {"type":"error","id":"x","error":"…"}
  *   → {"type":"answer","id":"x","questionId":"…","value":"Beta"}   an answer to the question Copilot is showing
  *   ← {"type":"ack","id":"x"}  or  {"type":"error","id":"x","error":"answered"} when the terminal answered first
- * status: "idle" | "busy" | "waiting" (a question is showing). Permission prompts aren't answerable from here at all.
+ *   ← {"type":"error","id":"x","error":"waiting"} to words while Copilot waits on the user: they'd be kept until after
+ * status: "idle" | "busy" | "waiting" (on the user: a question, or with none in `questions`, something only the terminal
+ * answers). Permission prompts and plans aren't answerable from here at all, nor an MCP server's form, which can be either.
  */
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
@@ -27,14 +29,16 @@ const regPath = path.join(dir, `${process.pid}.json`);
 const sockPath = WINDOWS ? `\\\\.\\pipe\\10and2-copilot-${randomUUID()}` : path.join(dir, `${process.pid}.sock`);
 
 let status = "idle";
-/** questionId → { title, options, kind: "elicitation" (its form's `field`) | "input" }. */
+/** questionId → { title, options, kind: "elicitation" (its form's `field`, and each option's value) | "input" }. */
 const questions = new Map();
+/** What else Copilot waits on the user for, by request. */
+const others = new Set();
 
 const session = await joinSession({});
 
 function writeRegistry() {
   const entry = {
-    sessionId: session.sessionId, cwd: process.cwd(), pid: process.pid, status: questions.size ? "waiting" : status,
+    sessionId: session.sessionId, cwd: process.cwd(), pid: process.pid, status: questions.size || others.size ? "waiting" : status,
     questions: [...questions].map(([questionId, q]) => ({ questionId, title: q.title, options: q.options })),
     socket: sockPath, updatedAt: new Date().toISOString(),
   };
@@ -46,24 +50,30 @@ session.on((event) => {
   const d = event?.data ?? {};
   switch (event?.type) {
     case "user.message": case "assistant.turn_start": if (status !== "busy") { status = "busy"; writeRegistry(); } return;
-    case "session.idle": status = "idle"; questions.clear(); writeRegistry(); return;
+    case "session.idle": status = "idle"; questions.clear(); others.clear(); writeRegistry(); return;
     case "elicitation.requested": {
-      // ask_user's form: its first field, with the choices it offers (an enum), or free words.
-      const [field, prop] = Object.entries(d.requestedSchema?.properties ?? {})[0] ?? [];
-      if (!field) return;
-      const options = Array.isArray(prop?.enum) ? prop.enum.filter((o) => typeof o === "string") : [];
-      questions.set(d.requestId, { title: String(d.message ?? ""), options, kind: "elicitation", field });
+      // ask_user's form, when a line of words answers it: one field, taking words or one of the choices it offers
+      // (the same rule as copilot/session.ts `formOf`).
+      const fields = Object.entries(d.requestedSchema?.properties ?? {}), [field, prop] = fields[0] ?? [];
+      if (d.elicitationSource || fields.length !== 1 || (prop?.type ?? "string") !== "string") { others.add(d.requestId); writeRegistry(); return; }
+      const offered = (Array.isArray(prop?.enum) ? prop.enum.map((v) => [v, v]) : Array.isArray(prop?.oneOf) ? prop.oneOf.map((o) => [o?.title ?? o?.const, o?.const]) : [])
+        .filter(([label, value]) => typeof label === "string" && typeof value === "string");
+      questions.set(d.requestId, { title: String(d.message ?? ""), options: offered.map(([label]) => label), kind: "elicitation", field, values: new Map(offered) });
       writeRegistry(); return;
     }
     case "user_input.requested":
       questions.set(d.requestId, { title: String(d.question ?? ""), options: Array.isArray(d.choices) ? d.choices.filter((o) => typeof o === "string") : [], kind: "input" });
       writeRegistry(); return;
-    case "elicitation.completed": case "user_input.completed": if (questions.delete(d.requestId)) writeRegistry(); return;
+    case "permission.requested": if (!d.resolvedByHook) { others.add(d.requestId); writeRegistry(); } return;
+    case "exit_plan_mode.requested": others.add(d.requestId); writeRegistry(); return;
+    case "elicitation.completed": case "user_input.completed": case "permission.completed": case "exit_plan_mode.completed":
+      if (questions.delete(d.requestId) || others.delete(d.requestId)) writeRegistry(); return;
   }
 });
 
 async function handle(m) {
   if (m?.type === "user" && typeof m.text === "string") {
+    if (questions.size || others.size) return { type: "error", id: m.id, error: "waiting" };
     await session.send({ prompt: m.text, ...(status === "busy" ? { mode: "immediate" } : {}) });
     return { type: "ack", id: m.id };
   }
@@ -71,14 +81,14 @@ async function handle(m) {
     const q = questions.get(m.questionId);
     if (!q) return { type: "error", id: m.id, error: "answered" };
     const r = q.kind === "elicitation"
-      ? await session.rpc.ui.handlePendingElicitation({ requestId: m.questionId, result: { action: "accept", content: { [q.field]: m.value } } })
+      ? await session.rpc.ui.handlePendingElicitation({ requestId: m.questionId, result: { action: "accept", content: { [q.field]: q.values.get(m.value) ?? m.value } } })
       : await session.rpc.ui.handlePendingUserInput({ requestId: m.questionId, response: { answer: m.value, wasFreeform: !q.options.includes(m.value) } });
     if (r && r.success === false) return { type: "error", id: m.id, error: "answered" };
     questions.delete(m.questionId); writeRegistry();
     return { type: "ack", id: m.id };
   }
   if (m?.type === "abort") {
-    if (status === "idle" && !questions.size) return { type: "error", id: m.id, error: "idle" };
+    if (status === "idle" && !questions.size && !others.size) return { type: "error", id: m.id, error: "idle" };
     if (typeof session.abort !== "function") return { type: "error", id: m.id, error: "unsupported" };
     await session.abort();
     return { type: "ack", id: m.id };
