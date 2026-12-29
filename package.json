@@ -16,6 +16,7 @@
   },
   "bin": { "switchyard": "dist/cli.js" },
   "files": ["dist", "extensions"],
+  "pi": { "extensions": ["./extensions/pi/10and2.ts"] },
   "publishConfig": { "access": "public" },
   "scripts": {
     "build": "node scripts/build.mjs",
