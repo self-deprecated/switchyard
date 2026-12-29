@@ -19,7 +19,7 @@ const EXTENSIONS: Record<string, Extension> = {
   cursor: { name: "Cursor", status: () => cursorHookStatus(cursorDir()), install: () => installCursorHook(cursorDir()),
     uninstall: () => uninstallCursorHook(cursorDir()), after: "It sees the editor's chats from your next message in each." },
   opencode: { name: "OpenCode", status: async () => { const s = await openCodePluginStatus(); return !s.installed ? "missing" : s.current ? "installed" : "outdated"; },
-    install: () => installOpenCodePlugin(), uninstall: () => uninstallOpenCodePlugin(), after: "Restart OpenCode." },
+    install: () => installOpenCodePlugin(), uninstall: () => uninstallOpenCodePlugin(), after: "Restart OpenCode. Only version 1 uses it: version 2 needs no extension." },
   pi: { name: "Pi", status: () => piExtensionStatus(piAgentDir()).state, install: () => installPiExtension(piAgentDir()),
     uninstall: () => uninstallPiExtension(piAgentDir()), after: "Restart Pi." },
 };

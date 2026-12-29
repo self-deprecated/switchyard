@@ -147,8 +147,8 @@ This lets Codex take messages and leaves Claude Code read-only:
 | Answer its question | ✓ | ◐ | ✓ | ✓ | ◐ | ◐ | ◐ | ✗ | ✗ | ✗ |
 | **Control** | | | | | | | | | | |
 | Stop a run | ✓ | ◐ | ◐ | ✓ | ◐ | ◐ | ◐ | ◐ | ◐ | ◐ |
-| Start new work | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ◐ | ✓ | ✓ |
-| Pick the model | ✓ | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Start new work | ✓ | ✓ | ✓ | ◐ | ✓ | ✓ | ✓ | ◐ | ✓ | ✓ |
+| Pick the model | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | Start in plan mode | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ |
 | Hold risky commands for your OK | ◐ | ✗ | ◐ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | Mark as read | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
@@ -169,7 +169,9 @@ The limits (◐):
   a question before Claude Code 2.1.332. A session open in a terminal can't be stopped.
 - **VS Code:** its sessions can be listed and read while it's closed. Continuing one then needs Copilot CLI, installed and
   signed in. Starting new work needs VS Code open.
-- **OpenCode:** an open session needs the extension, or a terminal started with `--port`.
+- **OpenCode:** version 2 needs nothing. In version 1, an open session needs the extension, or a terminal started with
+  `--port`. When a version 2 session may do more than `maxRuntimeMode`, a message to it while it's idle first makes it ask
+  before doing the rest, and it goes on asking afterwards, in OpenCode too.
 - **Copilot CLI:** an open session needs the extension, or to have been started with `copilot --ui-server`. That flag is
   undocumented, and lets any program on your computer talk to that session. Messages to an open session that runs with more
   access than `maxRuntimeMode` are refused.
@@ -194,7 +196,7 @@ Some agents need an extension before an open session can be reached. Switchyard 
 ones you want, then restart the agent:
 
 ```sh
-switchyard install pi copilot opencode cursor
+switchyard install pi copilot opencode cursor   # opencode: only for version 1
 switchyard status
 switchyard uninstall pi
 ```
