@@ -88,6 +88,11 @@ export function talkToServer(port: number, sessionId: string, m: Request, timeou
       await call("connect");
       // Its server has this very session open; asked without naming it.
       if (!(await call("sessions.listActive"))?.sessionIds?.includes?.(sessionId)) return error("not open there");
+      if (m.type !== "abort" && typeof m.most === "number" && m.most < 3) {
+        const { mode } = await call("session.permissions.getMode", { sessionId }) ?? {}, agent = await call("session.mode.get", { sessionId });
+        // The same rule as the extension's `refusal`; autopilot goes on by itself, so it counts as full access.
+        if (agent === "autopilot" || !(mode === "manual" || (mode === "assisted" && m.most >= 2))) return error("exceeds");
+      }
       if (m.type === "answer") {
         const snap = await call("session.ui.snapshot", { sessionId }), of = (list: any) => Array.isArray(list) ? list.find((r) => r?.request?.toolCallId === m.questionId) : undefined;
         const asked = of(snap?.pendingElicitationRequests), form = asked && !asked.elicitationSource ? formOf(asked.request.requestedSchema) : null;

@@ -13,6 +13,8 @@
  *   → {"type":"answer","id":"x","questionId":"…","value":"Beta"}   an answer to the question Copilot is showing
  *   ← {"type":"ack","id":"x"}  or  {"type":"error","id":"x","error":"answered"} when the terminal answered first
  *   ← {"type":"error","id":"x","error":"waiting"} to words while Copilot waits on the user: they'd be kept until after
+ *   Words and answers carry `most`, the most access a turn may run with on this computer (0: asks for approval, 2:
+ *   approves by itself what it judges safe, 3: full access); ← {…,"error":"exceeds"} when this Copilot runs with more
  * status: "idle" | "busy" | "waiting" (on the user: a question, or with none in `questions`, something only the terminal
  * answers). Permission prompts and plans aren't answerable from here at all, nor an MCP server's form, which can be either.
  */
@@ -64,16 +66,24 @@ session.on((event) => {
     case "user_input.requested":
       questions.set(d.requestId, { title: String(d.question ?? ""), options: Array.isArray(d.choices) ? d.choices.filter((o) => typeof o === "string") : [], kind: "input" });
       writeRegistry(); return;
-    case "permission.requested": if (!d.resolvedByHook) { others.add(d.requestId); writeRegistry(); } return;
     case "exit_plan_mode.requested": others.add(d.requestId); writeRegistry(); return;
-    case "elicitation.completed": case "user_input.completed": case "permission.completed": case "exit_plan_mode.completed":
+    case "elicitation.completed": case "user_input.completed": case "exit_plan_mode.completed":
       if (questions.delete(d.requestId) || others.delete(d.requestId)) writeRegistry(); return;
   }
 });
 
+/** Why words or an answer can't go in now. Asked each time: Copilot tells an extension of no permission it asks for. */
+async function refusal(m) {
+  const { permissions, mode } = session.rpc;
+  if (m.type === "user" && (questions.size || others.size || (await permissions.pendingRequests()).items.length)) return "waiting";
+  if (typeof m.most !== "number" || m.most >= 3) return null;
+  const access = (await permissions.getMode()).mode;
+  return (await mode.get()) === "autopilot" || !(access === "manual" || (access === "assisted" && m.most >= 2)) ? "exceeds" : null;
+}
+
 async function handle(m) {
+  if (m?.type === "user" || m?.type === "answer") { const error = await refusal(m); if (error) return { type: "error", id: m.id, error }; }
   if (m?.type === "user" && typeof m.text === "string") {
-    if (questions.size || others.size) return { type: "error", id: m.id, error: "waiting" };
     await session.send({ prompt: m.text, ...(status === "busy" ? { mode: "immediate" } : {}) });
     return { type: "ack", id: m.id };
   }

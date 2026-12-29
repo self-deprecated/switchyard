@@ -673,12 +673,13 @@ export class AcpAdapter implements Adapter {
     const request = q
       ? { id: randomUUID(), type: "answer", questionId: q.questionId, value: answersFor([{ question: q.title, options: q.options, multiSelect: false }], action.message)[q.title]! }
       : { id: randomUUID(), type: "user", text: action.message };
-    const r = await tell(live, request, this.opts.acceptanceTimeoutMs ? Math.min(this.opts.acceptanceTimeoutMs, 10_000) : 10_000);
+    // What's open may run with more access than a turn may here: the agent says so itself, as it goes.
+    const r = await tell(live, { ...request, most: RUNTIME_MODES.indexOf(ceilingFor(this.opts.policy, this.source.agent)) }, this.opts.acceptanceTimeoutMs ? Math.min(this.opts.acceptanceTimeoutMs, 10_000) : 10_000);
     this.schedule();
     if (r === "unreachable") return this.store.finish(key, { ok: false, error: `10 & 2 couldn't reach that session in ${name}. Is it still open?` });
     if (r === "silent") return this.store.finish(key, { ok: false, unknown: true, error: `${name} didn't confirm that. 10 & 2 won't send it again.` });
     if (r?.type === "ack") return this.store.finish(key, { ok: true });
-    return this.store.finish(key, { ok: false, error: r?.error === "unsupported" ? this.tooOld() : r?.error === "waiting" ? `It's waiting for you in ${name}, so nothing was sent.` : q && r?.error === "answered" ? `That question was already answered in ${name}.` : `${name} didn't take that.` });
+    return this.store.finish(key, { ok: false, error: r?.error === "unsupported" ? this.tooOld() : r?.error === "exceeds" ? `That session runs with more access in ${name} than this computer's \`maxRuntimeMode\` allows, so nothing was sent.` : r?.error === "waiting" ? `It's waiting for you in ${name}, so nothing was sent.` : q && r?.error === "answered" ? `That question was already answered in ${name}.` : `${name} didn't take that.` });
   }
 
   /** What a turn runs with: a new session's profile; a follow-up, what Driver started it with, else what it has, lowered to the ceiling. */

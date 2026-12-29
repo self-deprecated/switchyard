@@ -27,14 +27,15 @@ function opened(t: TestContext) {
   writeFileSync(join(dir, `inuse.${process.pid}.lock`), String(process.pid));
   let n = Date.now() - 60_000;
   const say = (type: string, data: object, more: object = {}) => { const e = { type, data, id: randomUUID(), timestamp: new Date(n += 1000).toISOString(), ...more }; appendFileSync(join(dir, "events.jsonl"), JSON.stringify(e) + "\n"); return e; };
-  t.after(() => removeDir(home));
-  return { home, cwd, id, dir, say };
+  // The adapter first: Windows removes no file that's open.
+  const end: (() => Promise<void>)[] = []; t.after(async () => { for (const f of end) await f(); removeDir(home); });
+  return { home, cwd, id, dir, say, end };
 }
 const policyFor = (cwd: string): Policy => ({ brain: "wss://brain.invalid/connector", projects: [cwd], actions: ["follow_up", "stop"], maxRuntimeMode: "approval-required",
   claude: false, t3: false, codex: false, opencode: false, pi: false, copilot: true, steer: true, answer: true, limits: {}, worktreeBase: "HEAD" });
-async function adapterFor(t: TestContext, home: string, policy: Policy) {
+async function adapterFor({ home, end }: ReturnType<typeof opened>, policy: Policy) {
   const a = new AcpAdapter({ policy, source: new CopilotSource({ dir: home, command: ["none"] }), db: join(home, "c.db"), stateDir: join(home, "state"), log: () => {}, readCacheMs: 0, readModels: false, acceptanceTimeoutMs: 1500 });
-  t.after(() => a.close()); await a.start(); return a;
+  end.push(() => a.close()); await a.start(); return a;
 }
 const follow = (itemId: string, message: string) => ({ kind: "follow_up", itemId, message }) as const;
 
@@ -65,7 +66,7 @@ test("a Copilot session's checks come from its commands' exit codes, and only wh
   const x = opened(t); let n = 0;
   const run = (command: string, exit: number | null, content = "") => { const toolCallId = `c${n++}`; x.say("tool.execution_start", { toolCallId, toolName: "bash", arguments: { command } }); x.say("tool.execution_complete", { toolCallId, success: exit !== null, result: { content }, ...(exit === null ? {} : { shellExecution: { exitCode: exit } }) }); };
   const edit = () => { x.say("tool.execution_start", { toolCallId: "e", toolName: "edit", arguments: {} }); x.say("tool.execution_complete", { toolCallId: "e", success: true }); };
-  const a = await adapterFor(t, x.home, policyFor(x.cwd));
+  const a = await adapterFor(x, policyFor(x.cwd));
   const typed = x.say("user.message", { content: "Fix it", clientTurnId: randomUUID() }); edit(); run("npm test", 1, "1 failing"); x.say("assistant.message", { content: "Failing.", toolRequests: [] });
   assert.deepEqual((await a.report(x.id)).checks, { tests: { ok: false, runs: 1, failed: 1, label: "npm test", edited: true } });
   const sent = x.say("user.message", { content: "Again" }); run("npm test", 0, "ok");
@@ -89,6 +90,8 @@ async function server(t: TestContext, x: { home: string; id: string }, state: an
     if (method === "connect") { if (state.token) throw { code: -32000, message: "AUTHENTICATION_FAILED" }; return { ok: true }; }
     if (method === "sessions.listActive") return { sessionIds: state.sessions };
     if (method === "session.metadata.activity") return { abortable: state.busy };
+    if (method === "session.permissions.getMode") return { mode: state.mode ?? "manual" };
+    if (method === "session.mode.get") return state.agent ?? "interactive";
     if (method === "session.permissions.pendingRequests") return { items: state.permissions };
     if (method === "session.ui.snapshot") return { pendingElicitationRequests: state.asks, pendingUserInputRequests: [], pendingExitPlanModeRequests: [] };
     got.push([method, p]);
@@ -123,7 +126,7 @@ async function server(t: TestContext, x: { home: string; id: string }, state: an
 
 test("a Copilot started with --ui-server is sent to, steered, answered and stopped with no extension", async (t) => {
   const x = opened(t); x.say("user.message", { content: "Hi" }); x.say("assistant.message", { content: "Hello.", toolRequests: [] });
-  const s = await server(t, x), policy = policyFor(x.cwd), a = await adapterFor(t, x.home, policy);
+  const s = await server(t, x), policy = policyFor(x.cwd), a = await adapterFor(x, policy);
   assert.deepEqual(await a.execute(follow(x.id, "Carry on"), "1"), { ok: true });
   assert.deepEqual(s.did(), [["session.send", { sessionId: x.id, prompt: "Carry on" }]]);
   assert.deepEqual(await a.execute(follow(x.id, "Carry on"), "1"), { ok: true }); assert.equal(s.did().length, 1, "the same key goes once");
@@ -141,13 +144,18 @@ test("a Copilot started with --ui-server is sent to, steered, answered and stopp
   assert.deepEqual(await a.execute(follow(x.id, "blue please"), "5"), { ok: true });
   assert.deepEqual(s.did()[3], ["session.ui.handlePendingElicitation", { sessionId: x.id, requestId: "r", result: { action: "accept", content: { colour: "Blue" } } }]);
   s.state.taken = true; assert.deepEqual(await a.execute(follow(x.id, "Red"), "6"), { ok: false, error: "That question was already answered in Copilot CLI." });
+  // A session that asks for nothing isn't sent to, nor answered, below full access; it can be stopped.
+  for (const [more, ceiling, went] of [[{ mode: "allow-all" }, "auto", false], [{ mode: "assisted" }, "approval-required", false], [{ agent: "autopilot" }, "auto", false], [{ mode: "newer" }, "auto", false], [{ mode: "assisted" }, "auto", true], [{ mode: "allow-all" }, "full-access", true]] as const) {
+    Object.assign(s.state, { mode: "manual", agent: "interactive", taken: false }, more); policy.maxRuntimeMode = ceiling; const n = s.did().length;
+    const r = await a.execute(follow(x.id, "Red"), randomUUID()); assert.equal(r.ok, went); if (!r.ok) assert.match(r.error, /more access.*maxRuntimeMode/); assert.equal(s.did().length, went ? n + 1 : n);
+  }
   policy.answer = false; assert.match(await a.check(follow(x.id, "Red")) ?? "", /doesn't let 10 & 2 answer/);
   const replies = s.got.filter(([m]) => m === "reply"); assert.ok(replies.length && replies.every(([, m]) => m.error && !m.result), "what it asks its clients is declined, never decided");
 });
 
 test("nothing goes to a Copilot that waits on a permission, though a stop does; nor by its server when anything is off", async (t) => {
   const x = opened(t); x.say("user.message", { content: "Hi" });
-  const s = await server(t, x, { busy: true, permissions: [{}] }), a = await adapterFor(t, x.home, policyFor(x.cwd)), say = (id = x.id, port = s.port) => talkToServer(port, id, { id: "1", type: "user", text: "yes" }, 1500);
+  const s = await server(t, x, { busy: true, permissions: [{}] }), a = await adapterFor(x, policyFor(x.cwd)), say = (id = x.id, port = s.port) => talkToServer(port, id, { id: "1", type: "user", text: "yes" }, 1500);
   // Asked for since the scan.
   assert.deepEqual(await a.execute(follow(x.id, "yes"), "1"), { ok: false, error: "It's waiting for you in Copilot CLI, so nothing was sent." });
   x.say("permission.requested", { requestId: "p", permissionRequest: { intention: "Delete it" } });
@@ -177,9 +185,9 @@ test("10 & 2's Copilot extension takes words, answers and stops, and nothing whi
   writeFileSync(join(sdk, "package.json"), JSON.stringify({ type: "module", exports: { "./extension": "./extension.js" } }));
   // The fake SDK: events come in on stdin, and each call goes out on stdout.
   writeFileSync(join(sdk, "extension.js"), `import { createInterface } from "node:readline"; let on; const did = (...a) => console.log(JSON.stringify(a));
-createInterface({ input: process.stdin }).on("line", (l) => on(JSON.parse(l)));
+createInterface({ input: process.stdin }).on("line", (l) => { const e = JSON.parse(l); Object.assign(globalThis, e.now); on(e); });
 export const joinSession = async () => ({ sessionId: ${JSON.stringify(randomUUID())}, on(f) { on = f; }, async send(m) { did("send", m); }, async abort() { did("abort"); },
-  rpc: { ui: { async handlePendingElicitation(m) { did("answer", m); return { success: true }; } } } });`);
+  rpc: { permissions: { async pendingRequests() { return { items: globalThis.asks ?? [] }; }, async getMode() { return { mode: globalThis.access ?? "manual" }; } }, mode: { async get() { return "interactive"; } }, ui: { async handlePendingElicitation(m) { did("answer", m); return { success: true }; } } } });`);
   const child = spawn(process.execPath, [join(home, "extension.mjs")], { cwd: home, env: { ...process.env, COPILOT_HOME: home }, stdio: ["pipe", "pipe", "inherit"] }), did: any[] = [];
   const gone = new Promise((r) => child.on("exit", r)); t.after(async () => { child.kill(); await gone; removeDir(home); });
   child.stdout.on("data", (d) => did.push(...d.toString().trim().split("\n").map((l: string) => JSON.parse(l))));
@@ -189,8 +197,10 @@ export const joinSession = async () => ({ sessionId: ${JSON.stringify(randomUUID
   const ask = (o: { type: string; [k: string]: unknown }) => talk(reg().socket, { id: "1", ...o });
   assert.equal((await ask({ type: "user", text: "Go" })).type, "ack");
   await event("assistant.turn_start", {}, "busy"); assert.equal((await ask({ type: "user", text: "And" })).type, "ack");
-  await event("permission.requested", { requestId: "p" }, "waiting"); assert.deepEqual(reg().questions, []); assert.equal((await ask({ type: "user", text: "yes" })).error, "waiting");
-  await event("permission.completed", { requestId: "p" }, "busy");
+  // Copilot tells an extension of no permission, so it's asked each time; and how much access it runs with.
+  const now = async (o: object) => { child.stdin.write(JSON.stringify({ now: o }) + "\n"); await new Promise((r) => setTimeout(r, 100)); };
+  await now({ asks: [{}] }); assert.equal((await ask({ type: "user", text: "yes" })).error, "waiting");
+  await now({ asks: [], access: "allow-all" }); assert.equal((await ask({ type: "user", text: "Go", most: 2 })).error, "exceeds"); await now({ access: "manual" });
   // An MCP server's form can ask for anything, a go-ahead too.
   await event("elicitation.requested", { requestId: "m", elicitationSource: "deployer", requestedSchema: COLOUR }, "waiting"); assert.deepEqual(reg().questions, []);
   await event("elicitation.completed", { requestId: "m" }, "busy");
