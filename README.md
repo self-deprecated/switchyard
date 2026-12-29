@@ -62,8 +62,9 @@ If the list is empty, check that the session's folder is inside one of the polic
 | Action | Also takes | Result when `ok` is true |
 | --- | --- | --- |
 | `list` | | `sessions`: each one's `id`, `title`, `group` (its project), `status` and `updatedAt` |
-| `read` | `id` | `report`: `text` (the last finished reply), `progress` (the latest note while it's running) and `question` (what it's asking) |
+| `read` | `id` | `report`: `text` (the last finished reply), `progress` (the latest note while it's running) and `question` (what it's asking). While `answer` can answer that, `questionId` too, and `choices` if it has options |
 | `send` | `id`, `message`, `key` | nothing more: the session took the message |
+| `answer` | `id`, `questionId`, `message`, `key` | nothing more: the session took the answer |
 
 `status` is `running`, `waiting`, `completed`, `failed`, `cancelled` or `idle`.
 
@@ -73,12 +74,30 @@ When `ok` is false, `code` says why:
 | --- | --- |
 | `disabled` | The policy doesn't turn this agent on |
 | `unavailable` | The agent can't be reached, or the session isn't there or isn't in an allowed project |
-| `waiting` | The session is waiting on a question or approval. Answer it in the agent first |
+| `waiting` | The session is waiting on a question, which takes an `answer`, or on an approval, which you give in the agent |
+| `answered` | The session isn't asking that question now. Nothing was sent |
 | `refused` | The policy or the agent doesn't allow this message now. See [what each agent needs](#what-each-agent-needs) |
 | `managed` | An organization manages this computer through [10 & 2](https://10and2.app), so standalone requests are off |
 
 A request or policy that can't be used gives no result: the CLI says what's wrong on stderr and exits with 1 (2 for wrong
 arguments).
+
+### Answering a question
+
+When an agent stops to ask you something, `read` gives the question's `questionId` and, if it has options, its `choices`:
+
+```json
+{"ok":true,"report":{"text":"","progress":null,"question":"Which database? Options: Postgres / SQLite.","questionId":"q-123","choices":["Postgres","SQLite"]}}
+```
+
+Send one of the choices, or your own words where the agent takes them:
+
+```sh
+echo '{"version":1,"agent":"codex","action":"answer","id":"codex:abc","questionId":"q-123","message":"Postgres","key":"db-1"}' | switchyard "$policy" "$state"
+```
+
+It answers that question or nothing. The policy has to say `"answer": true`. Permissions, such as whether a command may run,
+are never answered: `read` gives no `questionId` for those.
 
 ### Sending safely
 
@@ -95,6 +114,7 @@ sending again with a new key.
 | `agents` | For each agent, `true`, `false`, or an object that narrows the settings below for it | all off |
 | `projects` | A list of absolute folders, or `"*"` for all | none |
 | `actions` | `["follow_up"]` to allow `send` | read only |
+| `answer` | Whether `answer` may answer an agent's questions. In some agents that includes a question that lets a plan go ahead | `false` |
 | `steer` | Whether a message may go to a session that's open or running | `true` |
 | `maxRuntimeMode` | The most access a turn may run with: `approval-required`, `auto-accept-edits`, `auto` or `full-access` | `approval-required` |
 
@@ -134,7 +154,7 @@ This lets Codex take messages and leaves Claude Code read-only:
 | Mark as read | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | Token usage and limits | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 
-The CLI and `request` cover listing, reading and sending. The rest needs a [long-running host](#sdk) using `createAdapters`.
+The CLI and `request` cover listing, reading, sending and answering. The rest needs a [long-running host](#sdk) using `createAdapters`.
 Switchyard never approves a permission for you, with any agent.
 
 The limits (◐):
@@ -163,8 +183,18 @@ The limits (◐):
   Set `T3_CLI` to the executable that matches the running server if it isn't `t3`, and `T3_URL` to its local origin
   if needed.
 
-Some agents need an extension before an open session can be reached. Switchyard never installs one by itself. From a
-project that has the package installed, run the ones you want:
+Some agents need an extension before an open session can be reached. Switchyard never installs one by itself. Install the
+ones you want, then restart the agent:
+
+```sh
+switchyard install pi copilot opencode cursor
+switchyard status
+switchyard uninstall pi
+```
+
+`install` also updates one that's there. For Copilot CLI it turns on its experimental features, which extensions need.
+
+From code, the same is:
 
 ```js
 import { homedir } from "node:os";
@@ -181,7 +211,7 @@ await installOpenCodePlugin();
 installCursorHook(join(homedir(), ".cursor")); // chats in the Cursor editor
 ```
 
-Then restart the agent. Each has a matching `uninstall` function. The Cursor hook keeps a private log of editor chats
+Each has a matching `uninstall` function. The Cursor hook keeps a private log of editor chats
 under `~/.cursor/10and2`, and only sees chats from their first message after it's installed.
 
 Files and some messages say "10and2" or "10 & 2" because Switchyard is the engine of
@@ -216,7 +246,7 @@ directory run one at a time in the order they were made, and different agents ru
 minute, those waiting behind it fail having done nothing. Worker threads and other processes wait up to a second for
 their turn, then fail.
 
-**Long-running hosts.** `createAdapters` exposes the full adapter interface, with more than the three actions above. The
+**Long-running hosts.** `createAdapters` exposes the full adapter interface, with more than the four actions above. The
 host owns the policy, ledger, hooks and lifecycle: call `start()`, and when done close `adapter`, then the ledger.
 `start()` doesn't wait for a closed T3 Code: its threads show up when it opens, told to `adapter.watch`, and until then
 `adapter.allLoaded` is false. T3 Code's IDs have no prefix here.

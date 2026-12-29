@@ -83,7 +83,7 @@ test("a second copy of the module stands in the same line", async () => {
 /** Requests to a synthetic Pi, which are answered without starting a program. */
 function pi(t: TestContext) {
   const h = harness(t), file = join(h.root, "agents.json"), state = join(h.root, "requests");
-  const allow = (agents: object = { pi: true }) => writeFileSync(file, JSON.stringify({ agents, projects: [h.cwd], actions: ["follow_up"], maxRuntimeMode: "full-access" }));
+  const allow = (agents: object = { pi: true }, over: object = {}) => writeFileSync(file, JSON.stringify({ agents, projects: [h.cwd], actions: ["follow_up"], maxRuntimeMode: "full-access", ...over }));
   allow();
   const list = { version: 1, agent: "pi", action: "list" } as const;
   return { h, file, state, allow, list, ask: (input: Request, at = state) => request(input, file, at) };
@@ -128,4 +128,42 @@ test("a ledger held elsewhere is waited for without stopping the thread", async 
   const wait = ask(list);
   setTimeout(() => void held.close(), 60);
   assert.equal((await wait).ok, true);
+});
+
+test("a question is answered once, by its id, where the policy file turns answering on", async (t) => {
+  const { h, ask, allow } = pi(t), s = h.completed(), id = `pi:${s.id}`;
+  const got = await h.live(s.id, "waiting", { questions: [{ questionId: "q1", title: "Which database?", options: ["Postgres", "SQLite"] }] });
+  const read = { version: 1, agent: "pi", action: "read", id } as const;
+  const answer = { version: 1, agent: "pi", action: "answer", id, message: "SQLite", key: "a1", questionId: "x" } as const;
+  const question = "Which database? Options: Postgres / SQLite.", refused = { ok: false, code: "refused" };
+  // Off unless it's said: a policy file from before there was an answer allows none, and `read` offers none.
+  assert.deepEqual(await ask(read), { ok: true, report: { text: "Synthetic answer.", progress: null, question } });
+  assert.deepEqual(await ask(answer), refused);
+  allow({ pi: { on: true, answer: false } }, { answer: true }); assert.deepEqual(await ask(answer), refused);
+  allow({ pi: true }, { answer: true, actions: [] }); assert.deepEqual(await ask(answer), refused);
+  allow({ pi: true }, { answer: true });
+  const asked = await ask(read);
+  assert.ok("report" in asked && asked.report.questionId);
+  assert.deepEqual(asked.report, { text: "Synthetic answer.", progress: null, question, questionId: asked.report.questionId, choices: ["Postgres", "SQLite"] });
+  const right = { ...answer, questionId: asked.report.questionId };
+  assert.deepEqual(await ask(answer), { ok: false, code: "answered", unknown: false }, "another question");
+  assert.deepEqual(await ask({ version: 1, agent: "pi", action: "send", id, key: "s1", message: "SQLite" }), { ok: false, code: "waiting", unknown: false }, "a message is never an answer");
+  assert.deepEqual(got.filter((m) => m.type !== "ping"), []);
+  assert.deepEqual([await ask(right), await ask(right)], [{ ok: true }, { ok: true }]);
+  assert.deepEqual(got.map((m) => [m.type, m.questionId, m.value]), [["answer", "q1", "SQLite"]]);
+  await assert.rejects(ask({ ...answer, questionId: "" }), /^Error: Invalid answer: questionId /);
+  await assert.rejects(ask({ ...answer, key: "a b" }), /key must be/);
+});
+
+test("a permission is never answered, nor a session that asks nothing", async (t) => {
+  const { h, ask, allow } = pi(t), s = h.completed(), idle = h.completed(), id = `pi:${s.id}`;
+  allow({ pi: true }, { answer: true });
+  const got = await h.live(s.id, "waiting", { prompt: { kind: "confirm", title: "Run rm?", since: null } });
+  const read = await ask({ version: 1, agent: "pi", action: "read", id });
+  assert.ok("report" in read && read.report.question === "Run rm?" && !("questionId" in read.report) && !("choices" in read.report));
+  const answer = { version: 1, agent: "pi", action: "answer", id, message: "yes", key: "a1", questionId: "q1" } as const;
+  assert.deepEqual(await ask(answer), { ok: false, code: "waiting", unknown: false });
+  assert.deepEqual(await ask({ ...answer, id: `pi:${idle.id}`, key: "a2" }), { ok: false, code: "answered", unknown: false });
+  assert.deepEqual(await ask({ ...answer, id: "pi:none", key: "a3" }), { ok: false, code: "unavailable", unknown: false });
+  assert.deepEqual(got.filter((m) => m.type !== "ping"), []);
 });

@@ -549,7 +549,15 @@ export class CodexAdapter implements Adapter {
     const first = !this.loaded;
     this.loaded = true;
     this.recompute(first);
-    for (const row of this.rows.values()) if ((!this.opts.only || row.thread.id === this.opts.only) && this.waitingFlag(row.thread)) void this.watchQuestion(row.thread.id);
+    for (const row of this.rows.values()) if ((!this.opts.only || row.thread.id === this.opts.only) && this.waitingFlag(row.thread)) {
+      const watching = this.watchQuestion(row.thread.id);
+      // A one-shot call ends before Codex would have said what it asks, and which question that is: it waits for it here.
+      if (first && this.opts.only && this.waitingFlag(row.thread) === "question") {
+        await watching;
+        for (const end = Date.now() + 2000; !this.held.has(row.thread.id) && !this.unreadable.has(row.thread.id) && this.rpc === rpc && Date.now() < end;) await new Promise((r) => setTimeout(r, 20));
+        this.recompute();
+      }
+    }
   }
   /**
    * A one-shot call's thread without the list, which has Codex go through a hundred session files a page: its row in

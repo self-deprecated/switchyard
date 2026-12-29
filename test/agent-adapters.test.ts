@@ -56,3 +56,27 @@ test("a local review uses the same visible session and a durable receipt across 
   assert.equal(fake.last("turn/start").input[0].text, send.message);
   assert.equal(fake.count("turn/steer"), 0);
 });
+
+test("a Codex question read by one call is answered by the next, each on a connection of its own", { skip: WINDOWS }, async (t) => {
+  const fake = await FakeCodex.start(), previous = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = fake.home;
+  t.after(async () => {
+    if (previous === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = previous;
+    await fake.stop(); removeDir(fake.home);
+  });
+  const dir = join(fake.home, "repo"), file = join(fake.home, "policy.json"), state = join(fake.home, "state");
+  mkdirSync(join(dir, ".git"), { recursive: true });
+  writeFileSync(file, JSON.stringify({ actions: ["follow_up"], projects: [dir], agents: { codex: true }, answer: true }));
+  const { id } = fake.thread(dir, { status: { type: "idle" } }), session = { version: 1, agent: "codex", id: `codex:${id}` } as const;
+  fake.begin(id, "Set it up");
+  fake.ask(id, "item/tool/requestUserInput", { itemId: "call-1", questions: [{ id: "db", question: "Which database?", options: [{ label: "Postgres" }, { label: "SQLite" }] }] });
+  const read = await review({ ...session, action: "read" }, file, state);
+  assert.ok("report" in read && read.report.questionId, JSON.stringify(read));
+  assert.deepEqual([read.report.question, read.report.choices], ["Which database? Options: Postgres / SQLite.", ["Postgres", "SQLite"]]);
+  const answer = { ...session, action: "answer", questionId: read.report.questionId, message: "SQLite", key: "a1" } as const;
+  assert.deepEqual(await review(answer, file, state), { ok: true });
+  assert.deepEqual(await review(answer, file, state), { ok: true });
+  assert.equal(fake.answers.length, 1);
+  assert.match(JSON.stringify(fake.answers[0]), /SQLite/);
+  assert.equal(fake.count("turn/start") + fake.count("turn/steer"), 0);
+});

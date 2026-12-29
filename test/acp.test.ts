@@ -646,6 +646,11 @@ test("through 10 & 2's Copilot extension, an open session is sent to (steered wh
   assert.deepEqual({ type: got[0].type, text: got[0].text }, { type: "user", text: "Carry on" });
   entry({ status: "busy" });
   assert.equal((await adapter.list())[0]!.status, "running");
+  // An answer never goes as a message in its place, where the extension tells of no question.
+  const stale = { kind: "follow_up", itemId: id, message: "Alpha", questionId: "gone" } as const;
+  assert.match((await adapter.check(stale))!, /can't answer that question/);
+  assert.equal((await adapter.execute(stale, "none")).ok, false);
+  assert.equal(got.length, 1);
   // A question: read out, and the option the user named sent as the answer.
   entry({ status: "waiting", questions: [{ questionId: "q1", title: "Which one?", options: ["Alpha", "Beta"] }] });
   const [w] = await adapter.list();

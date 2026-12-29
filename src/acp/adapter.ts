@@ -506,7 +506,10 @@ export class AcpAdapter implements Adapter {
     const row = this.rows.get(action.itemId);
     if (!row) return "That session isn't visible to 10 & 2.";
     if (action.kind === "snooze" && !Number.isFinite(Date.parse(action.until))) return "That snooze time isn't valid.";
-    if (action.kind === "follow_up") return promptRefusal(action, row.item) ?? this.followUpRefusal(action.itemId, row) ?? this.waits.unproven(action, proof);
+    if (action.kind === "follow_up") return promptRefusal(action, row.item)
+      // An answer is never a message in its place: a question the extension hasn't told of can't be answered yet.
+      ?? (action.questionId !== undefined && !row.live?.questions.length ? `10 & 2 can't answer that question in ${name}. Answer it there.` : null)
+      ?? this.followUpRefusal(action.itemId, row) ?? this.waits.unproven(action, proof);
     if (action.kind === "stop") return this.stopRefusal(action.itemId, row) ?? this.waits.unproven(action, proof);
     return null;
   }

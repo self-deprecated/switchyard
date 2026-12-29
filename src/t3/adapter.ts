@@ -1582,8 +1582,8 @@ export class T3Adapter implements Adapter {
     const earlier = earlierThan(reply?.at, before);
     const gate = this.gates.get(id);
     if (gate) return gateReport(gate, { text, progress, reply, ...earlier });
-    // A one-shot read gives only these three: a long run's checks can take dozens of requests, all for nothing there.
-    if (purpose === "read") return { text, progress, question };
+    // A one-shot read gives only these: a long run's checks can take dozens of requests, all for nothing there.
+    if (purpose === "read") return { text, progress, question, ...(choices ? { choices } : {}) };
     // Stage 3.10: the checks of the run the reply ended, and of the run still going, so far, each from its start (`run`):
     // read only in part, its failures and never a pass (the review of 45ec9eccdf6f, F2).
     const own = this.opts.policy?.checks ?? {};
