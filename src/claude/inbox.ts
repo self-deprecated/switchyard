@@ -45,6 +45,10 @@ export function envelope(message: string, mode: "bypass" | "prompting", schedule
   return `<cross-session-message from-name="${source ?? SENDER}" from-mode="${mode}">\n${words}\n\n${whose}\n</cross-session-message>`;
 }
 
+/** Claude Code's own line in the transcript for a message from this sender that it holds for the user's OK (2.1.358). */
+export const heldRecord = (r: any, sender: string) => r?.type === "system" && typeof r.content === "string"
+  && r.content.startsWith("Held peer message") && r.content.includes(`peer claims name: ${sender})`);
+
 const pad = (n: number) => String(n).padStart(2, "0");
 /**
  * "(Your user set this up with 10 & 2 at 22:14, to be sent at 03:00, and confirmed it then.)", in the zone the user

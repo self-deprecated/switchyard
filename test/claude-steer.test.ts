@@ -550,3 +550,13 @@ test("a follow-up through the inbox is never a person's prompt (sendLeftOut, ask
   assert.equal(h.adapter.sendLeftOut(action, "steer"), false, "asked once");
   assert.equal(h.adapter.sendLeftOut(action, "never-sent"), false);
 });
+
+test("a message Claude Code says it holds is told as waiting for the user's OK, whatever the session's mode", async (t) => {
+  // A plan session that may bypass prompts holds it, and its transcript says only "plan" (2.1.358).
+  const h = harness(t, { acceptanceTimeoutMs: 20_000 }), f = h.completed(undefined, h.cwd, "plan"), sock = ipcPath(h.root, "inbox.sock");
+  await inbox(t, sock, () => f.append({ type: "system", subtype: "informational", level: "warning", content: "Held peer message — from an unidentified session [verified pid 1] (peer claims name: 10 & 2); preview: «Go» — not delivered to Claude (1 held)." }));
+  h.registry(f.id, "idle", { messagingSocketPath: sock });
+  await h.adapter.start();
+  const receipt = await h.adapter.execute({ kind: "follow_up", itemId: f.id, message: "Go" }, "held");
+  assert.equal(receipt.ok, false); if (!receipt.ok) { assert.equal(receipt.unknown, true); assert.match(receipt.error, /waiting for your OK/); }
+});

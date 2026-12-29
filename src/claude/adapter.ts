@@ -24,7 +24,7 @@ import { ANSWERED, choicesOf, goAhead, promptRefusal } from "../util.ts";
 export { goAhead };
 import type { Write } from "../typed.ts";
 import type { How } from "../local.ts";
-import { attestedMode, envelope, heldFor, peerToken, post } from "./inbox.ts";
+import { attestedMode, envelope, heldFor, heldRecord, peerToken, post, SENDER } from "./inbox.ts";
 import { ended, execFileCommand, spawnCommand, which } from "../command.ts";
 import { proof, randomHex, replaceFile } from "../util.ts";
 import { GATE_NOT_ALLOWED, GATE_NOT_SHOWN, GATE_ONE_AT_A_TIME, type GateClaim, gateOf, gateRefusal, gateReport, Gates, type HeldSummary, NOT_ANSWERING, stopGate } from "../gate.ts";
@@ -1174,6 +1174,8 @@ export class ClaudeAdapter implements Adapter {
       // A transcript that wasn't there before the message is new: all of it counts.
       if (!lines && (path = this.findTranscript(id))) lines = new TranscriptLines(path);
       for (const r of lines?.read() ?? []) {
+        // Whatever the mode says: a plan session that may bypass prompts holds it too, as does a `crossSessionInbound` of "hold".
+        if (heldRecord(r, how?.source ?? SENDER)) return this.store.finish(key, { ok: false, unknown: true, error: AWAITING_OK });
         const queued = r.type === "queue-operation" && r.operation === "enqueue" && r.content === content;
         if (queued || (r.type === "user" && r.uuid === uuid)) { this.schedule(); return this.store.finish(key, { ok: true }); }
       }
