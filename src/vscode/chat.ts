@@ -40,6 +40,8 @@ const byUser = (t: Turn) => t.message?.origin?.kind === "user" && typeof t.messa
 export function askedOf(turn: Turn | undefined): Asked | null {
   for (const p of turn?.responseParts ?? []) {
     if (p?.kind === "inputRequest" && p.response === undefined && typeof p.request?.id === "string") return inputAsked(p.request);
+    // An MCP server it called wants the user to sign in: the run waits on that, in VS Code.
+    if (p?.kind === "toolCall" && p.toolCall?.status === "auth-required") return { id: String(p.toolCall.toolCallId), kind: "approval", text: "It needs you to sign in to one of its tools.", choices: null, question: null };
     if (p?.kind === "toolCall" && (p.toolCall?.status === "pending-confirmation" || p.toolCall?.status === "pending-result-confirmation")) {
       // The tool's own words for it, never the command: that can hold a secret.
       const what = plain(p.toolCall.intention) || plain(p.toolCall.displayName);
@@ -48,16 +50,23 @@ export function askedOf(turn: Turn | undefined): Asked | null {
   }
   return null;
 }
+/**
+ * What an input request is for, as VS Code marks it (`ChatInputRequestPurpose`, undocumented; the same on 1.148, 1.151
+ * and 1.152). Only `askUser` is the agent's own question. The rest use the same form to get a go-ahead (a plan to start,
+ * a hand-off, whether to take a session over from another program, which would then both write to it), a password for a
+ * command, or an answer to a tool of someone else's: those are the user's to give in VS Code, as is one it doesn't name.
+ */
+const purposeOf = (r: any): unknown => r?._meta?.purpose;
 export function inputAsked(r: any): Asked {
   const questions: any[] = Array.isArray(r.questions) ? r.questions : [];
   const options = (q: any): string[] => Array.isArray(q?.options) ? q.options.map((o: any) => String(o?.label ?? "")).filter(Boolean) : [];
   const said = (q: any) => plain(q?.message) || plain(q?.title), message = plain(r.message);
-  const one = questions.length === 1 && ["text", "single-select"].includes(questions[0]?.kind) && !r.url ? questions[0] : null;
+  const purpose = purposeOf(r), one = purpose === "askUser" && questions.length === 1 && ["text", "single-select"].includes(questions[0]?.kind) && !r.url ? questions[0] : null;
   // One question's own words are often just its field's name beside the message that asks it.
   const text = questions.length <= 1
     ? `${message || said(questions[0]) || "It has a question for you."}${options(questions[0]).length ? ` Options: ${options(questions[0]).join(" / ")}.` : ""}`
     : [message, ...questions.map((q) => `${said(q)}${options(q).length ? ` Options: ${options(q).join(" / ")}.` : ""}`)].filter(Boolean).join(" ");
-  return { id: r.id, kind: "input", text, choices: one?.kind === "single-select" && options(one).length > 1 ? options(one) : null, question: one };
+  return { id: r.id, kind: purpose === "planReview" || purpose === "handoff" ? "approval" : "input", text, choices: one?.kind === "single-select" && options(one).length > 1 ? options(one) : null, question: one };
 }
 
 export function project(chat: ChatState): Projection {

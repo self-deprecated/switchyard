@@ -54,7 +54,7 @@ test("a permission is told by what the tool says it's for, never by the command"
 });
 
 const session = "ahp-session:/s1", chat = "ahp-chat:/c1";
-const question = { id: "q1", message: "Which one?", questions: [{ id: "pick", title: "Pick", message: "Pick", kind: "single-select", options: [{ id: "a", label: "Alpha" }, { id: "b", label: "Beta" }] }] };
+const question = { id: "q1", _meta: { purpose: "askUser" }, message: "Which one?", questions: [{ id: "pick", title: "Pick", message: "Pick", kind: "single-select", options: [{ id: "a", label: "Alpha" }, { id: "b", label: "Beta" }] }] };
 
 async function harness(t: TestContext, over: { policy?: Partial<Policy>; state?: any; config?: object; summary?: object } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "vscode-test-"))), cwd = join(root, "project"), dir = join(root, "entries");
@@ -166,6 +166,19 @@ test("its question takes one of the options or nothing; a permission is only eve
   assert.deepEqual(await h.adapter.execute(follow("yes"), "k2"), { ok: false, error: "It's waiting for your permission in VS Code. Answer it there." });
   assert.equal(h.sent.length, 1);
   assert.match(h.adapter.refusals().s1!.follow_up!, /your permission/);
+});
+
+test("only the agent's own question takes an answer: a plan, a take-over, a password or an unnamed one is VS Code's to ask", async (t) => {
+  const asks = (purpose: string | undefined, id = "pick") => askedOf({ id: "1", responseParts: [{ kind: "inputRequest", request: { ...question, _meta: { purpose }, questions: [{ ...question.questions[0], id }] } }] })!;
+  assert.ok(asks("askUser").question);
+  for (const p of ["planReview", "handoff"]) { assert.equal(asks(p).kind, "approval", p); assert.equal(asks(p).question, null, p); }
+  for (const p of ["elicitation", "shellAuthentication", "newer", undefined]) { assert.equal(asks(p).kind, "input", String(p)); assert.equal(asks(p).question, null, String(p)); assert.equal(asks(p).choices, null); }
+  assert.equal(askedOf({ id: "1", responseParts: [{ kind: "toolCall", toolCall: { status: "auth-required", toolCallId: "t" } }] })?.kind, "approval");
+  // VS Code's own words for a session another program has open (1.148 on): "Take Over" would have both write to it.
+  const inUse = { id: "q2", _meta: { purpose: "elicitation" }, questions: [{ id: "sessionInUse", kind: "single-select", title: "Session Open in Another Process", message: "This session is open in another Copilot CLI process.", options: [{ id: "takeOver", label: "Take Over" }, { id: "cancel", label: "Cancel" }] }] };
+  const h = await harness(t, { state: { turns: [], activeTurn: { id: "2", startedAt: at(1), message: user("Go"), responseParts: [{ kind: "inputRequest", request: inUse }] } } });
+  assert.deepEqual(await h.adapter.execute(follow("Take Over"), "k1"), { ok: false, error: "It's waiting for your answer in VS Code. Answer it there." });
+  assert.equal(h.sent.length, 0);
 });
 
 test("the policy's own limits: no steering, no answering, no more access than allowed", async (t) => {

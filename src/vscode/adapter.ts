@@ -392,6 +392,8 @@ export class VSCodeAdapter implements Adapter {
       const option = q.kind === "single-select" ? q.options.find((o: any) => o.label === words) : null;
       if (q.kind === "single-select" && !option && q.allowFreeformInput !== true) return { ok: false, error: `That isn't one of its options: ${(p.asked.choices ?? []).join(" / ")}.` };
       const value = q.kind === "text" ? { kind: "text", value: words } : { kind: "selected", value: option?.id ?? "", ...(option ? {} : { freeformValues: [words] }) };
+      // Not marked as a person's answer in VS Code's own window (`agentHost.inputResponseSource`): that would let Copilot
+      // take the words as leave for what it does next.
       return this.receipt(await link.host.dispatch(uri, { type: "chat/inputCompleted", requestId: p.asked.id, response: "accept", answers: { [q.id]: { state: "submitted", value } } }));
     }
     if (p.status === "running") return this.receipt(await link.host.dispatch(uri, { type: "chat/pendingMessageSet", kind: "steering", id: randomUUID(), message }));
