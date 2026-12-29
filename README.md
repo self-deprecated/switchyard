@@ -139,15 +139,15 @@ This lets Codex take messages and leaves Claude Code read-only:
 | See its question | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ◐ | ✗ | ✓ | ✗ |
 | Tell a question from a permission | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ◐ | ✗ | ✗ | ✗ |
 | Test, build and lint results | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✗ | ✗ |
-| When you last typed | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✗ | ✗ |
+| When you last typed | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ◐ | ✗ | ✗ |
 | **Sending** | | | | | | | | | | |
 | Message an open, idle session | ✓ | ✓ | ✓ | ✓ | ◐ | ◐ | ◐ | ◐ | ✗ | ✗ |
-| Message it while it's working | ◐ | ◐ | ✓ | ✓ | ◐ | ◐ | ◐ | ✗ | ✗ | ✗ |
+| Message it while it's working | ◐ | ◐ | ✓ | ✓ | ◐ | ◐ | ◐ | ◐ | ✗ | ✗ |
 | Continue a closed session | ◐ | ✓ | ✓ | ◐ | ✓ | ✓ | ◐ | ◐ | ✓ | ✓ |
 | Answer its question | ✓ | ◐ | ✓ | ✓ | ◐ | ◐ | ◐ | ✗ | ✗ | ✗ |
 | **Control** | | | | | | | | | | |
 | Stop a run | ✓ | ◐ | ◐ | ✓ | ◐ | ◐ | ◐ | ◐ | ◐ | ◐ |
-| Start new work | ✓ | ✓ | ✓ | ◐ | ✓ | ✓ | ✓ | ◐ | ✓ | ✓ |
+| Start new work | ✓ | ✓ | ✓ | ◐ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | Pick the model | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | Start in plan mode | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ |
 | Hold risky commands for your OK | ◐ | ✗ | ◐ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
@@ -177,17 +177,18 @@ The limits (◐):
   access than `maxRuntimeMode` are refused.
 - **Pi:** a session you opened needs the extension. A closed one is continued with nothing installed, unless a Pi without
   the extension is running, as that could have it open. Runs Switchyard started can be messaged and stopped either way.
-- **Cursor:** only the editor's chats take a message while open, through the hook, once they've finished. Only the CLI's
-  closed chats can be continued. That and new work need `auto-accept-edits` or higher. Only runs Switchyard started can be
-  stopped.
+- **Cursor:** an open chat, in the editor or a terminal, needs the hook, which also says when you last typed. A message to
+  one that's working goes in as its turn ends, or is refused if that takes over 30 seconds. Only terminal chats can be
+  continued once closed. Only runs Switchyard started can be stopped. Its newer Grok Build program isn't supported yet.
 - **Antigravity and Gemini CLI:** only runs Switchyard started can be stopped.
 
 ## What each agent needs
 
 - **Pi** runs its tools without asking, so Switchyard holds its own runs to `maxRuntimeMode`: by default Pi can only read,
   from `auto-accept-edits` it can also edit files in the project, and only `full-access` lets it run commands.
-- **Cursor** runs edits without asking when a message continues a closed CLI chat, so that needs `auto-accept-edits` or higher.
-- **Gemini CLI, Antigravity and Cursor's CLI** can't take a message while the session is open in a terminal. Close it first.
+- **Cursor** can't ask anyone when Switchyard runs it, so what needs your approval is refused. At `approval-required` that
+  takes version 2026.12.23 or newer.
+- **Gemini CLI and Antigravity** can't take a message while the session is open in a terminal. Close it first.
 - **T3 Code** has to be running to send. If it's closed the answer is `unavailable`, after about a second. One that's starting gets 40 seconds.
   Switchyard finds `t3` on the PATH or the desktop app's own. Set `T3_CLI` to the executable that matches the running server if it's another, and `T3_URL` to its local origin
   if needed.
@@ -221,8 +222,9 @@ await installOpenCodePlugin();
 installCursorHook(join(homedir(), ".cursor")); // chats in the Cursor editor
 ```
 
-Each has a matching `uninstall` function. The Cursor hook keeps a private log of editor chats
-under `~/.cursor/10and2`, and only sees chats from their first message after it's installed.
+Each has a matching `uninstall` function. The Cursor hook keeps a private log of
+your Cursor chats under `~/.cursor/10and2`, and only sees editor chats from their first message after it's installed.
+Restart terminals that were open. After updating Switchyard, install the extensions again.
 
 Files and some messages say "10and2" or "10 & 2" because Switchyard is the engine of
 [10 & 2](https://10and2.app), an app for talking to your coding agents while you drive. The two share these extensions, so

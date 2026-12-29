@@ -17,7 +17,7 @@ const EXTENSIONS: Record<string, Extension> = {
   copilot: { name: "Copilot CLI", status: () => copilotExtensionStatus(copilotDir()).state, install: () => installCopilotExtension(copilotDir()),
     uninstall: () => uninstallCopilotExtension(copilotDir()), after: "Copilot's extensions are on. Restart Copilot CLI, and say yes if it asks to launch this one." },
   cursor: { name: "Cursor", status: () => cursorHookStatus(cursorDir()), install: () => installCursorHook(cursorDir()),
-    uninstall: () => uninstallCursorHook(cursorDir()), after: "It sees the editor's chats from your next message in each." },
+    uninstall: () => uninstallCursorHook(cursorDir()), after: "It sees the editor's chats from your next message in each. Restart Cursor in terminals that are open." },
   opencode: { name: "OpenCode", status: async () => { const s = await openCodePluginStatus(); return !s.installed ? "missing" : s.current ? "installed" : "outdated"; },
     install: () => installOpenCodePlugin(), uninstall: () => uninstallOpenCodePlugin(), after: "Restart OpenCode. Only version 1 uses it: version 2 needs no extension." },
   pi: { name: "Pi", status: () => piExtensionStatus(piAgentDir()).state, install: () => installPiExtension(piAgentDir()),
