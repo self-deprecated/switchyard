@@ -10,7 +10,7 @@ import type { FSWatcher } from "node:fs";
 import { basename, join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
-import type { Action, Adapter, CodingModel, FirstAsk, PastReply, Place, Receipt, Report, WorkItem } from "../contract.ts";
+import type { Action, Adapter, Checks, CodingModel, FirstAsk, PastReply, Place, Receipt, Report, WorkItem } from "../contract.ts";
 import { allows, answers, ceilingFor, ceilingRefusal, registeredPlaces, steers, visible, withinCeiling, RUNTIME_MODES, type Policy, type ProjectCheck, type RuntimeMode } from "../policy.ts";
 import { talk, type Question } from "../pi/bridge.ts";
 import { answersFor } from "../claude/adapter.ts";
@@ -20,9 +20,11 @@ import { isOverlay, Store } from "../claude/store.ts";
 import { pidListing, pidState, procStart, runsAsked } from "../claude/registry.ts";
 import { Waits, type Lister, type Proof, type Rests } from "../listing.ts";
 import { ended } from "../command.ts";
-import { describe, promptRefusal } from "../util.ts";
+import { choicesOf, describe, promptRefusal } from "../util.ts";
 import { readAnew, type ProcessList } from "./processes.ts";
 import type { Projection } from "./session.ts";
+import type { OwnChecks } from "../checks.ts";
+import type { Write } from "../typed.ts";
 import { AcpClient } from "./rpc.ts";
 import type { Settings, Turn } from "./turn.ts";
 import { NOT_STARTED } from "./turn.ts";
@@ -42,6 +44,13 @@ export type Found = {
   started: boolean;
   /** The question it's waiting on the user for, in the agent itself. */
   question: string | null;
+  /** What `question` is, where the agent's file says: which one, and whether it's a permission or a plan to approve. */
+  waiting?: { id: string; kind: "input" | "approval"; ask: Question | null } | null;
+  /** The messages the user typed in the agent itself (`Source.marksTyped`), newest last. */
+  writes?: Write[];
+  /** What the run a message started ran of its checks (`Source.readsChecks`), and the run going or last. */
+  checksOf?(run: string | null): Checks | undefined;
+  latest?: { id: string; at: string | null } | null;
   userCount: number;
   says(words: string, after: number): boolean;
 };
@@ -100,16 +109,25 @@ export interface Source {
   /** The agent's environment for Driver's runs. */
   env(): NodeJS.ProcessEnv;
   /**
-   * Sessions open in an agent that runs 10 & 2's extension (Copilot's), by id: what it's doing, the questions it can
-   * take an answer to, and where it listens. Open sessions without it can't be reached.
+   * Of these, those open where 10 & 2 can reach them (Copilot's: its extension, or Copilot's own local server), by id:
+   * what it's doing, the questions it can take an answer to, and where it listens. No other open one can be reached.
    */
-  live?(): Map<string, Reach>;
+  live?(found: Found[]): Map<string, Reach>;
   /** What to say about an open session the agent's extension isn't reaching, when there's something to do about it. */
   reachHint?(): string | null;
+  /** It reads its sessions' test runs (`Found.checksOf`), with the policy's own `checks`, which the adapter gives it. */
+  readonly readsChecks?: boolean;
+  checks?: OwnChecks;
+  /** The agent marks what's typed in it (`Found.writes`), and never what 10 & 2 sends. */
+  readonly marksTyped?: boolean;
 }
 
-/** An open session 10 & 2's extension reaches; `pid`: the extension's, a process of its own beside the agent's. */
-export type Reach = { pid: number; status: "idle" | "busy" | "waiting"; questions: Question[]; socket: string };
+/**
+ * An open session 10 & 2 reaches; `pid`: what it reaches, the extension (a process of its own beside the agent's) or the
+ * agent. `status`: unset where only the session's file says. `talk`: how, where it isn't the extension's `socket`.
+ */
+export type Reach = { pid: number; status?: "idle" | "busy" | "waiting"; questions: Question[] } & ({ socket: string; talk?: undefined } | { talk: (request: { id: string; type: string; [k: string]: unknown }, timeoutMs: number) => ReturnType<typeof talk> });
+const tell = (live: Reach, request: { id: string; type: string; [k: string]: unknown }, timeoutMs: number) => live.talk ? live.talk(request, timeoutMs) : talk(live.socket, request, timeoutMs);
 
 export type Options = {
   policy: Policy; source: Source; db: string; stateDir: string; log: (m: string) => void; now?: () => number;
@@ -175,9 +193,16 @@ export class AcpAdapter implements Adapter {
   /** Driver's own records as the rows were last made from them (`Store.version`). */
   private records = "";
   private models: CodingModel[] = [];
+  readonly readsChecks: boolean;
+  /** Only where the agent marks them: without it, nothing in its sessions is taken for the user's typing. */
+  readonly personWrites?: (id: string) => Write[];
+  readonly sendLeftOut?: () => boolean;
 
   constructor(opts: Options) {
     this.opts = opts; this.source = opts.source; this.name = opts.source.agent; this.now = opts.now ?? Date.now;
+    this.readsChecks = !!opts.source.readsChecks;
+    if (this.readsChecks) opts.source.checks = opts.policy.checks;
+    if (opts.source.marksTyped) { this.personWrites = (id) => this.rows.get(id)?.found.writes ?? []; this.sendLeftOut = () => true; }
     this.store = new Store(opts.db);
     // What Driver started a session with (its runtime mode, so a follow-up runs the same way) and the title it gave it.
     // When Driver's last run of it ended, so what it wrote then isn't taken for a terminal's.
@@ -243,8 +268,10 @@ export class AcpAdapter implements Adapter {
    */
   private rests(action: Action): Rests {
     const pids = pidListing(), { listing } = this.source, needs: Lister[] = [];
-    if ((!listing && !pids) || (action.kind !== "follow_up" && action.kind !== "stop") || this.source.live?.().has(action.itemId)) return { needs, mark: "" };
-    const run = this.store.run(action.itemId), found = action.kind === "follow_up" ? this.source.find(action.itemId) : null;
+    if ((!listing && !pids) || (action.kind !== "follow_up" && action.kind !== "stop")) return { needs, mark: "" };
+    const read = action.kind === "follow_up" || this.source.live ? this.source.find(action.itemId) : null;
+    if (read && this.source.live?.([read]).has(action.itemId)) return { needs, mark: "" };
+    const run = this.store.run(action.itemId), found = action.kind === "follow_up" ? read : null;
     if (pids && run && runsAsked([run]).length) needs.push(pids);
     if (listing && found && this.source.asks!(found)) needs.push(listing);
     return { needs, mark: JSON.stringify([found && [found.mtimeMs, found.userCount], run?.pid ?? null]) };
@@ -358,7 +385,7 @@ export class AcpAdapter implements Adapter {
   private rowsOf(sessions: Found[], running: Map<string, number>, cutoff: number, seen: ReturnType<typeof seenFolders>, keep: boolean): Map<string, Row> {
     const policy = this.opts.policy, agent = this.source.agent, found = sessions.filter((f) => f.started && seen(rootOf(f)));
     const open = this.source.open(found, new Set(running.values()));
-    const lives = this.source.live?.() ?? new Map<string, Reach>();
+    const lives = this.source.live?.(found) ?? new Map<string, Reach>();
     const next = new Map<string, Row>();
     for (const f of found) {
       if (!policy[agent]) continue;
@@ -373,11 +400,12 @@ export class AcpAdapter implements Adapter {
         && !(was.item.snoozedUntil && Date.parse(was.item.snoozedUntil) <= this.now()) && Date.parse(was.item.updatedAt) >= cutoff) { next.set(f.id, was); continue; }
       const overlay = this.store.overlay(f.id);
       if (overlay.archived) continue;
-      const question = live?.questions[0] ? questionText(live.questions[0]) : f.question;
+      const question = live?.questions[0] ? questionText(live.questions[0]) : f.question ?? (live?.status === "waiting" ? `It's waiting for you in ${this.source.name}.` : null);
       const pending = isOpen && !!question;
+      const questionKind = live?.questions[0] ? "input" as const : f.question ? f.waiting?.kind : undefined;
       // The extension can ask the same words twice. Include its own ID when it has one.
-      const questionKey = live?.questions[0] ? JSON.stringify([f.id, live.questions[0].questionId, question]) : f.id + question;
-      const busy = running.has(f.id) || (live ? live.status === "busy" : isOpen && p.unanswered);
+      const questionKey = live?.questions[0] ? JSON.stringify([f.id, live.questions[0].questionId, question]) : f.waiting ? JSON.stringify([f.id, f.waiting.id, question]) : f.id + question;
+      const busy = running.has(f.id) || (live?.status ? live.status === "busy" : isOpen && p.unanswered);
       const updatedAt = [p.updatedAt, new Date(f.mtimeMs).toISOString()].filter((x): x is string => !!x).sort().at(-1)!;
       if (!isOpen && !running.has(f.id) && Date.parse(updatedAt) < cutoff) continue;
       const lastRunAt = p.lastRunAt;
@@ -388,7 +416,7 @@ export class AcpAdapter implements Adapter {
         status: pending ? "waiting" : busy ? "running" : p.status,
         updatedAt, settled: !!overlay.settledAt && !newer(overlay.settledAt), settledAt: overlay.settledAt,
         snoozedUntil: overlay.snoozedUntil && Date.parse(overlay.snoozedUntil) > this.now() && !pending && !newer(overlay.snoozedAt) ? overlay.snoozedUntil : null,
-        parentId: null, pendingQuestion: pending, questionId: pending ? hash(questionKey).slice(0, 16) : null,
+        parentId: null, pendingQuestion: pending, questionId: pending ? hash(questionKey).slice(0, 16) : null, ...(pending && questionKind ? { questionKind } : {}),
         lastRunAt, wroteAt: p.wroteAt, createdAt: f.createdAt,
       };
       next.set(f.id, { found: f, open: isOpen, unsure, live, item });
@@ -469,10 +497,15 @@ export class AcpAdapter implements Adapter {
       return { text: fresh.projection.replies[0]?.text ?? "", question: null };
     }
     await this.fresh();
-    const r = this.row(id), p = r.found.projection, last = p.replies[0] ?? null;
-    return { text: last?.text ?? "", progress: r.item.status === "running" ? p.progress : null, question: r.item.pendingQuestion ? (r.live?.questions[0] ? questionText(r.live.questions[0]) : r.found.question) : null,
+    const r = this.row(id), p = r.found.projection, last = p.replies[0] ?? null, { latest } = r.found;
+    const checks = r.found.checksOf?.(last?.runId ?? null), running = r.item.status === "running" && latest ? r.found.checksOf?.(latest.id) : undefined;
+    // Only a question 10 & 2 can answer has choices.
+    const live = r.item.pendingQuestion ? r.live?.questions ?? [] : [];
+    return { text: last?.text ?? "", progress: r.item.status === "running" ? p.progress : null, question: r.item.pendingQuestion ? this.asked(r) : null, choices: live.length ? choicesOf(live) : null,
+      ...(checks ? { checks } : {}), ...(running && latest ? { running, runningId: latest.id, ...(latest.at ? { runningSince: latest.at } : {}) } : {}),
       reply: last ? { runId: last.runId, messageId: last.messageId, at: last.at } : null, ...earlierThan(last?.at, p.replies) };
   }
+  private asked(r: Row): string { return r.live?.questions[0] ? questionText(r.live.questions[0]) : r.found.question ?? `It's waiting for you in ${this.source.name}.`; }
   async replies(id: string): Promise<PastReply[]> { await this.fresh(); return this.row(id).found.projection.replies.map((r) => ({ ...r })); }
   async firstAsk(id: string): Promise<FirstAsk | null> { await this.fresh(); const f = this.row(id).found.projection.first; return f ? firstAsk(f.text, f.at, true) : null; }
   async markRead(): Promise<"unsupported"> { return "unsupported"; }
@@ -524,8 +557,8 @@ export class AcpAdapter implements Adapter {
   private stopRefusal(id: string, row: Row): string | null {
     const name = this.source.name;
     if (row.live) {
-      if (row.live.status === "idle") return "That session isn't running right now.";
-      return null;
+      const going = row.live.status ? row.live.status !== "idle" : row.item.status === "running" || row.item.status === "waiting";
+      return going ? null : "That session isn't running right now.";
     }
     const run = this.store.run(id);
     if (run && run.pid !== null && pidState(run.pid, run.procStart) === "verified") return null;
@@ -535,9 +568,12 @@ export class AcpAdapter implements Adapter {
   }
   private followUpRefusal(id: string, row: Row, check?: ProjectCheck): string | null {
     const name = this.source.name, policy = this.opts.policy, agent = this.source.agent;
-    // Open where 10 & 2's extension reaches it: its question takes the answer; otherwise the words go in as typed.
+    // A permission or a plan: 10 & 2 never gives one, and words sent meanwhile could be taken for it.
+    if (row.item.questionKind === "approval") return `It's waiting for your approval in ${name}. Answer it there: 10 & 2 never approves anything.`;
+    // Open where 10 & 2 reaches it: its question takes the answer; otherwise the words go in as typed.
     if (row.live) {
       if (row.live.questions.length) return answers(policy, agent) ? null : `It's waiting for an answer in ${name}, and this computer doesn't let 10 & 2 answer.`;
+      if (row.item.pendingQuestion) return `It's waiting for your answer in ${name}. Answer it there: it isn't one that 10 & 2 can answer.`;
       return steers(policy, agent) ? null : `It's open in ${name}, and this computer doesn't let 10 & 2 send to open sessions.`;
     }
     const hint = this.source.reachHint?.();
@@ -589,6 +625,7 @@ export class AcpAdapter implements Adapter {
     if (!this.store.begin(key, digest, id)) return this.repeat(key, digest) ?? { ok: false, error: "10 & 2 is already running that session." };
     return this.tracked(this.launch(action, key, id));
   }
+  private tooOld() { return `That ${this.source.name} is too old for 10 & 2 to do that while it's open. Update it, then restart it there.`; }
   private unknown(): Receipt { return { ok: false, unknown: true, error: `I can't tell whether ${this.source.name} received that. 10 & 2 won't send it again.` }; }
   private repeat(key: string, digest: string): Receipt | null {
     const prior = this.store.operation(key);
@@ -606,13 +643,13 @@ export class AcpAdapter implements Adapter {
     const name = this.source.name;
     const live = this.rows.get(id)?.live;
     if (live) {
-      const r = await talk(live.socket, { id: randomUUID(), type: "abort" }, this.opts.acceptanceTimeoutMs ? Math.min(this.opts.acceptanceTimeoutMs, 10_000) : 10_000);
+      const r = await tell(live, { id: randomUUID(), type: "abort" }, this.opts.acceptanceTimeoutMs ? Math.min(this.opts.acceptanceTimeoutMs, 10_000) : 10_000);
       this.schedule();
       if (r === "unreachable") return this.store.finish(key, { ok: false, error: `10 & 2 couldn't reach that session in ${name}. Is it still open?` });
       if (r === "silent") return this.store.finish(key, { ok: false, unknown: true, error: `${name} didn't confirm stopping that session.` });
       if (r?.type === "ack") return this.store.finish(key, { ok: true });
       if (r?.error === "idle") return this.store.finish(key, { ok: false, error: "That session isn't running right now." });
-      return this.store.finish(key, { ok: false, error: `${name} couldn't stop that session. Stop it there.` });
+      return this.store.finish(key, { ok: false, error: r?.error === "unsupported" ? this.tooOld() : `${name} couldn't stop that session. Stop it there.` });
     }
     const run = this.store.run(id);
     if (run && run.pid !== null && pidState(run.pid, run.procStart) === "verified") {
@@ -626,7 +663,7 @@ export class AcpAdapter implements Adapter {
   }
 
   /**
-   * Words to a session open where 10 & 2's extension reaches it: the answer to its question (the option the user named,
+   * Words to a session open where 10 & 2 reaches it (`Reach`): the answer to its question (the option the user named,
    * else their words), or the words as if typed there (a busy one takes them into the turn running now). It counts as
    * sent when the extension says the agent took them.
    */
@@ -636,12 +673,12 @@ export class AcpAdapter implements Adapter {
     const request = q
       ? { id: randomUUID(), type: "answer", questionId: q.questionId, value: answersFor([{ question: q.title, options: q.options, multiSelect: false }], action.message)[q.title]! }
       : { id: randomUUID(), type: "user", text: action.message };
-    const r = await talk(live.socket, request, this.opts.acceptanceTimeoutMs ? Math.min(this.opts.acceptanceTimeoutMs, 10_000) : 10_000);
+    const r = await tell(live, request, this.opts.acceptanceTimeoutMs ? Math.min(this.opts.acceptanceTimeoutMs, 10_000) : 10_000);
     this.schedule();
     if (r === "unreachable") return this.store.finish(key, { ok: false, error: `10 & 2 couldn't reach that session in ${name}. Is it still open?` });
     if (r === "silent") return this.store.finish(key, { ok: false, unknown: true, error: `${name} didn't confirm that. 10 & 2 won't send it again.` });
     if (r?.type === "ack") return this.store.finish(key, { ok: true });
-    return this.store.finish(key, { ok: false, error: q && r?.error === "answered" ? `That question was already answered in ${name}.` : `${name} didn't take that.` });
+    return this.store.finish(key, { ok: false, error: r?.error === "unsupported" ? this.tooOld() : r?.error === "waiting" ? `It's waiting for you in ${name}, so nothing was sent.` : q && r?.error === "answered" ? `That question was already answered in ${name}.` : `${name} didn't take that.` });
   }
 
   /** What a turn runs with: a new session's profile; a follow-up, what Driver started it with, else what it has, lowered to the ceiling. */
