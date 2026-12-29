@@ -92,7 +92,7 @@ export function createAdapters(opts: AdapterOptions) {
     policy.copilot && acp(new CopilotSource({ vscode: !policy.vscode })),
     policy.antigravity && acp(new AntigravitySource({ processes })),
     policy.cursor && new CursorAdapter({ ...settings("cursor"), readModels }),
-    policy.vscode && new VSCodeAdapter({ ...settings("vscode"), client: opts.client }),
+    policy.vscode && new VSCodeAdapter({ ...settings("vscode"), client: opts.client, entryScript }),
   ].filter((a) => !!a);
   // Only T3 has backend command IDs. An uncertain native send must never be repeated.
   const adapter = new Local([
