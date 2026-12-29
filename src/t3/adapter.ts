@@ -745,7 +745,33 @@ export function answersFor(questions: Question[], message: string): Record<strin
   return answers;
 }
 
-export function toCommand(action: Action, commandId: string): Record<string, unknown> {
+/**
+ * Whether a message can join the thread's run without costing it anything, by what its provider says of itself (as T3's
+ * own unattended sends decide, `unattendedSteerAllowed`): it steers, and doesn't cancel running tools to do so (Copilot
+ * and Cursor do). Anything else, or anything unknown, queues:
+ * - a run with a question or a permission open: T3 may take words sent then as declining it;
+ * - one that's starting or compacting, unless a steer leaves the compaction alone (T3's `compactionBlocksSteering`);
+ * - one with a message queued already, which a steer would overtake (pingdotgg/t3code#65733);
+ * - Antigravity's: a steer it refuses fails the whole turn (pingdotgg/t3code#52877, open on 29 December 2026).
+ */
+export function takesSteer(p: any): boolean {
+  const runs = list<any>(p?.runs);
+  const run = runs.findLast((r) => ACTIVE.has(r?.status));
+  if (run?.status !== "running" || runs.some((r) => r?.status === "queued")) return false;
+  if (list<any>(p.runtimeRequests).some((r) => r?.status === "pending")) return false;
+  const thread = list<any>(p.providerThreads).find((t) => t?.id === run.providerThreadId);
+  const session = list<any>(p.providerSessions).find((s) => s?.id === thread?.providerSessionId);
+  const turns = session?.capabilities?.turns;
+  if (turns?.supportsActiveSteering !== true || turns.activeSteeringInterruptsTools === true || thread.driver === "antigravity") return false;
+  return turns.activeSteeringDuringCompaction === true
+    || !list<any>(p.turnItems).some((i) => i?.type === "compaction" && i.runId === run.id && i.status === "running");
+}
+
+/**
+ * `steer`: the run takes a message now (`takesSteer`). T3 then decides again under the thread's lock (`deliveryIntent`
+ * "auto"): it queues the message if the run has ended, been stopped or can't take it, and never restarts one that steers.
+ */
+export function toCommand(action: Action, commandId: string, steer = false): Record<string, unknown> {
   switch (action.kind) {
     case "settle":
       return { type: "thread.settle", commandId, threadId: action.itemId };
@@ -758,7 +784,7 @@ export function toCommand(action: Action, commandId: string): Record<string, unk
     case "unsettle":
       return { type: "thread.unsettle", commandId, threadId: action.itemId, reason: "user" };
     case "follow_up":
-      // Starts a run on an idle thread and queues behind a busy one; never steers or interrupts.
+      // Starts a run on an idle thread; joins a busy one's run or queues behind it, never interrupting it.
       return {
         type: "message.dispatch",
         commandId,
@@ -768,6 +794,7 @@ export function toCommand(action: Action, commandId: string): Record<string, unk
         attachments: [],
         createdBy: "user",
         creationSource: "mobile",
+        ...(steer ? { deliveryIntent: "auto" } : {}),
         dispatchMode: { type: "queue_after_active" },
       };
     case "start_work":
@@ -1582,14 +1609,18 @@ export class T3Adapter implements Adapter {
     const own = this.opts.policy?.checks ?? {};
     const { checks, unread } = reply?.runId ? await this.checksOf(id, p.turnItems ?? [], reply.runId) : { checks: undefined, unread: false };
     const going = (p.turnItems ?? []).filter((i: any) => i?.runId && unfinished.has(i.runId)).sort((a: any, b: any) => (a.ordinal ?? 0) - (b.ordinal ?? 0)).at(-1)?.runId;
+    // The user's latest words in that run, when they were steered into it: what it has run since, as Codex's report says it.
+    const steered = going ? (p.turnItems as any[]).filter((i) => i?.type === "user_message" && i.runId === going && i.inputIntent === "steer" && (i.createdBy ?? "user") === "user").at(-1) : undefined;
     let running: Checks | undefined;
     if (going) {
       const { items, whole, parse } = await this.run(id, p.turnItems ?? [], going);
       await this.verdictsFor(id, items, going, parse);
-      const soFar = this.tested.receipts(id, going, runSteps(items, going, parse(own), (i) => this.verdicts.get(i.id) ?? null));
+      const steps = (some: any[]) => runSteps(some, going, parse(own), (i) => this.verdicts.get(i.id) ?? null);
+      const before = steered ? steps(items.filter((i) => (i.ordinal ?? 0) < steered.ordinal)).length : 0;
+      const soFar = this.tested.receipts(id, going, steps(items), before);
       running = whole ? soFar : partOnly(soFar);
     }
-    const since = going ? (p.runs ?? []).find((r: any) => r.id === going)?.startedAt ?? null : null;
+    const since = steered?.startedAt ?? (going ? (p.runs ?? []).find((r: any) => r.id === going)?.startedAt : null) ?? null;
     return { text, progress, question, choices, reply, ...earlier, ...(checks ? { checks } : unread ? { checksUnread: true as const } : {}), ...(running ? { running, runningId: going, ...(since ? { runningSince: since } : {}) } : {}) };
   }
 
@@ -2005,7 +2036,7 @@ export class T3Adapter implements Adapter {
   }
   /**
    * What T3's own narrowing refuses a follow-up now: answering its question, or one sent to a thread that's running,
-   * which queues behind the run (T3's steering). A permission it's waiting on is refused when it's sent (`execute`).
+   * which joins the run or queues behind it (`steerable`). A permission it's waiting on is refused when it's sent (`execute`).
    */
   private followUpRefusal(id: string, policy: Policy): string | null {
     const t = this.threads.get(id);
@@ -2047,6 +2078,8 @@ export class T3Adapter implements Adapter {
       if (action.questionId !== undefined) return { ok: false, error: ANSWERED };
       return this.stopHeld(action.itemId, action.message, idempotencyKey);
     }
+    // Looked at first: nothing may come between the checks below and the send.
+    const steer = action.kind === "follow_up" && await this.steerable(action.itemId, action.message);
     // A follow-up queued behind a question would wait for an answer that never comes: it answers the question instead.
     // A retry reuses the key, and T3 never runs a command id twice, whichever command it was.
     const pending = action.kind === "follow_up" ? this.threads.get(action.itemId)?.pendingRuntimeRequest : null;
@@ -2055,7 +2088,14 @@ export class T3Adapter implements Adapter {
     if (action.kind === "follow_up" && pending?.kind === "user_input") return this.answer(action.itemId, pending.id, action.message, idempotencyKey);
     // Driver never gives a permission (release.md): a follow-up would only queue behind it, so the user hears where to answer.
     if (action.kind === "follow_up" && pending) return { ok: false, error: "It's waiting for your OK in T3 Code. 10 & 2 doesn't give that; answer it in T3 Code." };
-    return this.dispatch(toCommand(action, idempotencyKey));
+    return this.dispatch(toCommand(action, idempotencyKey, steer));
+  }
+
+  /** Whether a message to a thread at work joins its run. A command waits: T3 before 0.1.12 ran one in place of the turn's task. */
+  private async steerable(id: string, message: string): Promise<boolean> {
+    const t = this.threads.get(id);
+    if (t?.activityRunStatus !== "running" || t.pendingRuntimeRequest || message.trimStart().startsWith("/")) return false;
+    return takesSteer(await this.rpc().request<any>(M.getThreadProjection, { threadId: id }).catch(() => null));
   }
 
   /**

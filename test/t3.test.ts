@@ -9,7 +9,7 @@ import type { AddressInfo } from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import type { TestContext } from "node:test";
 import { WebSocketServer, type WebSocket } from "ws";
-import { answersFor, folderOf, HISTORY_PAGES, instanceOn, mapStatus, newThreadModel, offeredModels, outputVerdict, pastReplies, runItems, providerLabel, snoozedUntil, t3Home, t3Origin, t3Starting, T3Adapter, titleFrom, toCommand, toLaunch, toWorkItem, type ShellThread, type T3Config, type T3Provider, type T3Settings } from "../src/t3/adapter.ts";
+import { answersFor, folderOf, HISTORY_PAGES, instanceOn, mapStatus, newThreadModel, offeredModels, outputVerdict, pastReplies, runItems, providerLabel, snoozedUntil, t3Home, t3Origin, t3Starting, T3Adapter, takesSteer, titleFrom, toCommand, toLaunch, toWorkItem, type ShellThread, type T3Config, type T3Provider, type T3Settings } from "../src/t3/adapter.ts";
 import { CONNECTOR_SCOPES, installed, issueSession, revokeSession } from "../src/t3/auth.ts";
 import { resolveCommand } from "../src/command.ts";
 import { Local } from "../src/local.ts";
@@ -3061,4 +3061,89 @@ test("with no t3 on the PATH, the desktop app's own launcher in T3's folder is u
   mkdirSync(join(home, "empty"));
   writeFileSync(join(home, "empty", WINDOWS ? "t3.cmd" : "t3"), "", { mode: 0o755 });
   assert.deepEqual(installed(["t3"]), ["t3"], "the one on the PATH first");
+});
+
+/** A thread at work, as `getThreadProjection` gives it: `turns`, what its provider says it can do. */
+const atWork = (turns: object, over: { driver?: string; status?: string; more?: object[]; items?: object[] } = {}) => ({
+  messages: [], turnItems: over.items ?? [],
+  runs: [{ id: "r1", status: "completed" }, { id: "r2", status: over.status ?? "running", providerThreadId: "pt" }, ...(over.more ?? [])],
+  providerThreads: [{ id: "pt", driver: over.driver ?? "codex", providerSessionId: "ps" }],
+  providerSessions: [{ id: "ps", capabilities: { turns } }],
+});
+
+test("a message joins a run only where the provider steers without cancelling its tools; anything else queues", () => {
+  const steers = { supportsActiveSteering: true, supportsQueuedMessages: true };
+  const compacting = [{ type: "compaction", runId: "r2", status: "running" }];
+  assert.equal(takesSteer(atWork(steers)), true);
+  assert.equal(takesSteer(atWork({ ...steers, activeSteeringInterruptsTools: true }, { driver: "copilot" })), false, "it would cancel the tool at work");
+  assert.equal(takesSteer(atWork({ supportsActiveSteering: false, supportsSteeringByInterruptRestart: true })), false, "never by a restart");
+  assert.equal(takesSteer(atWork(steers, { driver: "antigravity" })), false, "a refused steer fails its whole turn");
+  for (const status of ["preparing", "starting", "waiting", "interrupted"]) assert.equal(takesSteer(atWork(steers, { status })), false, status);
+  assert.equal(takesSteer(atWork(steers, { more: [{ id: "r3", status: "queued" }] })), false, "it would overtake the one queued");
+  assert.equal(takesSteer(atWork(steers, { items: compacting })), false);
+  assert.equal(takesSteer({ ...atWork(steers), runtimeRequests: [{ status: "resolved" }, { status: "pending" }] }), false, "words sent then may decline it");
+  assert.equal(takesSteer(atWork({ ...steers, activeSteeringDuringCompaction: true }, { items: compacting })), true);
+  for (const unknown of [null, {}, { runs: [{ id: "r", status: "running" }] }, atWork(undefined as never)]) assert.equal(takesSteer(unknown), false);
+});
+
+test("a follow-up to a running thread is steered or queued, once; a command, an idle thread and a failed look queue", async (t) => {
+  const commands: any[] = [];
+  let looked = 0;
+  const t3 = await fakeT3({ onRequest: (f, ws) => {
+    if (f.tag === "orchestration.subscribeShell") shell(ws, f.id, ["codex", "copilot", "lost"].map((id) => thread(id, { status: "running", activityRunStatus: "running" })).concat(thread("idle")));
+    else if (f.tag === "orchestration.getThreadProjection") {
+      looked++;
+      if (f.payload.threadId === "lost") return fail(ws, f.id, "no");
+      exit(ws, f.id, atWork({ supportsActiveSteering: true, activeSteeringInterruptsTools: f.payload.threadId === "copilot" }));
+    } else if (f.tag === "orchestration.dispatchCommand") { commands.push(f.payload); exit(ws, f.id, {}); }
+  } });
+  const { home } = t3Folder(t);
+  const { adapter } = oneRequest(t3.base, home, 5000);
+  t.after(async () => { await adapter.close(); t3.close(); });
+  await adapter.start();
+  const send = async (itemId: string, message = "Use pnpm.") => { assert.deepEqual(await adapter.execute({ kind: "follow_up", itemId, message }, `k-${itemId}-${message}`), { ok: true }); return commands.at(-1); };
+  assert.equal((await send("codex")).deliveryIntent, "auto");
+  assert.deepEqual((await send("codex")).dispatchMode, { type: "queue_after_active" }, "what a T3 without the intent does with it");
+  for (const c of [await send("copilot"), await send("lost")]) assert.equal("deliveryIntent" in c, false);
+  const before = looked;
+  for (const c of [await send("codex", " /compact"), await send("idle")]) assert.equal("deliveryIntent" in c, false);
+  assert.equal(looked, before, "neither needs a look");
+  assert.equal(commands.length, 6);
+});
+
+test("a question that comes while the thread is looked at is never steered past", async (t) => {
+  const commands: any[] = [];
+  let asks: () => void = () => {};
+  const t3 = await fakeT3({ onRequest: (f, ws) => {
+    const busy = (over: Partial<ShellThread> = {}) => thread("t1", { status: "running", activityRunStatus: "running", ...over });
+    if (f.tag === "orchestration.subscribeShell") {
+      shell(ws, f.id, [busy()]);
+      asks = () => ws.send(JSON.stringify({ _tag: "Chunk", requestId: f.id, values: [{ kind: "thread.updated", thread: busy({ pendingRuntimeRequest: { id: "p", kind: "command_execution_approval" } }) }] }));
+    } else if (f.tag === "orchestration.getThreadProjection") { asks(); exit(ws, f.id, atWork({ supportsActiveSteering: true })); }
+    else if (f.tag === "orchestration.dispatchCommand") { commands.push(f.payload); exit(ws, f.id, {}); }
+  } });
+  const { adapter } = oneRequest(t3.base, t3Folder(t).home, 5000);
+  t.after(async () => { await adapter.close(); t3.close(); });
+  await adapter.start();
+  const r = await adapter.execute({ kind: "follow_up", itemId: "t1", message: "Go ahead." }, "k");
+  assert.match((r as { error: string }).error, /waiting for your OK/);
+  assert.deepEqual(commands, []);
+});
+
+test("a run's checks count from the user's words steered into it, and runningSince is when those came", async (t) => {
+  const item = (ordinal: number, over: object) => ({ id: `i${ordinal}`, runId: "r2", ordinal, status: "completed", ...over });
+  const words = (ordinal: number, createdBy: string, startedAt: string) => item(ordinal, { type: "user_message", inputIntent: "steer", createdBy, startedAt });
+  const projection = { runs: [{ id: "r1", status: "completed", ordinal: 1 }, { id: "r2", status: "running", ordinal: 2, startedAt: "2026-12-29T09:00:00Z" }], messages: [], turnItems: [
+    item(0, { type: "user_message", runId: "r1" }), // an earlier run's, so the whole of r2 is here
+    item(1, { type: "command_execution", input: "pnpm test", exitCode: 0 }), words(2, "user", "2026-12-29T09:05:00Z"),
+    item(3, { type: "command_execution", input: "pnpm lint", exitCode: 0 }), words(4, "agent", "2026-12-29T09:06:00Z")] };
+  const t3 = await fakeT3({ onRequest: (f, ws) => {
+    if (f.tag === "orchestration.subscribeShell") shell(ws, f.id, [thread("t1", { status: "running" })]);
+    else if (f.tag === "orchestration.getThreadProjection") exit(ws, f.id, projection);
+  } });
+  const { adapter } = oneRequest(t3.base, t3Folder(t).home, 5000);
+  t.after(async () => { await adapter.close(); t3.close(); });
+  await adapter.start();
+  const r = await adapter.report("t1");
+  assert.deepEqual([r.runningSince, r.runningId, Object.keys(r.running ?? {})], ["2026-12-29T09:05:00Z", "r2", ["lint"]], "another agent's words aren't the user's");
 });
