@@ -56,6 +56,7 @@ const MODELS_MS = 6 * 3600_000;
 /** `seen`: which read of the chat it was made from (`CursorChat.seen`). */
 type Row = { chat: CursorChat; seen: Stamp | null; /** What the hook had told of it. */ told: string | null; editor?: undefined; cwd: string; open: boolean; item: WorkItem } | { chat?: undefined; editor: EditorChat; cwd: string; open: boolean; item: WorkItem };
 const WORKING = "It's still working in Cursor, which takes a message only as its turn ends, so nothing was sent. Ask again then, or say it there.";
+const BEYOND = "That chat runs with more access in Cursor than this computer's `maxRuntimeMode` allows, so nothing was sent.";
 const NO_STEER = "It's open in Cursor, and this computer doesn't let 10 & 2 send to open chats.";
 const UNREACHED = "10 & 2 can't reach that chat in Cursor now. Say something in it there first.";
 /** The replies and asks a chat holds, whichever way it was read. */
@@ -438,9 +439,17 @@ export class CursorAdapter implements Adapter {
     const reached = () => this.editor.reachable(id) || !!this.editor.get(id)?.busy;
     if (row.editor) return !steers(this.opts.policy, "cursor") ? NO_STEER : reached() ? null : UNREACHED;
     if (this.store.run(id)) return "10 & 2 is already running that chat, or can't yet tell that its last run ended.";
-    if (row.open) return !steers(this.opts.policy, "cursor") ? NO_STEER : reached() ? null : OPEN;
+    if (row.open) return !steers(this.opts.policy, "cursor") ? NO_STEER : !reached() ? OPEN : this.beyond(id, row.cwd) ? BEYOND : null;
     if (!isThere(row.cwd, check)) return "That chat's folder isn't on this computer anymore.";
     return null;
+  }
+  /**
+   * Whether a chat open in a terminal is set to run commands without asking, which this computer's ceiling doesn't allow:
+   * words from here would run with that too. Cursor's default, which asks there before a command it wasn't told of, isn't.
+   */
+  private beyond(id: string, cwd: string): boolean {
+    const { runtimeMode } = chatSettings(join(this.chatsDir, bucketOf(cwd), id)), ceiling = ceilingFor(this.opts.policy, "cursor");
+    return (runtimeMode === "auto" || runtimeMode === "full-access") && lower(runtimeMode, ceiling) !== runtimeMode;
   }
   refusals(check?: ProjectCheck): Record<string, { follow_up?: string }> {
     if (!this.loaded || this.closed || !allows(this.opts.policy, "follow_up", "cursor")) return {};

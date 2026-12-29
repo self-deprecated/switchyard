@@ -1,5 +1,6 @@
 // The Cursor editor's chats: 10 & 2's real hook, installed and run as Cursor runs it by a stand-in for the editor, which
 // (as Cursor 3.27 does) sends a stop hook's follow-up as the next message unless something newer was typed.
+import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -345,4 +346,22 @@ test("in a terminal, the hook lets Cursor go on with its own next turn", { skip:
   const sending = h.adapter.execute({ kind: "follow_up", itemId: term.id, message: "Also this" }, "k1");
   await until("them to be left", () => existsSync(join(h.cursor, "10and2", "outbox", `${term.id}.json`)));
   await term.finish("Three."); assert.deepEqual(await sending, { ok: true }); assert.equal(term.got.at(-1)![1], "Also this");
+});
+
+test("a terminal chat that runs with more access than this computer allows takes no words", async (t) => {
+  const h = await harness(t), term = new Terminal(h), follow = { kind: "follow_up", itemId: term.id, message: "And the docs?" } as const;
+  await term.type("Fix the build");
+  const over = term.finish("Fixed it."); await waits(h);
+  const db = new DatabaseSync(join(term.dir(), "store.db"));
+  db.exec("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)");
+  const set = (m: object) => { db.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES('0', ?)").run(Buffer.from(JSON.stringify(m)).toString("hex")); };
+  for (const more of [{ isRunEverything: true }, { approvalMode: "unrestricted" }, { approvalMode: "auto-review" }]) {
+    set(more);
+    assert.match((await h.adapter.check(follow))!, /more access in Cursor/);
+    assert.equal((await h.adapter.execute(follow, JSON.stringify(more))).ok, false);
+  }
+  assert.equal(term.got.length, 1);
+  set({ approvalMode: "allowlist" }); db.close();
+  assert.deepEqual(await h.adapter.execute(follow, "k1"), { ok: true });
+  await over;
 });

@@ -39,7 +39,7 @@ export const MINIMUM: Record<Agent, Partial<Record<Feature, string>>> = {
   copilot: { read: "1.0.112", follow_up: "1.0.112", steer: "1.0.112", answer: "1.0.112", continue: "1.0.112", start: "1.0.112", start_worktree: "1.0.112" },
   // Cursor's CLI agent names its releases by date. Its chats' meta.json (with the folder) and transcripts are laid out
   // as read here from 2026.08.11 (read in each release's own code); the rest was measured on 2026.11.19 only.
-  cursor: { read: "2026.08.11", follow_up: "2026.11.19", continue: "2026.11.19", start: "2026.11.19", start_worktree: "2026.11.19" },
+  cursor: { read: "2026.08.11", follow_up: "2026.11.19", steer: "2026.12.23", continue: "2026.11.19", start: "2026.11.19", start_worktree: "2026.11.19" },
   // Antigravity CLI, measured on 1.6.3 only: its ACP mode, the summaries database and the plain transcripts.
   antigravity: { read: "1.6.3", follow_up: "1.6.3", continue: "1.6.3", start: "1.6.3", start_worktree: "1.6.3" },
   // Its agent host (Agent Host Protocol 1.2.0) and its published endpoint, measured on 1.148, 1.151.1 and 1.152 Insiders.
