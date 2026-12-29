@@ -2,7 +2,7 @@
 // named by their hash. `layout` 2 is the one the desktop app converts to.
 import { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const varint = (n) => { const o = []; while (n > 127) { o.push((n % 128) + 128); n = Math.floor(n / 128); } return Buffer.from([...o, n]); };
@@ -34,27 +34,30 @@ function encode(turns, { pending = [], closed = [], layout = 1 } = {}) {
   size.writeUInt32LE(header.length);
   return { blobs, rows: ids.slice(0, -1), root: put(Buffer.concat([size, header, ...rest])).toString("hex") };
 }
-const open = (path) => { rmSync(path, { force: true }); return new DatabaseSync(path); };
+/** Written in place, all at once, as the real ones do: Windows doesn't let a file be deleted while a reader has it open. */
+const write = (path, sql, fill) => {
+  const db = new DatabaseSync(path);
+  try { db.exec(`PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE; ${sql}`); fill(db); db.exec("COMMIT"); } finally { db.close(); }
+};
 
 /** A Grok Build session's folder in the store `root`. */
 export function grokSession(root, id, cwd, turns, o = {}) {
   const dir = join(root, "sessions", id), { blobs, rows, root: head } = encode(turns, o), at = turns.at(-1)?.ended ?? turns.at(-1)?.at ?? Date.now();
   mkdirSync(dir, { recursive: true });
-  const db = open(join(dir, "session.sqlite"));
-  db.exec("CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB); CREATE TABLE cursorDiskKV (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB); BEGIN");
-  const kv = db.prepare("INSERT INTO cursorDiskKV VALUES(?,?)");
-  for (const [k, b] of blobs) kv.run(`agentKv:blob:${k}`, b);
-  rows.forEach((b, i) => kv.run(`agentHost:turns:${String(i).padStart(12, "0")}`, b));
-  db.prepare("INSERT INTO ItemTable VALUES('agentHost:sessionManifest',?)").run(JSON.stringify({ sessionId: id, manifestVersion: o.manifest ?? o.layout ?? 1, latestRootBlobIdHex: head }));
-  db.exec("COMMIT"); db.close();
+  write(join(dir, "session.sqlite"), "DROP TABLE IF EXISTS ItemTable; DROP TABLE IF EXISTS cursorDiskKV; CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB); CREATE TABLE cursorDiskKV (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)", (db) => {
+    const kv = db.prepare("INSERT INTO cursorDiskKV VALUES(?,?)");
+    for (const [k, b] of blobs) kv.run(`agentKv:blob:${k}`, b);
+    rows.forEach((b, i) => kv.run(`agentHost:turns:${String(i).padStart(12, "0")}`, b));
+    db.prepare("INSERT INTO ItemTable VALUES('agentHost:sessionManifest',?)").run(JSON.stringify({ sessionId: id, manifestVersion: o.manifest ?? o.layout ?? 1, latestRootBlobIdHex: head }));
+  });
   writeFileSync(join(dir, "meta.json"), JSON.stringify({ schemaVersion: 1, sessionId: id, createdAtMs: turns[0]?.at ?? at, updatedAtMs: at, isArchived: o.archived === true, workspacePaths: [cwd], latestRootBlobIdHex: head, ...(o.title ? { title: o.title } : {}) }));
   return dir;
 }
 /** The database of a chat of Cursor's CLI, in the chat's folder. */
 export function cursorStore(dir, turns, o = {}) {
-  const { blobs, root } = encode(turns, o), db = open(join(dir, "store.db"));
-  db.exec("CREATE TABLE blobs (id TEXT PRIMARY KEY, data BLOB); CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)");
-  for (const [k, b] of blobs) db.prepare("INSERT INTO blobs VALUES(?,?)").run(k, b);
-  db.prepare("INSERT INTO meta VALUES('0',?)").run(Buffer.from(JSON.stringify({ latestRootBlobId: root })).toString("hex"));
-  db.close();
+  const { blobs, root } = encode(turns, o);
+  write(join(dir, "store.db"), "DROP TABLE IF EXISTS blobs; DROP TABLE IF EXISTS meta; CREATE TABLE blobs (id TEXT PRIMARY KEY, data BLOB); CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)", (db) => {
+    for (const [k, b] of blobs) db.prepare("INSERT INTO blobs VALUES(?,?)").run(k, b);
+    db.prepare("INSERT INTO meta VALUES('0',?)").run(Buffer.from(JSON.stringify({ latestRootBlobId: root })).toString("hex"));
+  });
 }
