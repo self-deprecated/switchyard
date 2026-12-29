@@ -355,7 +355,7 @@ export class VSCodeAdapter implements Adapter {
   async report(id: string, purpose?: "setup" | "read"): Promise<Report> {
     if (this.isClosed(id)) {
       const r = await this.closedOnes.report(id, purpose === "setup" ? purpose : undefined), own = this.opts.policy.checks;
-      const checks = r.reply?.runId ? this.source.checks(id, r.reply.runId, own) : undefined, running = this.store.run(id) ? this.source.checks(id, null, own) : undefined;
+      const checks = r.reply?.runId ? this.source.ranIn(id, r.reply.runId, own) : undefined, running = this.store.run(id) ? this.source.ranIn(id, null, own) : undefined;
       return { ...r, ...(checks ? { checks } : {}), ...(running ? { running } : {}) };
     }
     const { projection: p, state } = (await this.fresh(id)).chat, last = p.replies[0] ?? null;

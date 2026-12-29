@@ -142,7 +142,8 @@ export class ClosedSource implements Source {
     const same = (p: string) => p.replace(/^[A-Z]:/, (d) => d.toLowerCase()), inTree = k.project !== null && same(f.cwd).startsWith(same(`${k.project}.worktrees${sep}`));
     // As VS Code itself has them once it reads the transcript: a turn is named by the message that started it.
     const replies = f.projection.replies.map((r) => ({ ...r, messageId: r.runId ? `${r.runId}:reply` : r.messageId }));
-    return { ...f, id: k.id, loadAs: k.sdk, ...(inTree ? { root: k.project! } : {}), title: k.title, createdAt: k.createdAt ?? f.createdAt, projection: { ...f.projection, replies } };
+    // Its checks are told by `ranIn`, by the run ids VS Code has for them.
+    return { ...f, checksOf: undefined, latest: null, id: k.id, loadAs: k.sdk, ...(inTree ? { root: k.project! } : {}), title: k.title, createdAt: k.createdAt ?? f.createdAt, projection: { ...f.projection, replies } };
   }
   sessions(sinceMs: number, also: Set<string>, { only }: Which = {}): Found[] {
     const live = this.elsewhere();
@@ -179,7 +180,7 @@ export class ClosedSource implements Source {
   }
   writes(id: string): Write[] { return this.turnsOf(id)?.writes ?? []; }
   /** A turn's checks; with none named, the newest's. */
-  checks(id: string, runId: string | null, own?: OwnChecks): Checks | undefined {
+  ranIn(id: string, runId: string | null, own?: OwnChecks): Checks | undefined {
     const turns = this.turnsOf(id)?.turns ?? [], run = runId ?? turns.at(-1)?.id;
     return run ? checksOf(turns, run, own) : undefined;
   }
