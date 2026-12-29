@@ -134,7 +134,7 @@ type Said = ReplyRef & { text?: string; prompt?: string | null; from: Ref; asked
  * A check with the words of its command that only tell two runs apart (its scope, checks.ts) as digests: what ran it, when
  * that's more than its label, and what else it was given. They're only ever compared, and can be anything a command says.
  */
-const wordless = (ran: Ran): Ran => ({ ...ran, found: ran.found.map((f) => {
+export const wordless = (ran: Ran): Ran => ({ ...ran, found: ran.found.map((f) => {
   if (!f.scope) return f;
   const [suite, dir, args] = f.scope.split("\t");
   // A "?" stays, as it tells a place that can't be read (`fold`).
