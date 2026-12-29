@@ -3,6 +3,7 @@
 import { isAbsolute } from "node:path";
 import { runAcpTurn } from "./acp/turn.ts";
 import { runCodexTurn } from "./codex/turn.ts";
+import { runGrokTurn } from "./cursor/turn.ts";
 import { runPiTurn } from "./pi/turn.ts";
 import { extensionCommand } from "./extensions.ts";
 import { request, RequestError } from "./request.ts";
@@ -35,6 +36,7 @@ async function main() {
   if (process.argv[2] === "pi-turn") return runPiTurn();
   if (process.argv[2] === "acp-turn") return runAcpTurn();
   if (process.argv[2] === "codex-turn") return runCodexTurn();
+  if (process.argv[2] === "grok-turn") return runGrokTurn();
   const code = await extensionCommand(process.argv.slice(2), console.log, console.error);
   if (code !== null) return code;
   const [policyFile, state] = process.argv.slice(2);
