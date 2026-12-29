@@ -3,7 +3,9 @@
 // and the entries form a tree. The active branch is the parent chain up from the file's last entry, which is where Pi
 // puts its leaf when it opens the session. Messages: `{type:"message",message:{role,content,stopReason?}}`.
 import { openSync, closeSync, readSync, fstatSync, type BigIntStats } from "node:fs";
-import type { ItemStatus, PastReply } from "../contract.ts";
+import type { Checks, ItemStatus, PastReply } from "../contract.ts";
+import { checksIn, fold, receipts, stepsOf, type OwnChecks, type Places, type Ran, type Step } from "../checks.ts";
+import { wordless } from "../claude/transcript.ts";
 import { EARLIER_MAX, limited } from "../work.ts";
 import { Tail } from "../util.ts";
 import { digest, joins, recordAt, seenOf, type Reader, type Ref, type Seen, type State } from "../cache.ts";
@@ -34,9 +36,9 @@ const PROMPT_CHARS = 20_000, NOTE_CHARS = 4000;
 
 /**
  * Every entry keeps only its parent, so the branch can be walked; messages keep what the briefing and reports read.
- * `u`: a user message (its words). `a`: an assistant message (how it stopped, its text). `t`: a tool result.
+ * `u`: a user message (its words). `a`: an assistant message (how it stopped, its text). `t`: a tool result (the checks and edits it ends).
  */
-type Node = { id: string; p: string | null; at: string | null } & ({ k: "u"; text: string } | { k: "a"; stop: string | null; text: string; from: Where } | { k: "t" } | { k: "o" });
+type Node = { id: string; p: string | null; at: string | null } & ({ k: "u"; text: string } | { k: "a"; stop: string | null; text: string; from: Where } | { k: "t"; steps: Step[] } | { k: "o" });
 /** Which bytes of the file an entry is. */
 type Where = [at: number, length: number];
 /** The words 10 & 2 keeps of an entry, from the entry itself: read once as it's met, and again when they're restored. */
@@ -48,13 +50,15 @@ const saidIn = (e: any): { stop: string | null; text: string } => {
 };
 
 /** What the entries of a branch come to so far, one after another (`step`): all that the ones after them go by. */
-type Reply = { runId: string | null; id: string; at: string; text: string; prompt: string | null; from: Where };
-type Fold = Omit<Projection, "progress" | "replies" | "times"> & {
+type Reply = { runId: string | null; id: string; at: string; text: string; prompt: string | null; from: Where; checks?: Checks };
+type Fold = Omit<Projection, "progress" | "replies" | "times" | "checks" | "soFar" | "askedId"> & {
   progress: { text: string; from: Where } | null; prompt: { id: string; text: string } | null; replies: Map<string, Reply>;
   /** When the replies that `restore` left in the file finished, by their key in `replies`. */
   older: Map<string, string>;
+  /** What the current run ran of its checks and edited, in order, and where the session's test runs stood before it (checks.ts `fold`). */
+  steps: Step[]; tested: Places;
 };
-const START: Fold = { status: "idle", unanswered: false, updatedAt: null, lastRunAt: null, wroteAt: null, progress: null, prompt: null, writes: [], replies: new Map(), older: new Map() };
+const START: Fold = { status: "idle", unanswered: false, updatedAt: null, lastRunAt: null, wroteAt: null, progress: null, prompt: null, writes: [], replies: new Map(), older: new Map(), steps: [], tested: {} };
 /** The newest reply; of two at the same time, the one whose run came first. */
 const newestOf = (f: Fold): Reply | undefined => [...f.replies.values()].reduce<Reply | undefined>((a, b) => a && a.at.localeCompare(b.at) >= 0 ? a : b, undefined);
 /** Every reply's key and time, newest first. */
@@ -71,6 +75,10 @@ export type Projection = {
   replies: PastReply[];
   /** When the latest reply and those before it finished, newest first: known after a restart too, unlike the older `replies`. */
   times: { at: string }[];
+  /** The checks of the run the latest reply ended, and of the run still going so far. */
+  checks: Checks | undefined; soFar: Checks | undefined;
+  /** The user's latest message, which names the run it began (`PastReply.runId`). */
+  askedId: string | null;
   /**
    * What a person typed (`WorkItem.typed`, typed.ts): the user's messages on the active branch after its first, which Pi
    * doesn't say a person typed (a session a script started looks the same), so it's never counted. Not known to be at
@@ -119,7 +127,10 @@ export class PiSession implements Reader {
   private known: Set<string> | null = null;
   /** Something came after `base` that it doesn't say enough for: all of it is read again before it's looked at. */
   private lost = false;
-  constructor(path: string) { this.path = path; }
+  /** Checks and edits still waiting for their results, by the call's id: what they are, never what was typed. */
+  private calls = new Map<string, Ran | "edit">();
+  private readonly own: OwnChecks;
+  constructor(path: string, own: OwnChecks = {}) { this.path = path; this.own = own; }
 
   /** Reads what's new since the last read; with `limit`, stops once that many bytes of the file have been read. */
   read(limit = Infinity): void {
@@ -129,7 +140,7 @@ export class PiSession implements Reader {
       // File ids as bigints: a Windows one (NTFS's, a sequence number in its high bits) is too big for a number.
       const st = fstatSync(fd, { bigint: true }), size = Number(st.size);
       let last = 0;
-      if ((this.inode !== null && this.inode !== st.ino) || size < this.offset || !joins(fd, st, this.offset, this.seen)) Object.assign(this, new PiSession(this.path));
+      if ((this.inode !== null && this.inode !== st.ino) || size < this.offset || !joins(fd, st, this.offset, this.seen)) Object.assign(this, new PiSession(this.path, this.own));
       this.inode = st.ino; this.file = st;
       this.mtime = st.mtime.toISOString();
       const buffer = Buffer.alloc(this.offset < size ? 64 * 1024 : 0);
@@ -183,7 +194,11 @@ export class PiSession implements Reader {
         if (this.first === null && text.trim()) this.first = { text: firstIn(e), at: at ?? this.createdAt, from: this.here };
       } else if (m.role === "assistant") {
         node = { id, p: parent, at, k: "a", ...saidIn(e), from: this.here };
-      } else if (m.role === "toolResult") node = { id, p: parent, at, k: "t" };
+        for (const b of Array.isArray(m.content) ? m.content : []) if (b?.type === "toolCall" && typeof b.id === "string") {
+          const ran = b.name === "edit" || b.name === "write" ? "edit" : b.name === "bash" && typeof b.arguments?.command === "string" ? checksIn(b.arguments.command, this.own) : null;
+          if (ran) this.calls.set(b.id, ran === "edit" ? ran : wordless(ran));
+        }
+      } else if (m.role === "toolResult") node = { id, p: parent, at, k: "t", steps: this.ended(m) };
     }
     if (this.base) {
       // Only an entry that goes on from the last can be added to what was made of them: not one on another branch, nor one
@@ -194,6 +209,19 @@ export class PiSession implements Reader {
     }
     this.nodes.set(id, node);
     this.last = id;
+  }
+
+  /**
+   * What a tool's result ends. Pi's bash gives an exit of 0 no error, and any other one as an error whose last line says it
+   * (measured on 1.11.0); one with another end (stopped, timed out, refused by an extension) says nothing of its checks.
+   */
+  private ended(m: any): Step[] {
+    const call = this.calls.get(m.toolCallId);
+    if (!call) return [];
+    this.calls.delete(m.toolCallId);
+    if (call === "edit") return m.isError === true ? [] : ["edit"];
+    const text = textOf(m.content), exit = /(?:^|\n\n)Command exited with code [1-9]\d*$/;
+    return stepsOf(call, m.isError === false ? true : m.isError === true && exit.test(text) ? false : null, m.isError === true ? text.replace(exit, "") : text, this.cwd);
   }
 
   /** The active branch, oldest first: the parent chain up from the last entry. */
@@ -210,7 +238,7 @@ export class PiSession implements Reader {
 
   /** What the active branch comes to, from `base` on when there is one. */
   private fold(): Fold {
-    const from = this.base?.fold ?? START, f: Fold = { ...from, writes: [...from.writes], replies: new Map(from.replies), older: new Map(from.older) };
+    const from = this.base?.fold ?? START, f: Fold = { ...from, writes: [...from.writes], replies: new Map(from.replies), older: new Map(from.older), steps: [...from.steps] };
     for (const node of this.base ? this.nodes.values() : this.branch()) this.step(f, node);
     f.writes = newest(f.writes);
     return f;
@@ -222,7 +250,8 @@ export class PiSession implements Reader {
       if (f.prompt && node.at) f.writes.push({ at: node.at, digest: digestOf(node.text), desk: false });
       f.prompt = { id: node.id, text: node.text }; f.wroteAt = node.at;
       f.status = "idle"; f.unanswered = true; f.progress = null;
-    } else if (node.k === "t") f.unanswered = true;
+      if (f.steps.length) { f.tested = fold(f.steps, f.tested).after; f.steps = []; }
+    } else if (node.k === "t") { f.unanswered = true; f.steps.push(...node.steps); }
     else {
       f.unanswered = false;
       if (node.text.trim()) f.progress = { text: node.text.slice(0, NOTE_CHARS), from: node.from };
@@ -234,7 +263,7 @@ export class PiSession implements Reader {
           // A clock that went back: which reply is the newest now can be one `base` doesn't have.
           if (before && before.at.localeCompare(node.at) >= 0) this.lost = true;
           f.older.delete(runId ?? node.id);
-          f.replies.set(runId ?? node.id, { runId, id: node.id, at: node.at, text: node.text, prompt: f.prompt?.text ?? null, from: node.from });
+          f.replies.set(runId ?? node.id, { runId, id: node.id, at: node.at, text: node.text, prompt: f.prompt?.text ?? null, from: node.from, checks: receipts(f.steps, f.tested) });
         }
       } else f.status = "idle";
     }
@@ -248,8 +277,8 @@ export class PiSession implements Reader {
     let f = this.fold();
     if (this.lost) { this.whole(); f = this.fold(); }
     this.folded = f;
-    const { prompt: _prompt, progress, replies, older: _older, ...rest } = f;
-    return this.cached = { ...rest, times: timesOf(f).slice(0, EARLIER_MAX + 1).map(([, at]) => ({ at })), progress: progress?.text ?? null, replies: [...replies.values()].sort((a, b) => b.at.localeCompare(a.at)).map(({ runId, id, at, text, prompt }) => ({ runId, messageId: id, at, text, prompt })) };
+    const { prompt, progress, replies, older: _older, steps, tested, ...rest } = f;
+    return this.cached = { ...rest, checks: newestOf(f)?.checks, soFar: receipts(steps, tested), askedId: prompt?.id ?? null, times: timesOf(f).slice(0, EARLIER_MAX + 1).map(([, at]) => ({ at })), progress: progress?.text ?? null, replies: [...replies.values()].sort((a, b) => b.at.localeCompare(a.at)).map(({ runId, id, at, text, prompt }) => ({ runId, messageId: id, at, text, prompt })) };
   }
 
   /** Whether the file was longer than what's been read of it when last looked at (true when it never was). */
@@ -257,7 +286,7 @@ export class PiSession implements Reader {
   /** Reads a restored one from its start, for all that `save` leaves out. One that's gone stays as it was. */
   whole(): void {
     if (!this.base && !this.stub) return;
-    const whole = new PiSession(this.path);
+    const whole = new PiSession(this.path, this.own);
     whole.read();
     if (whole.offset) Object.assign(this, whole);
   }
@@ -282,28 +311,28 @@ export class PiSession implements Reader {
     };
     const { first } = this;
     try {
-      return { ...header, last: this.last, ids: ids.join("\n"), run, prompt: prompt?.id ?? null, name: this.name !== null && this.named ? ref(this.named, nameIn, this.name) : null,
+      return { ...header, last: this.last, ids: ids.join("\n"), run, calls: [...this.calls], prompt: prompt?.id ?? null, name: this.name !== null && this.named ? ref(this.named, nameIn, this.name) : null,
         first: first && { at: first.at, from: ref(first.from, firstIn, first.text) }, progress: progress && ref(progress.from, (e) => saidIn(e).text.slice(0, NOTE_CHARS), progress.text),
         older: timesOf(this.folded).filter(([key]) => key !== (reply?.runId ?? reply?.id)).slice(0, EARLIER_MAX),
-        reply: reply && { runId: reply.runId, id: reply.id, at: reply.at, from: ref(reply.from, (e) => saidIn(e).text, reply.text) } };
+        reply: reply && { runId: reply.runId, id: reply.id, at: reply.at, checks: reply.checks, from: ref(reply.from, (e) => saidIn(e).text, reply.text) } };
     } catch { return null; } finally { closeSync(fd); }
   }
   /**
    * What `save` gave, with its words read from `fd`, the same file: throws when an entry isn't as it was. `header`: only
    * that is wanted of it.
    */
-  static restore(path: string, state: any, fd: number, header = false): PiSession {
-    const t = new PiSession(path), { id, cwd, createdAt, version, invalid, lines, dropping, offset } = state, st = fstatSync(fd, { bigint: true });
+  static restore(path: string, state: any, fd: number, header = false, own: OwnChecks = {}): PiSession {
+    const t = new PiSession(path, own), { id, cwd, createdAt, version, invalid, lines, dropping, offset } = state, st = fstatSync(fd, { bigint: true });
     Object.assign(t, { id, cwd, createdAt, version, invalid, lines, dropping, offset, stub: state.stub || header, inode: st.ino, mtime: st.mtime.toISOString() });
     if (t.stub) return t;
     const words = <T,>(ref: Ref | null, of: (e: any) => T): { words: T; from: Where } | null => ref && { words: of(recordAt(fd, ref)), from: [ref[0], ref[1]] };
     const name = words(state.name, nameIn), first = words(state.first?.from ?? null, firstIn), progress = words(state.progress, (e) => saidIn(e).text.slice(0, NOTE_CHARS)), said = words(state.reply?.from ?? null, (e) => saidIn(e).text);
     if (name) { t.name = name.words; t.named = name.from; }
     if (first) t.first = { text: first.words, at: state.first.at, from: first.from };
-    const { runId, id: messageId, at } = state.reply ?? {};
-    t.last = state.last;
+    const { runId, id: messageId, at, checks } = state.reply ?? {};
+    t.last = state.last; t.calls = new Map(state.calls);
     t.base = { ids: state.ids, fold: { ...state.run, prompt: state.prompt === null ? null : { id: state.prompt, text: "" }, progress: progress && { text: progress.words, from: progress.from },
-      replies: new Map(said ? [[runId ?? messageId, { runId, id: messageId, at, text: said.words, prompt: null, from: said.from }]] : []), older: new Map(state.older) } };
+      replies: new Map(said ? [[runId ?? messageId, { runId, id: messageId, at, text: said.words, prompt: null, from: said.from, checks }]] : []), older: new Map(state.older) } };
     return t;
   }
 }
