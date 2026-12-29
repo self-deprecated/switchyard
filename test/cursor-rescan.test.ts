@@ -34,7 +34,7 @@ async function six(t: TestContext) {
   const create = (at = cwd): Chat => { const id = randomUUID(), dir = join(home, "chats", bucketOf(at), id); mkdirSync(dir, { recursive: true }); const c = { id, dir, path: transcriptPaths(home, at, id)[0]!, cwd: at }; say(c, "Synthetic request.", "Synthetic answer."); return c; };
   const s = Array.from({ length: 6 }, () => create()) as [Chat, Chat, Chat, Chat, Chat, Chat], rest = () => settle(home, true); rest();
   const policy = { brain: "wss://brain.invalid/connector", projects: [cwd], actions: ["follow_up", "settle", "snooze", "archive", "start_work"], maxRuntimeMode: "full-access", cursor: true, steer: true, answer: true, limits: {} } as unknown as Policy;
-  const make = () => new CursorAdapter({ policy, db: join(root, "c.db"), stateDir: join(root, "state"), log: () => {}, configDir: home, dataDir: home, cursorCommand: nodeCommand("none"), readCacheMs: 0, readModels: false, now: () => clock.now, openChats: (dir) => openChats(dir, () => cursor.running) });
+  const make = () => new CursorAdapter({ policy, db: join(root, "c.db"), stateDir: join(root, "state"), log: () => {}, configDir: home, dataDir: home, grokHome: join(root, "grok"), cursorCommand: nodeCommand("none"), readCacheMs: 0, readModels: false, now: () => clock.now, openChats: (dir) => openChats(dir, () => cursor.running) });
   const adapter = make(), beside = make() as any;
   t.after(async () => { await adapter.close(); await beside.close(); removeDir(root); });
   await adapter.start();

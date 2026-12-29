@@ -164,7 +164,12 @@ test("a host that stays asks as before: Claude Code's version, flags and models,
         assert.equal(h.starts.length, 3);
         assert.ok(h.starts.some((s) => s[1] === "--version") && h.starts.some((s) => s[1] === "--help") && h.starts.some(isModels));
         assert.equal(adapter.places()[0]!.models!.length, 4);
-      } else assert.deepEqual(h.starts, [agent === "gemini" ? ["gemini", "--acp"] : ["cursor-agent", "models"]]);
+      } else if (agent === "gemini") assert.deepEqual(h.starts, [["gemini", "--acp"]]);
+      else {
+        // Whose list it is depends on whether it's still Cursor's own program.
+        for (const end = Date.now() + 10_000; h.starts.length < 2 && Date.now() < end;) await new Promise((r) => setTimeout(r, 20));
+        assert.deepEqual(h.starts, [["cursor-agent", "--version"], ["cursor-agent", "models"]]);
+      }
     } finally { await adapter.close(); await ledger.close(); }
   }
 });

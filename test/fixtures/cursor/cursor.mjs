@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // A stand-in for Cursor's CLI agent, writing a chat's files as the real one does (src/cursor/paths.ts), so the adapter's
 // runs can be tested without Cursor or a model:
-//   --version                        a dated release ($FAKE_CURSOR_VERSION), or Grok Build's with $FAKE_CURSOR_GROK=1
+//   --version                        a dated release, or $FAKE_CURSOR_VERSION
 //   create-chat                      makes an empty chat for this folder and prints its id, then goes on running, as 2026.12.23 does
 //   models                           prints a model list
 //   -p … --resume <id>               reads the words on stdin, records them and "ACK <words>" as a finished turn
@@ -21,7 +21,7 @@ const slug = cwd.replace(/[^a-zA-Z0-9]/g, "-").replace(/-+/g, "-").replace(/^-+|
 const log = (o) => { if (process.env.FAKE_CURSOR_LOG) appendFileSync(process.env.FAKE_CURSOR_LOG, JSON.stringify(o) + "\n"); };
 
 if (args[0] === "--version") {
-  console.log(process.env.FAKE_CURSOR_GROK ? "grok 2.0.31 (6601fc1d2a9d, public 1.0.122) [unified]" : process.env.FAKE_CURSOR_VERSION ?? "2026.12.23-045d656");
+  console.log(process.env.FAKE_CURSOR_VERSION ?? "2026.12.23-045d656");
 } else if (args[0] === "create-chat") {
   const id = randomUUID();
   mkdirSync(chatDir(id), { recursive: true });

@@ -97,7 +97,7 @@ const AGENTS: Record<string, { argv0?: string; make(p: Place): ClaudeAdapter | P
     const config = join(p.root, "cursor"), dir = join(config, "chats", bucketOf(p.cwd), p.id), path = transcriptPaths(config, p.cwd, p.id)[0]!; mkdirSync(dir, { recursive: true }); mkdirSync(join(path, ".."), { recursive: true });
     writeFileSync(join(dir, "meta.json"), JSON.stringify({ schemaVersion: 1, createdAtMs: Date.now(), hasConversation: true, updatedAtMs: Date.now(), cwd: p.cwd }));
     writeFileSync(path, lines({ role: "user", message: { content: [{ type: "text", text: "<user_query>\nGo.\n</user_query>" }] } }));
-    return ran(p, new CursorAdapter({ ...p.settings, configDir: config, dataDir: config, openChats: () => new Set(), readModels: false }));
+    return ran(p, new CursorAdapter({ ...p.settings, configDir: config, dataDir: config, grokHome: join(p.root, "grok"), openChats: () => new Set(), readModels: false }));
   } },
 };
 

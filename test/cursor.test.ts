@@ -33,10 +33,10 @@ function harness(t: TestContext, o: { ceiling?: RuntimeMode; open?: Set<string>;
     maxRuntimeMode: o.ceiling ?? "full-access", claude: false, t3: false, codex: false, opencode: false, pi: false, cursor: true, steer: true, answer: true, limits: {}, worktreeBase: "HEAD" };
   const prior = { ...process.env };
   Object.assign(process.env, { FAKE_CURSOR_LOG: log });
-  t.after(() => { for (const k of ["FAKE_CURSOR_LOG", "FAKE_CURSOR_FAIL", "FAKE_CURSOR_GROK", "FAKE_CURSOR_VERSION"]) if (prior[k] === undefined) delete process.env[k]; });
+  t.after(() => { for (const k of ["FAKE_CURSOR_LOG", "FAKE_CURSOR_FAIL", "FAKE_CURSOR_VERSION"]) if (prior[k] === undefined) delete process.env[k]; });
   // Every scan asks which chats are open: how many there have been.
   let scans = 0;
-  const make = () => new CursorAdapter({ policy, db: join(state, "cursor.db"), stateDir: state, log: () => {}, configDir: config, dataDir: config,
+  const make = () => new CursorAdapter({ policy, db: join(state, "cursor.db"), stateDir: state, log: () => {}, configDir: config, dataDir: config, grokHome: join(root, "grok"), grokCommand: nodeCommand("none"),
     cursorCommand: nodeCommand(fake), readCacheMs: 0, acceptanceTimeoutMs: o.acceptanceTimeoutMs ?? 10_000, openChats: () => { scans++; return open; }, readModels: o.models ?? false });
   const adapter = make(), all = [adapter];
   // Closed before its folder is removed: Windows can't remove a folder while a file in it (its cursor.db) is open, and
@@ -328,16 +328,15 @@ test("permissions: Cursor's flags for each mode, and below editing without askin
   }
 });
 
-test("where `cursor-agent` has become Grok Build, nothing is run", async (t) => {
+test("where `cursor-agent` has become Grok Build and can't be told to be, nothing is run", async (t) => {
   const h = harness(t), c = h.chat([user("Start"), assistant("Started"), ended()]);
   await h.adapter.start();
-  process.env.FAKE_CURSOR_GROK = "1";
-  for (const [key, action] of Object.entries({ k1: { kind: "follow_up", itemId: c.id, message: "x" }, k2: { kind: "start_work", placeId: h.adapter.places()[0]!.id, message: "y", profile: build } } as Record<string, Action>)) {
-    const r = await h.adapter.execute(action, key);
-    assert.equal(r.ok, false); assert.match((r as { error: string }).error, /Grok Build/); assert.ok(!(r as { unknown?: boolean }).unknown);
-  }
+  // xAI's earlier `grok`, which keeps its sessions otherwise.
+  process.env.FAKE_CURSOR_VERSION = "grok 1.0.122";
+  const r = await h.adapter.execute({ kind: "follow_up", itemId: c.id, message: "x" }, "k1");
+  assert.equal(r.ok, false); assert.ok(!(r as { unknown?: boolean }).unknown);
   assert.deepEqual(h.runs(), []);
-  delete process.env.FAKE_CURSOR_GROK;
+  delete process.env.FAKE_CURSOR_VERSION;
   assert.deepEqual(await h.adapter.execute({ kind: "follow_up", itemId: c.id, message: "x" }, "k3"), { ok: true }, "and the chat isn't left held");
 });
 

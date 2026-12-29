@@ -70,7 +70,7 @@ async function home(t: TestContext, each: number, at: (n: number) => string, pro
   const own = (name: string) => ({ policy, db: join(root, `${name}.db`), stateDir: join(root, name + "-state"), log: () => {}, readModels: false, readCacheMs: 600_000 });
   const adapters = { claude: new ClaudeAdapter({ ...own("claude"), configDir: join(root, "claude"), listenHooks: false, readVersion: false } as any), pi: new PiAdapter({ ...own("pi"), agentDir: join(root, "pi") } as any),
     opencode: new OpenCodeAdapter({ ...own("opencode"), dataDir: root, configDir: join(root, "config"), liveDir: join(root, "live"), scanProcesses: false } as any), gemini: new AcpAdapter({ ...own("gemini"), source }),
-    cursor: new CursorAdapter({ ...own("cursor"), configDir: join(root, "cursor"), dataDir: join(root, "cursor"), cursorCommand: nodeCommand("none"), openChats: () => new Set() } as any) } as Record<string, any>;
+    cursor: new CursorAdapter({ ...own("cursor"), configDir: join(root, "cursor"), dataDir: join(root, "cursor"), grokHome: join(root, "grok"), cursorCommand: nodeCommand("none"), openChats: () => new Set() } as any) } as Record<string, any>;
   t.after(async () => { for (const a of Object.values(adapters)) await a.close(); db.close(); removeDir(root); });
   await Promise.all(Object.values(adapters).map((a) => a.start()));
   const local = new Local(Object.entries(adapters).map(([prefix, adapter]): LocalAdapter => ({ prefix, adapter })), policy);

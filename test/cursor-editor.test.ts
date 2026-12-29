@@ -114,7 +114,7 @@ async function harness(t: TestContext, over: Partial<Policy> = {}) {
     claude: false, t3: false, codex: false, opencode: false, pi: false, cursor: true, steer: true, answer: true, limits: {}, worktreeBase: "HEAD", ...over };
   // The terminals' chats that are open, by the same file as Cursor's own.
   const chats = join(cursor, "chats"), openChats = () => { try { return new Set(readdirSync(chats).flatMap((b) => readdirSync(join(chats, b)).filter((id) => existsSync(join(chats, b, id, "store.db-wal"))))); } catch { return new Set<string>(); } };
-  const adapter = new CursorAdapter({ policy, db: join(root, "cursor.db"), stateDir: join(root, "state"), configDir: cursor, dataDir: cursor, log: () => {}, readCacheMs: 0, readModels: false, openChats, acceptanceTimeoutMs: 4000 * SLOW });
+  const adapter = new CursorAdapter({ policy, db: join(root, "cursor.db"), stateDir: join(root, "state"), configDir: cursor, dataDir: cursor, grokHome: join(root, "grok"), log: () => {}, readCacheMs: 0, readModels: false, openChats, acceptanceTimeoutMs: 4000 * SLOW });
   const editor = new Editor(cursor, cwd);
   t.after(async () => { await adapter.close(); for (const c of editor.running) c.kill(); uninstallCursorHook(cursor); await until("the hooks to end", () => !editor.running.size); removeDir(root); });
   await adapter.start();
