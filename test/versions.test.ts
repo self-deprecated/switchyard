@@ -8,6 +8,11 @@ test("the versions the harness measured on are new enough for everything", () =>
   for (const a of AGENTS) assert.equal(shortfall(a, measured[a]), null, a);
 });
 
+test("Grok Build's own numbers aren't taken for an old Cursor", () => {
+  assert.equal(shortfall("cursor", "2.0.31"), null);
+  assert.deepEqual(shortfall("cursor", "2026.11.19-f005e9d"), { features: ["steer"], needs: "2026.12.23" });
+});
+
 test("an agent just below a feature's floor is too old for that feature alone", () => {
   assert.deepEqual(shortfall("claude", "2.1.312"), { features: ["answer"], needs: "2.1.314" });
   assert.deepEqual(shortfall("claude", "2.1.300"), { features: ["answer", "start_worktree"], needs: "2.1.314" });

@@ -39,6 +39,7 @@ export const MINIMUM: Record<Agent, Partial<Record<Feature, string>>> = {
   copilot: { read: "1.0.112", follow_up: "1.0.112", steer: "1.0.112", answer: "1.0.112", continue: "1.0.112", start: "1.0.112", start_worktree: "1.0.112" },
   // Cursor's CLI agent names its releases by date. Its chats' meta.json (with the folder) and transcripts are laid out
   // as read here from 2026.08.11 (read in each release's own code); the rest was measured on 2026.11.19 only.
+  // Grok Build, which it became, was measured on 2.0.31 and has no floor yet (`shortfall`).
   cursor: { read: "2026.08.11", follow_up: "2026.11.19", steer: "2026.12.23", continue: "2026.11.19", start: "2026.11.19", start_worktree: "2026.11.19" },
   // Antigravity CLI, measured on 1.6.3 only: its ACP mode, the summaries database and the plain transcripts. An open
   // conversation is reached through its local server, measured on 1.6.4 and 1.6.5.
@@ -70,7 +71,8 @@ function older(v: number[], than: string): boolean {
 /** The features an installed version is too old for, and the release that has them all; null when it's new enough or unknown. */
 export function shortfall(agent: Agent, version: string | null): { features: Feature[]; needs: string } | null {
   const v = version ? parts(version) : null;
-  if (!v) return null;
+  // Grok Build, which Cursor became, numbers its releases (2.0.31), where Cursor's CLI dates them: it's the newer one.
+  if (!v || (agent === "cursor" && v[0]! < 2000)) return null;
   const missing = (Object.entries(MINIMUM[agent]) as [Feature, string][]).filter(([, min]) => older(v, min));
   if (!missing.length) return null;
   const needs = missing.map(([, min]) => min).reduce((a, b) => (older(parts(a)!, b) ? b : a));
