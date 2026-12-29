@@ -7,6 +7,7 @@ import type { Action, Adapter, Checks, FirstAsk, GroupCapability, ItemStatus, La
 import { readThreadGroup } from "../contract.ts";
 import { checksIn, gateFailed, noneRan, partOnly, stepsOf, Tested, verdictOf, type OwnChecks, type Ran, type Step } from "../checks.ts";
 import { issueSession, revokeSession, t3Home, CONNECTOR_SCOPES, type Cli, type T3Session } from "./auth.ts";
+import { closedShell, closedThread } from "./closed.ts";
 export { t3Home };
 import { ConnectionError, ORCHESTRATION_PROTOCOL, RpcClient, RpcError } from "./rpc.ts";
 import { createHash } from "node:crypto";
@@ -934,6 +935,8 @@ type Options = {
   only?: string;
   /** Started for one request (`ONCE_MS`): `start` fails once T3 is closed or this passes, and nothing reconnects after it. */
   onceMs?: number;
+  /** With `onceMs`, and only to list or read: with T3 closed, its threads come from its own database (closed.ts). */
+  whileClosed?: boolean;
   /** `release`, where there is one, takes the session back at `close` for another call to use (kept.ts), not to be revoked. */
   auth?: { issue(): Promise<T3Session>; revoke(sessionId: string): Promise<void>; release?(sessionId: string): Promise<void> };
   /** Commands that wait: what's held here changed (status.json). */
@@ -1130,6 +1133,8 @@ export class T3Adapter implements Adapter {
   /** The first thread list has arrived. */
   private loaded = false;
   private live = false;
+  /** The threads are a closed T3's, read from its database (`Options.whileClosed`). */
+  private shut = false;
   /** Someone revoked the connector's T3 session: stop, and don't mint a replacement until restart. */
   private revoked = false;
   private authCheck: NodeJS.Timeout | null = null;
@@ -1198,6 +1203,7 @@ export class T3Adapter implements Adapter {
    * One request has nothing after `start`, so there it waits for a T3 that's starting (`onceMs`).
    */
   async start(): Promise<void> {
+    if (this.opts.whileClosed && this.loadClosed()) return;
     const loaded = this.connect().then(() => this.ready);
     if (this.opts.onceMs === undefined) this.deadline = setTimeout(this.away, START_MS);
     try { await (this.opts.onceMs === undefined ? Promise.race([loaded, this.absent]) : loaded); }
@@ -1209,6 +1215,18 @@ export class T3Adapter implements Adapter {
     // What T3 offers changes in its own settings (and as its providers check in), which send nothing down the shell.
     this.configCheck = setInterval(() => void this.refreshConfig(), CONFIG_MS);
     this.configCheck.unref();
+  }
+
+  private readonly t3Closed = () => t3Starting(this.opts.t3Home) === false;
+
+  /** Whether T3 is closed on this computer and its threads could be read all the same. */
+  private loadClosed(): boolean {
+    if (this.opts.baseUrl !== undefined) return false; // that T3's folder may be another
+    const snapshot = closedShell(this.opts.t3Home ?? t3Home(), this.t3Closed);
+    if (!snapshot) return false;
+    this.shut = true;
+    this.onShell({ kind: "snapshot", snapshot });
+    return true;
   }
 
   private async checkAuth() {
@@ -1558,7 +1576,8 @@ export class T3Adapter implements Adapter {
   }
   async report(id: string, purpose?: "setup" | "read"): Promise<Report> {
     this.requireVisible(id);
-    const p = await this.rpc().request<any>(M.getThreadProjection, { threadId: id });
+    const p: any = this.shut ? closedThread(this.opts.t3Home ?? t3Home(), this.t3Closed, id) : await this.rpc().request(M.getThreadProjection, { threadId: id });
+    if (!p) throw new Error(NOT_CONNECTED); // T3 opened meanwhile
     this.requireVisible(id);
     const said = (p.messages ?? []).filter((m: any) => m.role === "assistant" && !m.streaming && m.text?.trim());
     // A run that is still going has only progress notes so far; the reply is the last message of a finished run.
@@ -1586,7 +1605,7 @@ export class T3Adapter implements Adapter {
     // A run longer than the window leaves no finished reply in it (18 November: "read me the latest response" got "no
     // finished reply yet" from a thread with 14 runs behind the long one going): then it's read from the whole thread.
     // The window starts after the thread's first run (ordinals start at 1), so there are runs before it to look in.
-    if (!last && !this.whole(id, p) && !(p.runs ?? []).some((r: any) => r.ordinal === 1)) {
+    if (!last && !this.shut && !this.whole(id, p) && !(p.runs ?? []).some((r: any) => r.ordinal === 1)) {
       const all = purpose === "setup" ? pastReplies(await this.wholeThread(id)) : await this.history(id).catch(() => []);
       this.requireVisible(id);
       const latest = all[0];

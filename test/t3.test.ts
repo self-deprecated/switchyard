@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { AddressInfo } from "node:net";
@@ -3146,4 +3146,83 @@ test("a run's checks count from the user's words steered into it, and runningSin
   await adapter.start();
   const r = await adapter.report("t1");
   assert.deepEqual([r.runningSince, r.runningId, Object.keys(r.running ?? {})], ["2026-12-29T09:05:00Z", "r2", ["lint"]], "another agent's words aren't the user's");
+});
+
+/** T3's database as 0.1.17 makes it, the columns that are read. */
+function t3Database(home: string, version = 2) {
+  const db = new DatabaseSync(join(home, "userdata", "statev2.sqlite"));
+  const P = "orchestration_v2_projection_";
+  db.exec(`PRAGMA journal_mode = WAL;
+    CREATE TABLE ${P}metadata (projection_name TEXT PRIMARY KEY, schema_version INTEGER NOT NULL);
+    CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT, workspace_root TEXT, deleted_at TEXT);
+    CREATE TABLE ${P}threads (thread_id TEXT PRIMARY KEY, archived_at TEXT, deleted_at TEXT, payload_json TEXT NOT NULL);
+    CREATE TABLE ${P}runs (run_id TEXT PRIMARY KEY, thread_id TEXT, ordinal INTEGER, status TEXT, completed_at TEXT, payload_json TEXT NOT NULL);
+    CREATE TABLE ${P}messages (message_id TEXT PRIMARY KEY, thread_id TEXT, run_id TEXT, created_at TEXT, payload_json TEXT NOT NULL);
+    INSERT INTO ${P}metadata VALUES ('thread-projections', ${version});`);
+  db.prepare("INSERT INTO projection_projects VALUES ('p1', 'app', ?, NULL), ('p2', 'other', '/elsewhere', NULL)").run(home);
+  const add = (id: string, runs: [string, string | null][], over: { projectId?: string; archived?: string } = {}) => {
+    const at = "2026-12-29T09:00:00.000Z";
+    db.prepare(`INSERT INTO ${P}threads VALUES (?, ?, NULL, ?)`).run(id, over.archived ?? null, JSON.stringify({ id, projectId: over.projectId ?? "p1", title: `Thread ${id}`, updatedAt: at, createdAt: at }));
+    runs.forEach(([status, text], n) => {
+      const run = `${id}-r${n + 1}`;
+      db.prepare(`INSERT INTO ${P}runs VALUES (?, ?, ?, ?, NULL, ?)`).run(run, id, n + 1, status, JSON.stringify({ id: run, ordinal: n + 1, status }));
+      if (text) db.prepare(`INSERT INTO ${P}messages VALUES (?, ?, ?, ?, ?)`).run(`${run}-m`, id, run, at, JSON.stringify({ id: `${run}-m`, runId: run, role: "assistant", text, streaming: false, createdAt: at, updatedAt: at }));
+    });
+  };
+  return { db, add };
+}
+
+test("with T3 closed its threads are listed and read from its database, which stays as it was; nothing is sent", async (t) => {
+  const { home, hold, release } = t3Folder(t);
+  const { db, add } = t3Database(home);
+  add("done", [["completed", "First."], ["completed", "Second."], ["rolled_back", "Undone."], ["queued", null]]);
+  add("cut", [["running", "Half way"]]);
+  add("new", []);
+  add("gone", [["completed", "x"]], { archived: "2026-12-29T09:00:00.000Z" });
+  add("hidden", [["completed", "x"]], { projectId: "p2" });
+  db.close();
+  const files = () => readdirSync(join(home, "userdata")).sort();
+  const before = files();
+  const adapterFor = (over: object = {}) => {
+    const a = new T3Adapter({ t3Home: home, cli: ["no-such-t3"], label: "test", log: () => {}, onceMs: 500, whileClosed: true, visible: (root: string) => root === home,
+      auth: { issue: async () => { throw Object.assign(new Error("missing"), { code: "ENOENT" }); }, revoke: async () => {} }, ...over });
+    t.after(() => a.close());
+    return a;
+  };
+  const adapter = adapterFor();
+  await adapter.start();
+  assert.deepEqual((await adapter.list()).map((i) => [i.id, i.group, i.status]).sort(), [["cut", "app", "cancelled"], ["done", "app", "completed"], ["new", "app", "idle"]]);
+  const read = async (id: string) => { const { text, progress, question } = await adapter.report(id, "read"); return { text, progress, question }; };
+  assert.deepEqual(await read("done"), { text: "Second.", progress: null, question: null });
+  assert.equal((await read("cut")).text, "Half way");
+  assert.equal((await read("new")).text, "");
+  await assert.rejects(adapter.report("hidden", "read"), /outside/);
+  assert.equal(adapter.connected(), false);
+  assert.deepEqual(await adapter.execute({ kind: "follow_up", itemId: "done", message: "Go on." }, "k"), { ok: false, error: "T3 is not connected right now." });
+  assert.deepEqual(files(), before, "no -wal or -shm left beside it");
+
+  // Opened meanwhile: what was read may be half of a change.
+  hold();
+  await assert.rejects(adapter.report("done", "read"), /not connected/);
+  await assert.rejects(adapterFor().start(), "a T3 that's starting is asked, not read behind its back");
+  release();
+  await assert.rejects(adapterFor({ whileClosed: false }).start(), "not for a send");
+  await assert.rejects(adapterFor({ baseUrl: await closedPort() }).start(), "another address may be another T3's");
+});
+
+test("a T3 killed before it wrote its log back is read with it; an unknown database isn't read", async (t) => {
+  const killed = t3Folder(t), unknown = t3Folder(t);
+  const { db, add } = t3Database(killed.home);
+  add("late", [["completed", "In the log."]]); // `db` stays open, so this is still in the -wal
+  const next = t3Database(unknown.home, 3);
+  next.db.close();
+  const start = async (home: string) => {
+    const a = new T3Adapter({ t3Home: home, cli: ["no-such-t3"], label: "test", log: () => {}, onceMs: 500, whileClosed: true, auth: { issue: async () => { throw Object.assign(new Error("missing"), { code: "ENOENT" }); }, revoke: async () => {} } });
+    t.after(() => a.close());
+    await a.start();
+    return a;
+  };
+  assert.equal((await (await start(killed.home)).report("late", "read")).text, "In the log.");
+  db.close(); // Windows removes no folder with an open file in it
+  await assert.rejects(start(unknown.home));
 });
