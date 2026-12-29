@@ -87,7 +87,7 @@ export function createAdapters(opts: AdapterOptions) {
       // Only a send is worth starting Codex's daemon for, which can take minutes the first time: the rest reads without.
       ...(opts.once && opts.once !== "send" ? { autoStart: false, ownServer: true } : {}) }),
     policy.pi && new PiAdapter({ ...settings("pi"), exact: opts.exact, agentDir: piAgentDir(), entryScript, processes, readModels }),
-    policy.opencode && new OpenCodeAdapter(settings("opencode")),
+    policy.opencode && new OpenCodeAdapter({ ...settings("opencode"), readModels }),
     policy.gemini && acp(new GeminiSource({ processes })),
     policy.copilot && acp(new CopilotSource({ vscode: !policy.vscode })),
     policy.antigravity && acp(new AntigravitySource({ processes })),
