@@ -4,7 +4,7 @@ import { createServer } from "node:http";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import type { AddressInfo } from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import type { TestContext } from "node:test";
@@ -2543,12 +2543,14 @@ test("createAdapters: start() ends while T3 Code is closed; the others are liste
   writeFileSync(join(dir, "t3.mjs"), `if (process.argv[4] === "issue") console.log(JSON.stringify({ token: "good", sessionId: "s", expiresAt: new Date(Date.now() + 86400000).toISOString() }));`);
   if (WINDOWS) writeFileSync(join(dir, "t3.cmd"), `@node "%~dp0\\t3.mjs" %*\r\n`);
   else writeFileSync(join(dir, "t3"), `#!/bin/sh\nexec "${NODE}" "${join(dir, "t3.mjs")}" "$@"\n`, { mode: 0o755 });
+  // The Pi that's asked for its models: never this computer's own.
+  mkdirSync(join(dir, "bin")); writeFileSync(join(dir, "bin", WINDOWS ? "pi.cmd" : "pi"), WINDOWS ? "@exit /b 1\r\n" : "#!/bin/sh\nexit 1\n", { mode: 0o755 });
   const sent: any[] = [];
   const t3 = await fakeT3({ onRequest: (f, ws) => {
     if (f.tag === "orchestration.subscribeShell") ws.send(JSON.stringify({ _tag: "Chunk", requestId: f.id, values: [{ kind: "snapshot", snapshot: { projects: [{ id: "p1", title: "test", workspaceRoot: project }], threads: [thread("one")] } }] }));
     if (f.tag === "orchestration.dispatchCommand") { sent.push(f.payload); exit(ws, f.id, { sequence: 1 }); }
   } });
-  const env: Record<string, string> = { T3_URL: t3.base, T3CODE_HOME: t3Folder(t).home, PI_CODING_AGENT_DIR: join(dir, "pi") };
+  const env: Record<string, string> = { T3_URL: t3.base, T3CODE_HOME: t3Folder(t).home, PI_CODING_AGENT_DIR: join(dir, "pi"), PATH: join(dir, "bin") + delimiter + process.env.PATH };
   const before = Object.fromEntries(Object.keys(env).map((k) => [k, process.env[k]]));
   Object.assign(process.env, env);
   const off = Object.fromEntries(["claude", "codex", "opencode", "gemini", "copilot", "antigravity", "cursor", "vscode"].map((a) => [a, false]));

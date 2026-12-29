@@ -7,6 +7,7 @@ import { ClaudeAdapter } from "./claude/adapter.ts";
 import { CodexAdapter, defaultCodexHome } from "./codex/adapter.ts";
 import { PiAdapter } from "./pi/adapter.ts";
 import { piAgentDir } from "./pi/extension.ts";
+import { isPi } from "./pi/open.ts";
 import { OpenCodeAdapter } from "./opencode/adapter.ts";
 import { CursorAdapter } from "./cursor/adapter.ts";
 import { AcpAdapter, type Source } from "./acp/adapter.ts";
@@ -78,12 +79,12 @@ export function createAdapters(opts: AdapterOptions) {
     onUnheld: opts.onUnheld, onHolds: (held) => opts.onHolds?.("claude", held),
   }) : null;
   const acp = (source: Source) => new AcpAdapter({ ...settings(source.agent), source, entryScript, readModels });
-  // One listing for both, and only these adapters: a one-shot request lists what runs as it is asked.
-  const processes = agentProcesses([isGemini, isAntigravity]);
+  // One listing for them all, and only these adapters: a one-shot request lists what runs as it is asked.
+  const processes = agentProcesses([isGemini, isAntigravity, isPi]);
   const coding = [
     t3, claude,
     policy.codex && new CodexAdapter({ ...settings("codex"), codexHome: defaultCodexHome(), client: opts.client, readModels }),
-    policy.pi && new PiAdapter({ ...settings("pi"), exact: opts.exact, agentDir: piAgentDir(), entryScript }),
+    policy.pi && new PiAdapter({ ...settings("pi"), exact: opts.exact, agentDir: piAgentDir(), entryScript, processes, readModels }),
     policy.opencode && new OpenCodeAdapter(settings("opencode")),
     policy.gemini && acp(new GeminiSource({ processes })),
     policy.copilot && acp(new CopilotSource({ vscode: !policy.vscode })),
