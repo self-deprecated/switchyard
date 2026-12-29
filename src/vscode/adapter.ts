@@ -18,7 +18,7 @@ import { earlierThan, firstAsk, folderOf, gitRoot, group, lastActive } from "../
 import { entryDirs, Host, readEntries, ROOT, type Entry, type Said } from "./host.ts";
 import { callsOf, checksOf } from "./checks.ts";
 import type { Write } from "../typed.ts";
-import { project, type ChatState, type Projection } from "./chat.ts";
+import { chatIdOf, project, type ChatState, type Projection } from "./chat.ts";
 
 const PROVIDER = "copilotcli", NAME = "VS Code";
 /** SessionStatus bits. */
@@ -37,7 +37,8 @@ export type Options = {
   dirs?: string[]; requestMs?: number; rescanMs?: number; settleMs?: number;
 };
 
-type Session = { id: string; uri: string; host: Host; summary: any; cwd: string; root: string };
+/** One chat: a session's own, by the session's id, or another in it (added, forked or a side chat), by its own. */
+type Session = { id: string; chat: string | null; host: Host; summary: any; cwd: string; root: string };
 type Chat = { state: ChatState; projection: Projection };
 /** `chats`: null for one the window was asked for and didn't say. `silent`: it's behind with an answer, so nothing waits for it. */
 type Link = { host: Host; silent: boolean; sessions: Map<string, any>; chats: Map<string, Chat | null>; stale: Set<string>; reading: Map<string, Promise<Chat>>; models: CodingModel[]; approvesAll: boolean };
@@ -46,6 +47,8 @@ type Row = { session: Session; chat: Chat | null; item: WorkItem };
 const hash = (s: string) => createHash("sha256").update(s).digest("hex");
 const path = (uri: unknown): string | null => { try { return typeof uri === "string" && uri.startsWith("file:") ? fileURLToPath(uri) : null; } catch { return null; } };
 const idOf = (uri: string) => /^ahp-session:\/([A-Za-z0-9._~-]{1,200})$/.exec(uri)?.[1] ?? null;
+/** Whether the user can write in a chat, to Copilot: not an agent's own worker, nor one another agent runs. */
+const own = (c: any) => ["user", "fork", "sideChat"].includes(c?.origin?.kind ?? "user") && (c.interactivity ?? "full") === "full" && (c.provider ?? PROVIDER) === PROVIDER;
 /** What `p` gives, or "late" when that takes longer than `ms`. */
 async function within<A>(p: Promise<A>, ms: number): Promise<A | "late"> {
   let timer: NodeJS.Timeout;
@@ -208,16 +211,16 @@ export class VSCodeAdapter implements Adapter {
 
   private sessions(): Session[] {
     const found = new Map<string, Session>(), check = viewCheck(this.opts.policy), cutoff = this.now() - (this.opts.days ?? 14) * 86_400_000;
-    for (const link of this.links.values()) for (const [uri, s] of link.sessions) {
-      const id = idOf(uri), cwd = path(s.workingDirectories?.[0]), own = path(s.project?.uri) ?? cwd;
-      if (!id || !cwd || !own || s.provider !== PROVIDER || s._meta?.["vscode.external"] === true || s.status & ARCHIVED) continue;
+    for (const link of this.links.values()) for (const [uri, s] of [...link.sessions].flatMap(([uri, s]) => this.chats(uri, s))) {
+      const id = idOf(uri) ?? chatIdOf(uri), cwd = path(s.workingDirectories?.[0]), project = path(s.project?.uri) ?? cwd;
+      if (!id || !cwd || !project || s.provider !== PROVIDER || s._meta?.["vscode.external"] === true || s.status & ARCHIVED) continue;
       if (!(s.status & BUSY) && !(Date.parse(s.modifiedAt) >= cutoff)) continue;
       // A worktree VS Code made for the project is beside it, so it's the project that's shown or not.
-      const root = cwd.startsWith(`${own}.worktrees/`) || cwd.startsWith(`${own}.worktrees\\`) ? own : cwd;
+      const root = cwd.startsWith(`${project}.worktrees/`) || cwd.startsWith(`${project}.worktrees\\`) ? project : cwd;
       if (!check(this.opts.policy, root)) continue;
       // Windows can share a store: the one running it has it, else the first.
       const prior = found.get(id);
-      if (!prior || (!(prior.summary.status & BUSY) && s.status & BUSY)) found.set(id, { id, uri, host: link.host, summary: s, cwd, root });
+      if (!prior || (!(prior.summary.status & BUSY) && s.status & BUSY)) found.set(id, { id, chat: this.chatUri(s), host: link.host, summary: s, cwd, root });
     }
     // A window that closed its connection and is being asked again keeps what was last known of it until it answers or
     // doesn't. Nothing is sent by that: a send reads the chat first, and there's no connection to read it on.
@@ -227,13 +230,20 @@ export class VSCodeAdapter implements Adapter {
     }
     return [...found.values()];
   }
+  /** A session's chats, each as a session is told: the others by their own title and state, in its folder. */
+  private chats(uri: string, s: any): [string, any][] {
+    const first = this.chatUri(s), all: any[] = Array.isArray(s.chats) ? s.chats : [], main = all.find((c) => c?.resource === first);
+    // The session's own state is all its chats' together: one running makes it busy.
+    return [...(!main || own(main) ? [[uri, main?.status === undefined ? s : { ...s, status: main.status | (s.status & ARCHIVED) }] as [string, any]] : []),
+      ...all.filter((c) => c !== main && own(c) && chatIdOf(c.resource)).map((c): [string, any] => [c.resource, { ...s, title: c.title, status: (c.status ?? 1) | (s.status & ARCHIVED), defaultChat: c.resource, createdAt: null }])];
+  }
   private linkOf(host: Host): Link | null { return this.links.get(host.entry.instanceId) ?? null; }
   private chatUri(s: any): string | null { return typeof s.defaultChat === "string" ? s.defaultChat : typeof s.chats?.[0]?.resource === "string" ? s.chats[0].resource : null; }
 
   private async build() {
     const sessions = this.sessions().sort((a, b) => (b.summary.status & BUSY) - (a.summary.status & BUSY) || String(b.summary.modifiedAt).localeCompare(String(a.summary.modifiedAt)));
     const chats = await Promise.all(sessions.map(async (s, i): Promise<Chat | null | "late"> => {
-      const link = this.linkOf(s.host), uri = this.chatUri(s.summary), before = this.rows.get(s.id);
+      const link = this.linkOf(s.host), uri = s.chat, before = this.rows.get(s.id);
       if (!link) return before?.chat ?? null;
       if (!uri) return null;
       if (i >= AHEAD && !(s.summary.status & BUSY) && !link.chats.get(uri)) return null;
@@ -267,12 +277,12 @@ export class VSCodeAdapter implements Adapter {
   private row(session: Session, chat: Chat | null, check?: ProjectCheck): Row | null {
     const overlay = this.store.overlay(session.id), s = session.summary, p = chat?.projection;
     if (overlay.archived || p?.status === "idle") return null;
-    const lastRunAt = p ? p.lastRunAt : s.modifiedAt, asked = p?.asked ?? null;
+    const updatedAt = chat?.state.modifiedAt ?? s.modifiedAt, lastRunAt = p ? p.lastRunAt : updatedAt, asked = p?.asked ?? null;
     const newer = (at: string | null) => !!at && !!lastRunAt && lastRunAt > at;
     const title = typeof s.title === "string" && s.title.trim() ? s.title.trim() : `a ${NAME} session in ${group(session.root, check)}`;
     return { session, chat, item: {
       id: session.id, title, group: group(session.root, check), status: p?.status ?? (s.status & BUSY ? "running" : s.status & ERROR ? "failed" : "completed"),
-      updatedAt: s.modifiedAt, settled: !!overlay.settledAt && !newer(overlay.settledAt), settledAt: overlay.settledAt,
+      updatedAt, settled: !!overlay.settledAt && !newer(overlay.settledAt), settledAt: overlay.settledAt,
       snoozedUntil: overlay.snoozedUntil && Date.parse(overlay.snoozedUntil) > this.now() && !asked && !newer(overlay.snoozedAt) ? overlay.snoozedUntil : null,
       parentId: null, pendingQuestion: !!asked, questionId: asked ? hash(session.id + asked.id).slice(0, 16) : null, ...(asked ? { questionKind: asked.kind } : {}),
       lastRunAt, wroteAt: p?.wroteAt ?? null, createdAt: typeof s.createdAt === "string" ? s.createdAt : null,
@@ -297,7 +307,7 @@ export class VSCodeAdapter implements Adapter {
   }
   /** The row with its chat read, as it is now. */
   private async fresh(id: string): Promise<{ row: Row; chat: Chat; link: Link; uri: string }> {
-    const row = this.get(id), link = this.linkOf(row.session.host), uri = this.chatUri(row.session.summary);
+    const row = this.get(id), link = this.linkOf(row.session.host), uri = row.session.chat;
     if (!link || !uri) throw new Error("That session's VS Code window is closed.");
     const chat = await this.read(link, uri);
     return { row: this.row(row.session, chat) ?? row, chat, link, uri };
@@ -403,6 +413,9 @@ export class VSCodeAdapter implements Adapter {
       // take the words as leave for what it does next.
       return this.receipt(await link.host.dispatch(uri, { type: "chat/inputCompleted", requestId: p.asked.id, response: "accept", answers: { [q.id]: { state: "submitted", value } } }));
     }
+    // VS Code takes words for a model it no longer has (one of the user's own, say) and then fails the turn.
+    const model = (p.model as any)?.id;
+    if (p.status !== "running" && model !== undefined && link.models.length && !link.models.some((m) => m.id === model)) return { ok: false, error: "VS Code no longer has the model that session uses. Pick another one there." };
     if (p.status === "running") return this.receipt(await link.host.dispatch(uri, { type: "chat/pendingMessageSet", kind: "steering", id: randomUUID(), message }));
     return this.receipt(await link.host.dispatch(uri, { type: "chat/turnStarted", turnId: randomUUID(), startedAt: new Date(this.now()).toISOString(), message }));
   }

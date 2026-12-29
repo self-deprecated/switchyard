@@ -30,6 +30,9 @@ export type Projection = {
   model: unknown;
 };
 
+/** A chat's own id, in either form VS Code writes its address: `ahp-chat:/<id>`, or `ahp-chat://<id>/<its session>`. */
+export const chatIdOf = (uri: unknown): string | null => /^ahp-chat:\/(?:\/(?!default\/|subagent\/)(?=[^/]+\/))?([A-Za-z0-9._~-]{1,200})(?:\/[A-Za-z0-9_=-]+)?$/.exec(String(uri))?.[1] ?? null;
+
 const NOTE_CHARS = 4000;
 const iso = (ms: number) => Number.isFinite(ms) ? new Date(ms).toISOString() : null;
 const plain = (v: any): string => (typeof v === "string" ? v : typeof v?.markdown === "string" ? v.markdown : "").trim();

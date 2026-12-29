@@ -11,7 +11,7 @@ import { WebSocketServer, type WebSocket } from "ws";
 import { configFor, VSCodeAdapter } from "../src/vscode/adapter.ts";
 import { callsOf, checksOf } from "../src/vscode/checks.ts";
 import { digestOf } from "../src/typed.ts";
-import { askedOf, project, saidLast } from "../src/vscode/chat.ts";
+import { askedOf, chatIdOf, project, saidLast } from "../src/vscode/chat.ts";
 import { identity, parseEntry, userDataDirs } from "../src/vscode/host.ts";
 import { CopilotSource } from "../src/copilot/source.ts";
 import type { Policy } from "../src/policy.ts";
@@ -19,7 +19,7 @@ import { removeDir, SLOW } from "./fixtures/platform.ts";
 import { countsEarlier } from "./fixtures/earlier.ts";
 
 const at = (s: number) => new Date(Date.now() - 600_000 + s * 1000).toISOString();
-const user = (text: string) => ({ text, origin: { kind: "user" }, model: { id: "m-old" } });
+const user = (text: string) => ({ text, origin: { kind: "user" }, model: { id: "m1" } });
 const turn = (id: string, text: string, reply: string, s: number, state = "complete") => ({ id, startedAt: at(s), duration: 2000, message: user(text), state, responseParts: reply ? [{ kind: "markdown", id: `${id}p`, content: reply }] : [] });
 async function until(what: string, test: () => boolean | Promise<boolean>, ms = 5000) {
   for (const end = Date.now() + ms * SLOW; Date.now() < end; await new Promise((r) => setTimeout(r, 15))) if (await test()) return;
@@ -43,7 +43,7 @@ test("a chat: replies with the words that asked, the newest turn's end, and only
   assert.equal(p.status, "cancelled");
   assert.deepEqual(p.replies.map((r) => [r.text, r.prompt]), [["Look", null], ["Fixed.", "Fix it"]]);
   assert.equal(p.first?.complete, true);
-  assert.deepEqual(p.model, { id: "m-old" });
+  assert.deepEqual(p.model, { id: "m1" });
   assert.equal(project({ resource: "c", turns: [turn("1", "a", "", 0, "error")] }).status, "failed");
   assert.equal(project({ resource: "c", turns: [] }).status, "idle");
   assert.equal(saidLast([{ kind: "markdown", content: "Let me look." }, { kind: "toolCall", toolCall: {} }, { kind: "reasoning", content: "hm" }, { kind: "markdown", content: "Done." }]), "Done.");
@@ -140,10 +140,26 @@ test("only Copilot's own sessions in visible projects are listed, and a finished
   assert.deepEqual(await h.adapter.execute(follow("And the docs?"), "k1"), { ok: true });
   assert.equal(h.sent.length, 1);
   assert.equal(h.sent[0].type, "chat/turnStarted"); assert.equal(h.sent[0].channel, chat);
-  assert.deepEqual(h.sent[0].message, { text: "And the docs?", origin: { kind: "user" }, model: { id: "m-old" } });
+  assert.deepEqual(h.sent[0].message, { text: "And the docs?", origin: { kind: "user" }, model: { id: "m1" } });
   assert.deepEqual(await h.adapter.execute(follow("And the docs?"), "k1"), { ok: true });
   assert.equal(h.sent.length, 1, "the same key is never sent twice");
   assert.equal((await h.adapter.execute(follow("Other"), "k1")).ok, false);
+});
+
+test("a session's other chats are listed by their own ids and sent to by them; an agent's workers and other agents' chats aren't", async (t) => {
+  const other = (id: string, o: object = {}) => ({ resource: `ahp-chat:/${id}`, title: `Chat ${id}`, origin: { kind: "user" }, status: 1, ...o });
+  const h = await harness(t, { summary: { status: 1 << 3, chats: [other("c1"), other("added"), other("forked", { origin: { kind: "fork", chat, turnId: "1" } }), other("side", { origin: { kind: "sideChat", chat, turnId: "1" } }),
+    other("worker", { origin: { kind: "tool", chat, toolCallId: "t" } }), other("watched", { interactivity: "read-only" }), other("claudes", { provider: "claude" }), other("put away", { status: 65 }), other("gone", { status: 65 })] } });
+  assert.deepEqual((await h.adapter.list()).map((i) => [i.id, i.title]).sort(), [["added", "Chat added"], ["forked", "Chat forked"], ["s1", "Fix the build"], ["side", "Chat side"]]);
+  assert.deepEqual(await h.adapter.execute({ kind: "follow_up", itemId: "forked", message: "Try the other way" }, "k1"), { ok: true });
+  assert.deepEqual(h.sent.map((s) => [s.channel, s.type]), [["ahp-chat:/forked", "chat/turnStarted"]]);
+  assert.deepEqual(["ahp-chat:/a-1", "ahp-chat://a-1/Y29w", "ahp-chat://default/Y29w", "ahp-chat://subagent/Y29w", "ahp-session:/a-1", null].map(chatIdOf), ["a-1", "a-1", null, null, null, null]);
+});
+
+test("a session on a model VS Code no longer has is sent nothing", async (t) => {
+  const h = await harness(t, { state: { turns: [{ ...turn("1", "Fix it", "Fixed.", 0), message: { ...user("Fix it"), model: { id: "modelsource~1/gone" } } }] } });
+  const r = await h.adapter.execute(follow("More"), "k1");
+  assert.equal(r.ok, false); assert.match((r as any).error, /no longer has the model/); assert.equal(h.sent.length, 0);
 });
 
 test("a report says when the replies before its own finished, nine at most, each as `replies` has it", async (t) => {
