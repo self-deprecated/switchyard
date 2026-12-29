@@ -40,8 +40,9 @@ export const MINIMUM: Record<Agent, Partial<Record<Feature, string>>> = {
   // Cursor's CLI agent names its releases by date. Its chats' meta.json (with the folder) and transcripts are laid out
   // as read here from 2026.08.11 (read in each release's own code); the rest was measured on 2026.11.19 only.
   cursor: { read: "2026.08.11", follow_up: "2026.11.19", steer: "2026.12.23", continue: "2026.11.19", start: "2026.11.19", start_worktree: "2026.11.19" },
-  // Antigravity CLI, measured on 1.6.3 only: its ACP mode, the summaries database and the plain transcripts.
-  antigravity: { read: "1.6.3", follow_up: "1.6.3", continue: "1.6.3", start: "1.6.3", start_worktree: "1.6.3" },
+  // Antigravity CLI, measured on 1.6.3 only: its ACP mode, the summaries database and the plain transcripts. An open
+  // conversation is reached through its local server, measured on 1.6.4 and 1.6.5.
+  antigravity: { read: "1.6.3", follow_up: "1.6.3", steer: "1.6.4", answer: "1.6.4", continue: "1.6.3", start: "1.6.3", start_worktree: "1.6.3" },
   // Its agent host (Agent Host Protocol 1.2.0) and its published endpoint, measured on 1.148, 1.151.1 and 1.152 Insiders.
   // Going on with a closed session, through Copilot CLI (1.0.112 and 1.0.129), on the last two; 1.148 keeps them alike.
   vscode: { read: "1.148.0", follow_up: "1.148.0", steer: "1.148.0", answer: "1.148.0", continue: "1.148.0", start: "1.148.0", start_worktree: "1.148.0" },
