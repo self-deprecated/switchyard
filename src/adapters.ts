@@ -83,7 +83,9 @@ export function createAdapters(opts: AdapterOptions) {
   const processes = agentProcesses([isGemini, isAntigravity, isPi]);
   const coding = [
     t3, claude,
-    policy.codex && new CodexAdapter({ ...settings("codex"), codexHome: defaultCodexHome(), client: opts.client, readModels }),
+    policy.codex && new CodexAdapter({ ...settings("codex"), codexHome: defaultCodexHome(), client: opts.client, readModels, entryScript,
+      // Only a send is worth starting Codex's daemon for, which can take minutes the first time: the rest reads without.
+      ...(opts.once && opts.once !== "send" ? { autoStart: false, ownServer: true } : {}) }),
     policy.pi && new PiAdapter({ ...settings("pi"), exact: opts.exact, agentDir: piAgentDir(), entryScript, processes, readModels }),
     policy.opencode && new OpenCodeAdapter(settings("opencode")),
     policy.gemini && acp(new GeminiSource({ processes })),

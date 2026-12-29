@@ -2,6 +2,7 @@
 // Local one-request interface. No network listener, connector account, hooks or provider credentials to configure here.
 import { isAbsolute } from "node:path";
 import { runAcpTurn } from "./acp/turn.ts";
+import { runCodexTurn } from "./codex/turn.ts";
 import { runPiTurn } from "./pi/turn.ts";
 import { extensionCommand } from "./extensions.ts";
 import { request, RequestError } from "./request.ts";
@@ -30,9 +31,10 @@ Some agents need an extension before an open session can be reached (copilot, cu
 The policy file and results: https://github.com/self-deprecated/switchyard#readme`;
 
 async function main() {
-  // A resumed Pi or ACP turn outlives the short-lived caller.
+  // A resumed Pi, Codex or ACP turn outlives the short-lived caller.
   if (process.argv[2] === "pi-turn") return runPiTurn();
   if (process.argv[2] === "acp-turn") return runAcpTurn();
+  if (process.argv[2] === "codex-turn") return runCodexTurn();
   const code = await extensionCommand(process.argv.slice(2), console.log, console.error);
   if (code !== null) return code;
   const [policyFile, state] = process.argv.slice(2);
