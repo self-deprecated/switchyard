@@ -86,7 +86,9 @@ type Thread = {
   status: { type: "notLoaded" | "idle" | "systemError" | "active"; activeFlags?: string[] };
   originator?: string | null; path?: string | null; cliVersion?: string; source?: unknown; threadSource?: string | null; parentThreadId?: string | null;
 };
-type Item = { type: string; id: string; text?: string; phase?: string | null; clientId?: string | null; content?: { type: string; text?: string }[]; startedAtMs?: number | null };
+type Item = { type: string; id: string; text?: string; phase?: string | null; clientId?: string | null; content?: { type: string; text?: string }[]; startedAtMs?: number | null;
+  /** On an agent message: said while it carries on (`async`), and what it asks that way (`Asked`). */
+  delivery?: string | null; questions?: { title: string; options?: string[] | null }[] | null };
 type Turn = { id: string; status: "completed" | "interrupted" | "failed" | "inProgress"; items: Item[]; startedAt: number | null; completedAt: number | null };
 /** A thread's newest turns, and whether it has older ones. */
 type Recent = { turns: Turn[]; more: boolean };
@@ -118,7 +120,13 @@ function turnSteps(items: any[], own: OwnChecks = {}): Step[] {
 }
 /** A request Codex sent this connection about a thread: a question or an approval. Its id only means something here. */
 type Held = { rpc: CodexRpc; id: number | string; method: string; params: any };
-type Row = { thread: Thread; item: WorkItem; turns: Turn[]; subagents: Thread[] };
+/**
+ * What a running turn asked without stopping for the answer (`request_user_input_async`, from 0.153.0 and how the
+ * gpt-6 models ask): an agent message with questions, not a request. Like Codex's terminal, it stands until the turn ends or
+ * the user says something in it.
+ */
+type Asked = { id: string; turnId: string; questions: Question[] };
+type Row = { thread: Thread; item: WorkItem; turns: Turn[]; subagents: Thread[]; asked: Asked | null };
 
 /** The parent thread id of a Codex subagent thread, when Codex links it either directly or via `source.subAgent.thread_spawn`. */
 export function parentOf(t: Pick<Thread, "parentThreadId" | "source">): string | null {
@@ -199,6 +207,21 @@ export function answersFor(questions: Question[], words: string): { answers: Rec
     else return { error: `That question takes one of its options: ${options.map((o) => o.label).join(" / ")}. Nothing was sent.` };
   }
   return { answers: out };
+}
+/** The answers to an `Asked`, as the message Codex's terminal and desktop app send for them (from 0.156.0; undocumented). */
+export function asyncReply(questions: Question[], answers: Record<string, { answers: string[] }>): string {
+  // Codex looks for mentions in a message's text: what the model wrote mustn't make one.
+  const field = (v: string) => JSON.stringify(v).replaceAll("$", "\\u0024").replaceAll("@", "\\u0040");
+  const entries = questions.map((q) => `{"answer":${JSON.stringify(answers[q.id]!.answers.join("\n"))},"question":${field(q.question.slice(0, 170))},"questionItemId":${field(q.id)}}`);
+  return `<send_user_message_question_reply>\n[${entries.join(",")}]\n</send_user_message_question_reply>`;
+}
+/** A turn's unanswered question of that kind, if any. */
+function askedIn(turn: Turn): Asked | null {
+  const at = turn.items.findLastIndex((i) => i.type === "agentMessage" && !!i.questions?.length);
+  if (at < 0 || turn.items.slice(at + 1).some((i) => i.type === "userMessage")) return null;
+  const item = turn.items[at]!;
+  return { id: hash(`async:${item.id}`).slice(0, 24), turnId: turn.id, questions: item.questions!.map((q, n) => ({
+    id: JSON.stringify(["request_user_input_async", item.id, n]), question: q.title, isOther: true, options: (q.options ?? []).map((label) => ({ label })) })) };
 }
 /** What a held approval asks for, as a clause ("wants to run npm test"). */
 function wants(h: Held): string {
@@ -610,13 +633,14 @@ export class CodexAdapter implements Adapter {
   }
   /**
    * Listed threads whose turns aren't read as they are now, or that no server here runs with a turn that hadn't ended:
-   * nothing tells of its end, and Codex dates a thread in whole seconds, so that can leave the date as it was. Each is
-   * looked at only when it's next, as it may change meanwhile.
+   * nothing tells of its end, and Codex dates a thread in whole seconds, so that can leave the date as it was. One at
+   * work here too, as nothing tells of a question it asks as it goes. Each is looked at only when it's next, as it may
+   * change meanwhile.
    */
   private *unread(): Generator<string> {
     for (const t of this.threads.values()) {
       const cached = this.turns.get(t.id);
-      if ((!this.opts.only || t.id === this.opts.only) && this.listed(t) && (!cached || cached.at !== t.updatedAt || cached.status !== t.status.type || unended(t, cached.turns[0]))) yield t.id;
+      if ((!this.opts.only || t.id === this.opts.only) && this.listed(t) && (!cached || cached.at !== t.updatedAt || cached.status !== t.status.type || t.status.type === "active" || unended(t, cached.turns[0]))) yield t.id;
     }
   }
   /** The reads of several threads' turns, one lot after another, so that `TURNS_AT_ONCE` is the most there are. */
@@ -664,6 +688,11 @@ export class CodexAdapter implements Adapter {
       const r = await this.turnSummaries(rpc, id, timeoutMs, limit);
       turns = r?.data ?? [];
       read = { turns, more: !!r?.nextCursor };
+      // The summary leaves out what was said since a question: by the user, which may have been its answer, or by Codex.
+      if (turns[0]?.items.some((i) => i.questions?.length)) {
+        const full: any = await rpc.request("thread/turns/list", { threadId: id, limit: 1, sortDirection: "desc", itemsView: "full" }, timeoutMs ?? TURNS_MS);
+        if (full?.data?.[0]?.id === turns[0].id) turns[0] = { ...full.data[0], items: full.data[0].items.filter((i: Item) => i.type === "userMessage" || i.type === "agentMessage") };
+      }
     } catch (e) {
       if (e instanceof ConnectionError) throw e;
       // "not materialized yet": nothing said in it so far.
@@ -774,11 +803,12 @@ export class CodexAdapter implements Adapter {
       const finished = turns.find((x) => x.status !== "inProgress");
       const lastRunAt = iso(finished?.completedAt ?? null);
       const flag = this.waitingFlag(t), held = this.held.get(t.id);
-      const pending = !!flag || !!held;
+      const asked = !flag && !held && turns[0]?.status === "inProgress" && (elsewhere || t.status.type === "active") ? askedIn(turns[0]) : null;
+      const pending = !!flag || !!held || !!asked;
       const status: ItemStatus = pending ? "waiting" : t.status.type === "active" || subagents.length > 0 || elsewhere ? "running" : t.status.type === "systemError" ? "failed"
         : turns[0]?.status === "completed" ? "completed" : turns[0]?.status === "failed" ? "failed" : turns[0]?.status === "interrupted" ? "cancelled" : "idle";
       const questionId = held ? heldId(held)
-        : flag ? hash(`${t.id}:${turns.find((x) => x.status === "inProgress")?.id ?? t.updatedAt}:${flag}`).slice(0, 24) : null;
+        : asked ? asked.id : flag ? hash(`${t.id}:${turns.find((x) => x.status === "inProgress")?.id ?? t.updatedAt}:${flag}`).slice(0, 24) : null;
       const newer = (at: string | null) => !!at && !!lastRunAt && lastRunAt > at;
       const wrote = turns.flatMap((x) => x.items.filter((i) => i.type === "userMessage").map((i) => i.startedAtMs ?? 0)).sort((a, b) => b - a)[0];
       const item: WorkItem = {
@@ -788,9 +818,9 @@ export class CodexAdapter implements Adapter {
         snoozedUntil: overlay.snoozedUntil && Date.parse(overlay.snoozedUntil) > this.now() && !pending && !newer(overlay.snoozedAt) ? overlay.snoozedUntil : null,
         parentId: null, pendingQuestion: pending, questionId, lastRunAt, wroteAt: wrote ? new Date(wrote).toISOString() : null, createdAt: iso(t.createdAt),
         // An approval is never given from 10 & 2 (`onRequest`): it waits for the user at Codex.
-        ...(held ? { questionKind: held.method === QUESTION ? "input" as const : "approval" as const } : flag ? { questionKind: flag === "question" ? "input" as const : "approval" as const } : {}),
+        ...(held ? { questionKind: held.method === QUESTION ? "input" as const : "approval" as const } : flag ? { questionKind: flag === "question" ? "input" as const : "approval" as const } : asked ? { questionKind: "input" as const } : {}),
       };
-      next.set(t.id, { thread: t, item, turns, subagents });
+      next.set(t.id, { thread: t, item, turns, subagents, asked });
     }
     this.built.rows = next;
     this.refreshPlaces(seen);
@@ -812,7 +842,9 @@ export class CodexAdapter implements Adapter {
     for (const turn of turns) {
       if (turn.status === "inProgress") continue;
       const said = turn.items.filter((i) => i.type === "agentMessage" && i.text?.trim());
-      const item = said.filter((i) => i.phase === "final_answer").at(-1) ?? said.at(-1);
+      // One said while it carried on, a question say, is marked final too.
+      const closing = said.filter((i) => i.delivery !== "async");
+      const item = closing.filter((i) => i.phase === "final_answer").at(-1) ?? closing.at(-1) ?? said.at(-1);
       if (item) return { turn, item };
     }
     return null;
@@ -931,8 +963,8 @@ export class CodexAdapter implements Adapter {
       ? running?.items.filter((i) => i.type === "agentMessage" && i.text?.trim()).at(-1)?.text ?? null : null;
     const progress = ownProgress ?? (row.item.status === "running" && row.subagents.length ? subagentProgress(row.subagents) : null);
     let question: string | null = null, choices: string[] | null = null;
-    if (held?.method === QUESTION) {
-      const questions = (held.params?.questions ?? []) as any[];
+    if (held?.method === QUESTION || (!held && row.asked)) {
+      const questions = (held ? held.params?.questions ?? [] : row.asked!.questions) as any[];
       question = questions.map((q) => `${q.question}${q.options?.length ? ` Options: ${q.options.map((o: any) => o.label).join(" / ")}.` : ""}`).join(" ");
       // Only a question the connector holds: one Codex shows only in its terminal (the flag alone) isn't answered here.
       choices = choicesOf(questions.map((q) => ({ options: ((q.options ?? []) as any[]).map((o) => String(o.label)) })));
@@ -1170,6 +1202,7 @@ export class CodexAdapter implements Adapter {
     if (held && held.method !== QUESTION) return `Codex is waiting for your OK: it ${wants(held)}. 10 & 2 can't approve that, so answer it in Codex.`;
     if (flag === "approval") return "Codex is waiting for your OK in its terminal. 10 & 2 can't approve that, so answer it there.";
     if (held || flag === "question") return answers(this.opts.policy, "codex") ? null : NO_ANSWERS;
+    if (row.asked) return t.status.type === "notLoaded" ? `${ELSEWHERE} It's asking a question, so answer it there.` : answers(this.opts.policy, "codex") ? null : NO_ANSWERS;
     if (t.status.type === "systemError") return "That session hit an error in Codex. Open it in Codex to carry on.";
     if (t.status.type !== "notLoaded" || this.elsewhere(t, row.turns[0])) return steers(this.opts.policy, "codex") ? null : NO_STEERING;
     return null;
@@ -1253,6 +1286,13 @@ export class CodexAdapter implements Adapter {
   private async followUp(action: Extract<Action, { kind: "follow_up" }>, key: string): Promise<Receipt> {
     const id = action.itemId, rpc = this.rpc!;
     const t = this.rows.get(id)!.thread;
+    if (this.rows.get(id)!.asked) {
+      // As it stands now: it may have been answered in Codex, or its turn have ended, with nothing telling of it.
+      await this.readTurns(id); this.recompute();
+      const { asked } = this.row(id);
+      if (asked && (action.questionId === undefined || action.questionId === asked.id)) return this.answerAsked(id, asked, action.message, messageIdFor(key));
+      if (action.questionId !== undefined) return { ok: false, error: ANSWERED };
+    }
     // Our own app-server is never asked to load a session, and holds no question.
     if (this.alone && action.questionId !== undefined) return { ok: false, error: ANSWERED };
     // A tap is only ever an answer, to the question it was for (`answer` looks last thing), never a message in its place.
@@ -1432,6 +1472,20 @@ export class CodexAdapter implements Adapter {
       await new Promise((r) => setTimeout(r, 200));
     }
     return UNKNOWN;
+  }
+  /** The answer to a question a running turn asked without stopping: a message to that turn, and to no other. */
+  private async answerAsked(id: string, asked: Asked, words: string, clientUserMessageId: string): Promise<Receipt> {
+    const a = answersFor(asked.questions, words);
+    if ("error" in a) return { ok: false, error: a.error };
+    try {
+      await this.rpc!.request("turn/steer", { threadId: id, input: text(asyncReply(asked.questions, a.answers)), expectedTurnId: asked.turnId, clientUserMessageId }, this.opts.acceptanceTimeoutMs ?? 20_000);
+    } catch (e) {
+      if (e instanceof ConnectionError) return this.reconcile(id, clientUserMessageId);
+      if (/active turn|expected/i.test((e as Error).message)) return { ok: false, error: "Codex finished without waiting for that answer, so nothing was sent." };
+      throw e;
+    }
+    this.touch(id);
+    return { ok: true };
   }
   /**
    * The answer to the question a thread is waiting on, through this connection (Codex replays it to whoever

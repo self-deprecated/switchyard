@@ -1461,6 +1461,41 @@ test("reading with an app-server of our own, the daemon is moved to once there i
   await until(() => fake.connections === 0);
 });
 
+test("a question asked without stopping shows with its choices until it's answered, and the answer goes to that turn alone", async (t) => {
+  let id = "";
+  const { fake, adapter } = await setup(t, { before: (fake, cwd) => { id = fake.thread(cwd, { status: { type: "idle" } }).id; } });
+  const ask = (title: string) => fake.threads.get(id)!.turns.at(-1)!.items.push({ type: "agentMessage", id: `call_${title}`, text: title, phase: "final_answer", delivery: "async", questions: [{ title, options: ["Alpha", "Beta"] }] });
+  const now = async () => { await (adapter as any).refresh(); return (await adapter.list())[0]!; };
+  const turn = fake.begin(id, "Build it"); ask("For $you or @me?");
+  const item = await now();
+  assert.deepEqual([item.status, item.pendingQuestion, item.questionKind], ["waiting", true, "input"]);
+  const report = await adapter.report(id);
+  assert.match(report.question!, /^For \$you or @me\? Options: Alpha \/ Beta\.$/); assert.deepEqual(report.choices, ["Alpha", "Beta"]);
+  assert.deepEqual(await adapter.execute({ kind: "follow_up", itemId: id, message: "Beta", questionId: item.questionId! }, "k-1"), { ok: true });
+  const sent = fake.last("turn/steer");
+  assert.equal(sent.expectedTurnId, turn.id);
+  assert.equal(sent.input[0].text, `<send_user_message_question_reply>\n[{"answer":"Beta","question":"For \\u0024you or \\u0040me?","questionItemId":"[\\"request_user_input_async\\",\\"call_For \\u0024you or \\u0040me?\\",0]"}]\n</send_user_message_question_reply>`);
+  assert.equal((await now()).status, "running");
+  // Another, whose turn ends first: it carried on without the answer.
+  ask("Later?"); const later = await now(); assert.equal(later.pendingQuestion, true); assert.notEqual(later.questionId, item.questionId);
+  fake.threads.get(id)!.turns.at(-1)!.status = "completed"; fake.threads.get(id)!.turns.at(-1)!.completedAt = Math.floor(Date.now() / 1000);
+  assert.equal((await adapter.execute({ kind: "follow_up", itemId: id, message: "Alpha", questionId: later.questionId! }, "k-2") as any).error, ANSWERED);
+  assert.equal(fake.count("turn/steer"), 1); assert.equal(fake.count("turn/start"), 0);
+});
+
+test("a question asked without stopping isn't answered with answering off, nor in another Codex's window", async (t) => {
+  let id = "", there = "";
+  const asking = (turn: ReturnType<FakeCodex["turnOf"]>) => { turn.items.push({ type: "agentMessage", id: "call_1", text: "Which?", delivery: "async", questions: [{ title: "Which?" }] }); return turn; };
+  const { fake, adapter } = await setup(t, { platform: "darwin", policy: { answer: false }, before: (fake, cwd) => {
+    id = fake.thread(cwd, { status: { type: "active", activeFlags: [] }, turns: [asking(fake.turnOf("Go", null, undefined, "inProgress"))] }).id;
+    there = openElsewhere(fake, cwd, { turns: [asking(goingOn(fake, "Go"))] }).id;
+  } });
+  assert.match((await adapter.execute(follow(id, "This one"), "k-1") as any).error, /doesn't let 10 & 2 answer/);
+  assert.equal((await adapter.list()).find((i) => i.id === there)!.pendingQuestion, true);
+  assert.match((await adapter.execute(follow(there, "This one"), "k-2") as any).error, /answer it there/);
+  assert.equal(fake.count("turn/steer") + fake.count("thread/queue/add"), 0);
+});
+
 test("a session's own record says what it may do: the newest of its turns' settings and changes since", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "codex-settings-")), file = join(dir, "r.jsonl"); t.after(() => removeDir(dir));
   const managed = (...access: [string, string][]) => ({ type: "managed", file_system: { type: "restricted", entries: access.map(([kind, access]) => ({ path: { type: "special", value: { kind } }, access })) } });
