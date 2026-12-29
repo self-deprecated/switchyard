@@ -11,11 +11,12 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { TestContext } from "node:test";
-import { answersFor, CodexAdapter, daemonDisabled, messageIdFor, reachOf, trustedProjects, turnChecks, turnSettings, windowsSandbox } from "../src/codex/adapter.ts";
+import { answersFor, CodexAdapter, daemonDisabled, messageIdFor, trustedProjects, turnChecks, windowsSandbox } from "../src/codex/adapter.ts";
+import { reachOf, recordedReach, recordedSettings, turnSettings } from "../src/codex/settings.ts";
 import type { Policy } from "../src/policy.ts";
 import type { Action, LaunchProfile } from "../src/contract.ts";
 import { FakeCodex, HANG } from "./fixtures/codex/fake-daemon.ts";
-import { NODE, removeDir, SLOW } from "./fixtures/platform.ts";
+import { NODE, nodeBin, removeDir, SLOW } from "./fixtures/platform.ts";
 import { CodexRpc } from "../src/codex/rpc.ts";
 import { Local } from "../src/local.ts";
 import { ANSWERED } from "../src/util.ts";
@@ -43,7 +44,7 @@ const config = (fake: FakeCodex, text: string) =>
 // Codex's proxy (the way in on Windows) as the fake daemon's: `node proxy.mjs app-server proxy`.
 const PROXY = [NODE, fileURLToPath(new URL("./fixtures/codex/proxy.mjs", import.meta.url))];
 
-async function setup(t: TestContext, opts: { policy?: Partial<Policy>; acceptanceTimeoutMs?: number; before?: (fake: FakeCodex, cwd: string, root: string) => void; start?: boolean; transport?: "socket" | "proxy"; heartbeatMs?: number; autoStart?: boolean; platform?: NodeJS.Platform; now?: () => number; daemonStartMs?: number } = {}) {
+async function setup(t: TestContext, opts: { policy?: Partial<Policy>; acceptanceTimeoutMs?: number; own?: boolean; before?: (fake: FakeCodex, cwd: string, root: string) => void; start?: boolean; transport?: "socket" | "proxy"; heartbeatMs?: number; autoStart?: boolean; platform?: NodeJS.Platform; now?: () => number; daemonStartMs?: number } = {}) {
   const fake = await FakeCodex.start();
   // As a Windows computer whose Codex has its sandbox set up: without one, Codex won't edit on its own there, and the
   // adapter refuses such work (tested on its own below).
@@ -54,10 +55,11 @@ async function setup(t: TestContext, opts: { policy?: Partial<Policy>; acceptanc
   const policy: Policy = { brain: "wss://brain.invalid/connector", projects: [cwd], actions: ["follow_up", "settle", "snooze", "archive", "start_work"], maxRuntimeMode: "auto",
     claude: false, t3: false, codex: true, opencode: false, pi: false, steer: true, answer: true, limits: {}, worktreeBase: "HEAD", ...opts.policy };
   opts.before?.(fake, cwd, root);
+  if (opts.own) { await fake.stop(); await fake.listen(fake.ownPath); }
   const logs: string[] = [];
   const adapter = new CodexAdapter({ policy, codexHome: fake.home, db: join(root, "codex.db"), stateDir: join(root, "state"), log: (m) => logs.push(m),
     autoStart: opts.autoStart ?? false, acceptanceTimeoutMs: opts.acceptanceTimeoutMs ?? 1000 * SLOW, refreshMs: 60_000, codexCommand: PROXY, transport: opts.transport, heartbeatMs: opts.heartbeatMs, platform: opts.platform,
-    now: opts.now, daemonStartMs: opts.daemonStartMs });
+    now: opts.now, daemonStartMs: opts.daemonStartMs, ownServer: opts.own ?? false, nodeBin, entryScript: fileURLToPath(new URL("./fixtures/codex/turn.ts", import.meta.url)) });
   t.after(async () => { await adapter.close(); await fake.stop().catch(() => {}); removeDir(root); removeDir(fake.home); });
   if (opts.start !== false) await adapter.start();
   return { fake, adapter, cwd, root, policy, logs };
@@ -1302,4 +1304,180 @@ test("stop interrupts an active Codex turn and refuses an idle thread", async (t
   assert.deepEqual(fake.last("turn/interrupt"), { threadId: id, turnId: turn.id });
   // The idle notification can arrive before the interrupted turn replaces the previous completed one.
   await until(async () => (await adapter.list())[0]!.status === "cancelled");
+});
+
+// --- Sessions another Codex has open, and no daemon ---------------------------------------------------------------
+
+const WORKSPACE = { approval_policy: "on-request", approvals_reviewer: "user", sandbox_policy: { type: "workspace-write" } };
+/** A thread another Codex has open: its file with the settings it runs with, and the lock that Codex holds. */
+function openElsewhere(fake: FakeCodex, cwd: string, opts: Parameters<FakeCodex["thread"]>[1] = {}, settings: object = WORKSPACE) {
+  const t = fake.thread(cwd, { refuse: "writer", cliVersion: "0.180.0", ...opts });
+  fake.file(t, {}, JSON.stringify({ type: "turn_context", payload: settings }));
+  mkdirSync(join(fake.home, "thread-writer-locks"), { recursive: true });
+  writeFileSync(join(fake.home, "thread-writer-locks", `${t.id}.lock`), "");
+  return t;
+}
+/** As Codex tells of a turn another process runs: interrupted, with no end. */
+const goingOn = (fake: FakeCodex, prompt: string) => ({ ...fake.turnOf(prompt, null, undefined, "interrupted"), completedAt: null });
+
+test("a session open in another Codex gets a follow-up through Codex's queue, and it's sent once that Codex took it", async (t) => {
+  let id = "";
+  const { fake, adapter } = await setup(t, { before: (fake, cwd) => { id = openElsewhere(fake, cwd, { takes: true }).id; } });
+  assert.deepEqual(await adapter.execute(follow(id, "And a reset button."), "k-q"), { ok: true });
+  assert.equal(fake.last("thread/queue/add").clientUserMessageId, messageIdFor("k-q"));
+  assert.equal(fake.count("turn/start"), 0, "never a second writer");
+  assert.equal(fake.count("thread/queue/delete"), 0);
+  assert.deepEqual(await adapter.execute(follow(id, "And a reset button."), "k-q"), { ok: true });
+  assert.equal(fake.count("thread/queue/add"), 1);
+});
+
+test("a queued follow-up that Codex doesn't take is taken back, and said not sent; one gone from the queue unseen is unknown", async (t) => {
+  let id = "", gone = "";
+  const { fake, adapter } = await setup(t, { acceptanceTimeoutMs: 300, before: (fake, cwd) => { id = openElsewhere(fake, cwd).id; gone = openElsewhere(fake, cwd).id; } });
+  const r: any = await adapter.execute(follow(id, "Go on."), "k-1");
+  assert.equal(r.ok, false); assert.equal(r.unknown, undefined); assert.match(r.error, /nothing was sent/);
+  assert.deepEqual(fake.threads.get(id)!.queue, []);
+  fake.handlers["thread/queue/delete"] = () => ({ deleted: false });
+  assert.equal((await adapter.execute(follow(gone, "Go on."), "k-2") as any).unknown, true);
+});
+
+test("a follow-up taken back just as a turn starts there is unknown, not said unsent", async (t) => {
+  let id = "", failed = "";
+  const { fake, adapter } = await setup(t, { acceptanceTimeoutMs: 300, before: (fake, cwd) => { id = openElsewhere(fake, cwd).id; failed = openElsewhere(fake, cwd).id; } });
+  fake.handlers["thread/queue/delete"] = () => { fake.threads.get(id)!.turns.push(goingOn(fake, "")); return { deleted: true }; };
+  assert.equal((await adapter.execute(follow(id, "Go on."), "k-1") as any).unknown, true);
+  // Nor is one whose taking back failed.
+  fake.handlers["thread/queue/delete"] = () => { throw new Error("queue storage failed"); };
+  assert.equal((await adapter.execute(follow(failed, "Go on."), "k-2") as any).unknown, true);
+});
+
+test("a session open in another Codex isn't sent to with steering off, nor when it may do more there than the ceiling", async (t) => {
+  let id = "", full = "", bare = "";
+  const before = (fake: FakeCodex, cwd: string) => {
+    id = openElsewhere(fake, cwd, { takes: true }).id;
+    full = openElsewhere(fake, cwd, { takes: true }, { approval_policy: "never", approvals_reviewer: "user", permission_profile: { type: "disabled" }, sandbox_policy: { type: "danger-full-access" } }).id;
+    bare = openElsewhere(fake, cwd, { takes: true }).id; writeFileSync(fake.threads.get(bare)!.path!, "{}\n");
+  };
+  const a = await setup(t, { before });
+  for (const at of [full, bare]) assert.match((await a.adapter.execute(follow(at, "Go."), `k-${at}`) as any).error, /more there than this computer/);
+  assert.equal(a.fake.count("thread/queue/add"), 0);
+  const b = await setup(t, { policy: { steer: false }, before });
+  assert.match((await b.adapter.execute(follow(id, "Go."), "k") as any).error, /doesn't let 10 & 2 send to open sessions/);
+  assert.equal(b.fake.count("thread/queue/add"), 0);
+});
+
+test("a turn another Codex runs is running, takes a follow-up in its queue, and can't be stopped from here", async (t) => {
+  let id = "", stopped = "", old = "";
+  const { fake, adapter } = await setup(t, { platform: "darwin", acceptanceTimeoutMs: 300, policy: { actions: ["follow_up", "stop"] }, before: (fake, cwd) => {
+    id = openElsewhere(fake, cwd, { turns: [goingOn(fake, "Long work")] }).id;
+    stopped = openElsewhere(fake, cwd, { turns: [fake.turnOf("Stop it", null, undefined, "interrupted")] }).id;
+    old = openElsewhere(fake, cwd, { cliVersion: "0.148.0", turns: [goingOn(fake, "Long work")] }).id;
+  } });
+  const status = async (at: string) => (await adapter.list()).find((i) => i.id === at)!.status;
+  assert.equal(await status(id), "running");
+  assert.equal(await status(stopped), "cancelled");
+  assert.match((await adapter.execute({ kind: "stop", itemId: id }, "k-s") as any).error, /can't reach\. Stop it there/);
+  assert.deepEqual(await adapter.execute(follow(id, "Then the docs."), "k-1"), { ok: true });
+  assert.equal(fake.threads.get(id)!.queue!.length, 1);
+  assert.match((await adapter.execute(follow(old, "Then the docs."), "k-2") as any).error, /nothing was sent/, "0.148.0 doesn't take what others queue");
+  // Its end leaves the thread's date as it was: seconds.
+  Object.assign(fake.threads.get(id)!.turns[0]!, { status: "completed", completedAt: Math.floor(Date.now() / 1000) });
+  await (adapter as any).refresh();
+  assert.equal(await status(id), "completed");
+});
+
+test("what a turn another Codex runs has said so far is progress, never its reply", async (t) => {
+  let id = "";
+  const { adapter } = await setup(t, { platform: "darwin", before: (fake, cwd) => {
+    const going = goingOn(fake, "Long work"); going.items.push({ type: "agentMessage", id: "m1", text: "Looking around." });
+    id = openElsewhere(fake, cwd, { turns: [fake.turnOf("Before", "Did that."), going] }).id;
+  } });
+  const r = await adapter.report(id);
+  assert.deepEqual([r.text, r.progress], ["Did that.", "Looking around."]);
+});
+
+test("with no daemon, a lock file left by a killed Codex never passes for one that has the session open", async (t) => {
+  let id = "";
+  const { fake, adapter } = await setup(t, { own: true, platform: "darwin", before: (fake, cwd) => { id = openElsewhere(fake, cwd, { refuse: undefined, turns: [goingOn(fake, "Long work")] }).id; } });
+  assert.deepEqual(await adapter.execute(follow(id, "Go on."), "k-1"), { ok: true });
+  assert.equal(fake.count("thread/queue/add"), 0); assert.equal(fake.count("turn/start"), 1);
+});
+
+test("on Linux and Windows, a lock file nothing holds (its Codex was killed) isn't a running turn", { skip: process.platform === "darwin" }, async (t) => {
+  let id = "";
+  const { adapter } = await setup(t, { before: (fake, cwd) => { id = openElsewhere(fake, cwd, { turns: [goingOn(fake, "Long work")] }).id; } });
+  assert.equal((await adapter.list()).find((i) => i.id === id)!.status, "cancelled");
+});
+
+test("with no daemon, an app-server of our own lists and reads, and a closed session goes on in a process of its own, capped", async (t) => {
+  let id = "";
+  const { fake, adapter, logs } = await setup(t, { own: true, policy: { maxRuntimeMode: "approval-required", actions: ["follow_up", "stop"] }, before: (fake, cwd) => { id = fake.thread(cwd, { reply: "Done." }).id; } });
+  assert.equal(adapter.connected(), true, logs.join());
+  assert.equal((await adapter.report(id)).text, "Done.");
+  assert.deepEqual(await adapter.execute(follow(id, "Go on."), "k-1"), { ok: true });
+  assert.equal(readFileSync(join(fake.home, "own-starts"), "utf8").trim().split("\n").length, 2, "the reader, and the turn's own");
+  const p = fake.last("turn/start");
+  assert.equal(p.clientUserMessageId, messageIdFor("k-1"));
+  assert.equal(p.sandboxPolicy.type, "readOnly");
+  // What it asks for with nobody there is declined, never granted.
+  fake.ask(id, "item/commandExecution/requestApproval", { command: "rm -rf /" });
+  await until(() => fake.answers.length > 0);
+  assert.deepEqual(fake.answers, [{ method: "item/commandExecution/requestApproval", result: { decision: "decline" } }]);
+  // Its process ends once it's idle, letting go of the session.
+  const pid = (adapter as any).ownRun(id); assert.ok(pid);
+  fake.finish(id, "Went on.");
+  await until(() => (adapter as any).ownRun(id) === null, 8000 * SLOW);
+  assert.equal(fake.connections, 1);
+});
+
+test("with no daemon, a turn of ours is stopped by ending its process, and new work starts there with its name and plan mode", async (t) => {
+  const { fake, adapter } = await setup(t, { own: true, policy: { actions: ["follow_up", "start_work", "stop"] }, before: (fake, cwd) => { fake.thread(cwd); } });
+  const r: any = await adapter.execute({ kind: "start_work", placeId: adapter.places()[0]?.id ?? "", message: "Plan it", title: "A plan", profile: { runtimeMode: "auto-accept-edits", interactionMode: "plan", workspace: "checkout" } } as any, "k-1");
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(fake.last("thread/start").sandbox, "workspace-write");
+  assert.equal(fake.last("turn/start").collaborationMode.mode, "plan");
+  await until(() => fake.threads.get(r.itemId)!.name === "A plan");
+  await (adapter as any).refresh();
+  assert.deepEqual(await adapter.execute({ kind: "stop", itemId: r.itemId }, "k-2"), { ok: true });
+  await until(() => fake.connections === 1, 8000 * SLOW);
+});
+
+test("with no daemon, a session another Codex turns out to have open gets its follow-up through the queue", async (t) => {
+  let id = "";
+  const { fake, adapter } = await setup(t, { own: true, before: (fake, cwd) => { id = openElsewhere(fake, cwd, { takes: true }).id; } });
+  assert.deepEqual(await adapter.execute(follow(id, "Go on."), "k-1"), { ok: true });
+  assert.equal(fake.count("turn/start"), 0); assert.equal(fake.count("thread/queue/add"), 1);
+});
+
+test("reading with an app-server of our own, the daemon is moved to once there is one", async (t) => {
+  let id = "";
+  const { fake, adapter, logs } = await setup(t, { own: true, before: (fake, cwd) => { id = fake.thread(cwd).id; } });
+  const daemon = await FakeCodex.start(fake.home); t.after(() => daemon.stop());
+  for (const x of fake.threads.values()) daemon.threads.set(x.id, x);
+  await (adapter as any).lookForDaemon();
+  assert.equal(adapter.connected(), true);
+  assert.match(logs.at(-1)!, /^codex: connected/);
+  assert.deepEqual((await adapter.list()).map((i) => i.id), [id]);
+  await until(() => fake.connections === 0);
+});
+
+test("a session's own record says what it may do: the newest of its turns' settings and changes since", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "codex-settings-")), file = join(dir, "r.jsonl"); t.after(() => removeDir(dir));
+  const managed = (...access: [string, string][]) => ({ type: "managed", file_system: { type: "restricted", entries: access.map(([kind, access]) => ({ path: { type: "special", value: { kind } }, access })) } });
+  const line = (type: string, payload: object) => JSON.stringify({ type, payload }) + "\n";
+  const pad = line("response_item", { text: `"turn_context" ${"é".repeat(1_200_000)}` });
+  writeFileSync(file, line("turn_context", { ...WORKSPACE, n: 1 }) + pad);
+  assert.equal(recordedSettings(file).n, 1, "past a long line, over several reads");
+  writeFileSync(file, line("turn_context", WORKSPACE) + line("event_msg", { type: "thread_settings_applied", thread_settings: { n: 2 } }) + pad);
+  assert.equal(recordedSettings(file).n, 2);
+  writeFileSync(file, pad); assert.equal(recordedSettings(file), null);
+  assert.equal(recordedSettings(join(dir, "none")), null);
+  const reach = (permission_profile: object | undefined, more: object = {}) => recordedReach({ approval_policy: "on-request", approvals_reviewer: "user", permission_profile, ...more });
+  assert.equal(reach(managed(["root", "read"])), "approval-required");
+  assert.equal(reach(managed(["root", "read"], ["slash_tmp", "write"])), "auto-accept-edits");
+  assert.equal(reach(managed(["root", "read"], ["slash_tmp", "write"]), { approvals_reviewer: "auto_review" }), "auto");
+  assert.equal(reach(managed(["root", "write"])), "full-access");
+  assert.equal(reach({ type: "disabled" }), "full-access"); assert.equal(reach({ type: "external" }), "full-access");
+  assert.equal(reach(undefined, { sandbox_policy: { type: "read-only" } }), "approval-required");
+  assert.equal(reach(undefined, { sandbox_policy: { type: "danger-full-access" } }), "full-access"); assert.equal(reach(undefined), "full-access");
 });

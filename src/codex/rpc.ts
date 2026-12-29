@@ -5,6 +5,8 @@
 //   us → Codex:  {id, method, params} · {method, params} · {id, result} / {id, error} (answers to its requests)
 //   Codex → us:  {id, result} / {id, error} · {method, params} (notifications) · {id, method, params} (its requests:
 //                approvals and questions, `currentTime/read`)
+// Where no daemon runs, the same over the stdin and stdout of an app-server of this program's own, a frame a line.
+import type { ChildProcess } from "node:child_process";
 import type { Duplex } from "node:stream";
 import { WebSocket } from "ws";
 
@@ -43,10 +45,12 @@ export type ConnectOptions = {
   heartbeatMs?: number;
 };
 
+/** What carries the frames: the daemon's WebSocket, or an app-server's own stdin and stdout. */
+type Wire = { send: (frame: string) => boolean; close: () => void };
 type Pending = { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: NodeJS.Timeout };
 
 export class CodexRpc {
-  private readonly ws: WebSocket;
+  private wire!: Wire;
   private readonly opts: ConnectOptions;
   private nextId = 1;
   private readonly pending = new Map<number, Pending>();
@@ -54,9 +58,11 @@ export class CodexRpc {
   private readonly closeListeners: ((e: Error) => void)[] = [];
   init: Initialized = {};
 
-  private constructor(ws: WebSocket, opts: ConnectOptions) {
-    this.ws = ws;
-    this.opts = opts;
+  private constructor(opts: ConnectOptions) { this.opts = opts; }
+
+  private overSocket(ws: WebSocket): this {
+    const opts = this.opts;
+    this.wire = { send: (frame) => { if (ws.readyState !== WebSocket.OPEN) return false; ws.send(frame); return true; }, close: () => ws.close() };
     ws.on("message", (data) => this.onFrame(String(data)));
     ws.on("close", (code) => this.fail(new Error(`Codex closed the connection (${code})`)));
     ws.on("error", (err) => this.fail(err));
@@ -71,6 +77,26 @@ export class CodexRpc {
       beat.unref();
       ws.on("close", () => clearInterval(beat));
     }
+    return this;
+  }
+  private overStdio(child: ChildProcess): this {
+    const input = child.stdin!;
+    // Its input ending is what stops an app-server: it ends any turn it runs, and lets go of its threads, then exits.
+    this.wire = { send: (frame) => input.writable && (input.write(frame + "\n"), true), close: () => { input.end(); } };
+    input.on("error", (e) => this.fail(e));
+    child.on("error", (e) => this.fail(e));
+    child.on("exit", (code) => this.fail(new Error(`Codex's app-server stopped (${code})`)));
+    // Split on LF only: a JSON string may hold U+2028, which a line reader would split on.
+    let parts: Buffer[] = [];
+    child.stdout!.on("data", (chunk: Buffer) => {
+      for (let i = chunk.indexOf(10); i !== -1; i = chunk.indexOf(10)) {
+        const line = Buffer.concat([...parts, chunk.subarray(0, i)]).toString("utf8");
+        parts = []; chunk = chunk.subarray(i + 1);
+        this.onFrame(line);
+      }
+      if (chunk.length) parts.push(chunk);
+    });
+    return this;
   }
 
   /**
@@ -89,19 +115,25 @@ export class CodexRpc {
       ws.once("unexpected-response", (_req, r) => settle(() => { ws.terminate(); reject(new Error(`Codex refused the connection (HTTP ${r.statusCode})`)); }));
       ws.once("error", (e) => settle(() => reject(e)));
     });
-    const rpc = new CodexRpc(ws, opts);
+    return new CodexRpc(opts).overSocket(ws).handshake();
+  }
+  /** The same over an app-server started for this (`codex app-server`, its stdin and stdout piped), which ends with it. */
+  static over(child: ChildProcess, opts: ConnectOptions): Promise<CodexRpc> { return new CodexRpc(opts).overStdio(child).handshake(); }
+
+  private async handshake(): Promise<this> {
+    const opts = this.opts;
     try {
-      rpc.init = await rpc.request<Initialized>("initialize", {
+      this.init = await this.request<Initialized>("initialize", {
         clientInfo: { name: opts.clientName, title: opts.clientTitle, version: opts.version },
         // `requestAttestation` is required from 0.167 on; Driver never generates attestations.
         capabilities: { experimentalApi: true, requestAttestation: false, optOutNotificationMethods: opts.optOut ?? [] },
       }, opts.timeoutMs ?? 10_000);
-      rpc.send({ method: "initialized" });
+      this.send({ method: "initialized" });
     } catch (e) {
-      rpc.close();
+      this.close();
       throw e;
     }
-    return rpc;
+    return this;
   }
 
   get closed(): boolean { return this.closedError !== null; }
@@ -133,13 +165,11 @@ export class CodexRpc {
 
   close() {
     this.fail(new Error("closed"));
-    try { this.ws.close(); } catch { /* already closing */ }
+    try { this.wire.close(); } catch { /* already closing */ }
   }
 
   private send(frame: object): boolean {
-    if (this.ws.readyState !== WebSocket.OPEN) return false;
-    this.ws.send(JSON.stringify(frame));
-    return true;
+    return this.wire.send(JSON.stringify(frame));
   }
 
   private onFrame(text: string) {

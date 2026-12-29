@@ -1,5 +1,8 @@
-// The Codex CLI as a work system, through its shared app-server daemon (measured on codex-cli 0.167.0): threads are
-// items, read with `thread/list` and `thread/turns/list`; live state comes from the daemon's global notifications.
+// The Codex CLI as a work system, through its shared app-server daemon (measured on codex-cli 0.167.0 and 0.180.0):
+// threads are items, read with `thread/list` and `thread/turns/list`; live state comes from the daemon's global
+// notifications. Where no daemon runs, an app-server of our own reads the same files (`startOwn`), and a turn runs in a
+// process of its own (`launch`). A session another Codex has open (a terminal without the daemon, an editor's or the
+// desktop app's) is read from its file, and sent to through Codex's own queue (`queue`).
 // Writes, after the user's spoken yes: a follow-up steers a running turn (`turn/steer`), starts a turn in a thread
 // something has open, or loads one nothing has open and starts a turn there (`thread/resume` + `turn/start`); new work
 // is `thread/start` + `turn/start`; a question Codex asks (`item/tool/requestUserInput`) is answered. Commands Codex
@@ -14,7 +17,7 @@ import { basename, isAbsolute, join, resolve } from "node:path";
 import { Duplex } from "node:stream";
 import type { Action, ActionKind, Adapter, Checks, FirstAsk, ItemStatus, CodingModel, PastReply, Place, Receipt, Report, WorkItem } from "../contract.ts";
 import { checksIn, receipts, stepsOf, Tested, type OwnChecks, type Step } from "../checks.ts";
-import { allows, answers, ceilingFor, ceilingRefusal, registeredPlaces, RUNTIME_MODES, steers, viewCheck, visible, withinCeiling } from "../policy.ts";
+import { allows, answers, ceilingFor, ceilingRefusal, registeredPlaces, steers, viewCheck, visible, withinCeiling } from "../policy.ts";
 import type { Policy, ProjectCheck, RuntimeMode } from "../policy.ts";
 import { NO_OVERLAY, Store } from "../claude/store.ts";
 import { t3Cwd } from "../claude/transcript.ts";
@@ -24,9 +27,13 @@ import { addWorktree, EARLIER_MAX, earlierThan, firstAsk, folderOf, gitRoot, gro
 import { ANSWERED, choicesOf, goAhead, promptRefusal } from "../util.ts";
 import { digestOf, newest, type Write } from "../typed.ts";
 import { VERSION } from "../version.ts";
+import { spawn, type ChildProcess } from "node:child_process";
 import { execFileCommand, spawnCommand } from "../command.ts";
 import { CodexRpc, ConnectionError, RpcError } from "./rpc.ts";
-import type { ServerRequest } from "./rpc.ts";
+import type { ConnectOptions, ServerRequest } from "./rpc.ts";
+import { above, capFor, reachOf, recordedReach, recordedSettings, SETTINGS } from "./settings.ts";
+import type { Said, Turn as OwnTurn } from "./turn.ts";
+import { pidState, procStart } from "../claude/registry.ts";
 
 export type Options = {
   client?: { name: string; title: string; version: string };
@@ -54,6 +61,11 @@ export type Options = {
   acceptanceTimeoutMs?: number;
   /** False: never start Codex's daemon when it isn't running (tests); it's also off when Codex's own config turns it off. */
   autoStart?: boolean;
+  /** False: with no daemon, never run an app-server of our own to read and continue sessions with. As `autoStart` by default. */
+  ownServer?: boolean;
+  /** What runs a turn where there's no daemon: `<nodeBin> <entryScript> codex-turn` (this Node and the connector's own command by default). */
+  nodeBin?: string;
+  entryScript?: string;
   /** How often the thread list is read again besides the daemon's notifications (30 s). */
   refreshMs?: number;
   /** Through the proxy: how often the connection is checked for a daemon that went away (15 s). */
@@ -72,7 +84,7 @@ export type Options = {
 type Thread = {
   id: string; name: string | null; preview: string; cwd: string; createdAt?: number; updatedAt: number; ephemeral?: boolean;
   status: { type: "notLoaded" | "idle" | "systemError" | "active"; activeFlags?: string[] };
-  originator?: string | null; source?: unknown; threadSource?: string | null; parentThreadId?: string | null;
+  originator?: string | null; path?: string | null; cliVersion?: string; source?: unknown; threadSource?: string | null; parentThreadId?: string | null;
 };
 type Item = { type: string; id: string; text?: string; phase?: string | null; clientId?: string | null; content?: { type: string; text?: string }[]; startedAtMs?: number | null };
 type Turn = { id: string; status: "completed" | "interrupted" | "failed" | "inProgress"; items: Item[]; startedAt: number | null; completedAt: number | null };
@@ -131,6 +143,7 @@ const APPROVALS = new Set(["item/commandExecution/requestApproval", "item/fileCh
 const UNKNOWN: Receipt = { ok: false, unknown: true, error: "I can't tell whether Codex received that. 10 & 2 won't send it again." };
 const NO_STEERING = "It's open in Codex, and this computer doesn't let 10 & 2 send to open sessions.";
 const NO_ANSWERS = "Codex is asking a question, and this computer doesn't let 10 & 2 answer them. Answer it in Codex.";
+const ELSEWHERE = "That session is open in a Codex window 10 & 2 can't reach.";
 const NOT_CONNECTED = "Codex isn't connected right now.";
 const NO_SUCH_MODEL = "Codex doesn't offer that model now.";
 /**
@@ -148,6 +161,8 @@ const TURNS_MS = 20_000;
 const MODELS_MS = 3600_000;
 const REUSED = "That operation key was already used for different words or settings.";
 const REFUSED = "Codex didn't take that. Nothing was sent.";
+/** Whether a thread no server here has loaded has a newest turn with no end, which Codex then calls interrupted (0.180.0). */
+const unended = (t: Thread, turn: Turn | undefined) => t.status.type === "notLoaded" && !!turn && !turn.completedAt && ["interrupted", "inProgress"].includes(turn.status);
 const NO_SANDBOX = "Codex can't edit on its own here until its Windows sandbox is set up. Set it up in Codex, then try again.";
 
 const hash = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -162,36 +177,6 @@ export function messageIdFor(key: string): string {
 }
 const iso = (unixSeconds: number | null | undefined) => typeof unixSeconds === "number" && unixSeconds > 0 ? new Date(unixSeconds * 1000).toISOString() : null;
 const text = (t: string) => [{ type: "text", text: t, text_elements: [] }];
-
-/**
- * What each runtime mode runs with in Codex, as T3 Code maps them: approval-required asks before anything not known to be
- * safe and can't write; auto-accept-edits writes in the workspace and asks to go further; auto is the same with Codex's
- * own reviewer answering those asks; full-access never asks and has no sandbox.
- */
-export const SETTINGS: Record<RuntimeMode, { approvalPolicy: string; sandbox: string; approvalsReviewer: string }> = {
-  "approval-required": { approvalPolicy: "untrusted", sandbox: "read-only", approvalsReviewer: "user" },
-  "auto-accept-edits": { approvalPolicy: "on-request", sandbox: "workspace-write", approvalsReviewer: "user" },
-  auto: { approvalPolicy: "on-request", sandbox: "workspace-write", approvalsReviewer: "auto_review" },
-  "full-access": { approvalPolicy: "never", sandbox: "danger-full-access", approvalsReviewer: "user" },
-};
-const SANDBOX_POLICY: Record<string, object> = {
-  "read-only": { type: "readOnly", networkAccess: false },
-  "workspace-write": { type: "workspaceWrite", writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false },
-  "danger-full-access": { type: "dangerFullAccess" },
-};
-/** The turn overrides that make a thread run as `mode`. */
-export const turnSettings = (mode: RuntimeMode) => ({ approvalPolicy: SETTINGS[mode].approvalPolicy, approvalsReviewer: SETTINGS[mode].approvalsReviewer, sandboxPolicy: SANDBOX_POLICY[SETTINGS[mode].sandbox] });
-/**
- * Which runtime mode a thread's settings (as `thread/resume` reports them) amount to: what it can do without asking
- * the user. Anything Driver doesn't recognise counts as full access, so it's capped.
- */
-export function reachOf(approvalPolicy: unknown, sandbox: any, reviewer: unknown): RuntimeMode {
-  const type = sandbox?.type;
-  if (type === "readOnly") return reviewer === "user" || approvalPolicy === "never" ? "approval-required" : "auto";
-  if (type === "workspaceWrite") return reviewer === "user" || approvalPolicy === "never" ? "auto-accept-edits" : "auto";
-  return "full-access";
-}
-const above = (a: RuntimeMode, b: RuntimeMode) => RUNTIME_MODES.indexOf(a) > RUNTIME_MODES.indexOf(b);
 
 const plain = (s: string) => ` ${s.replace(/\([^)]*\)/g, " ").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim()} `;
 type Question = { id: string; question: string; isOther?: boolean; options?: { label: string }[] | null };
@@ -284,6 +269,9 @@ export class CodexAdapter implements Adapter {
   private refreshTimer: NodeJS.Timeout | null = null;
   /** When the last start of Codex's daemon ended: the next waits a minute from then. */
   private daemonEndedAt = 0;
+  /** Whether the connection is to an app-server of our own, there being no daemon, and when one last couldn't be started. */
+  private alone = false;
+  private aloneFailedAt = 0;
   private refreshing: Promise<void> | null = null;
   private again = false;
   private readonly threads = new Map<string, Thread>();
@@ -332,7 +320,7 @@ export class CodexAdapter implements Adapter {
   async start(): Promise<void> {
     if (this.closed) throw new Error("Codex adapter is closed");
     await this.connect();
-    this.refreshTimer = setInterval(() => void this.refresh(), this.opts.refreshMs ?? 30_000); this.refreshTimer.unref();
+    this.refreshTimer = setInterval(() => { void this.lookForDaemon(); void this.refresh(); }, this.opts.refreshMs ?? 30_000); this.refreshTimer.unref();
     this.modelsTimer = setInterval(() => void this.readModels(), MODELS_MS); this.modelsTimer.unref();
   }
   get isLoaded(): boolean { return this.loaded; }
@@ -358,6 +346,8 @@ export class CodexAdapter implements Adapter {
       const missing = ["ENOENT", "ECONNREFUSED"].includes((e as NodeJS.ErrnoException)?.code ?? "")
         || (this.proxy && !(e instanceof RpcError) && !(e instanceof ConnectionError));
       if (missing && await this.startDaemon()) return this.attempt();
+      const own = missing ? await this.startOwn() : null;
+      if (own) return this.adopt(own, true);
       // Looking for the socket again is nearly free: every second, so it's fresh as soon as the daemon is back, and less often
       // once it's away for longer than a restart. Said once, not each time. Anything else keeps backing off, such as a
       // socket file nothing answers behind (Windows), where each try starts Codex's proxy.
@@ -371,10 +361,14 @@ export class CodexAdapter implements Adapter {
       this.retry();
       return;
     }
+    return this.adopt(rpc, false);
+  }
+  private async adopt(rpc: CodexRpc, alone: boolean): Promise<void> {
     if (this.closed) { rpc.close(); return; }
+    this.alone = alone;
     this.rpc = rpc; this.retryMs = 1000; this.missing = 0;
     this.held.clear(); this.subscribed.clear();
-    this.opts.log(`codex: connected (${(rpc.init.userAgent ?? "unknown version").split(" ")[0]})`);
+    this.opts.log(`codex: ${alone ? "no daemon runs, so reading with an app-server of our own" : "connected"} (${(rpc.init.userAgent ?? "unknown version").split(" ")[0]})`);
     rpc.onClose((err) => {
       if (this.rpc !== rpc) return;
       this.rpc = null;
@@ -396,13 +390,43 @@ export class CodexAdapter implements Adapter {
     // The proxy would only say it can't connect: no socket is no daemon, which starts it (attempt). Not existsSync: on
     // Windows it stats the file, which Node can't do for a socket's (EACCES), so it's false while the daemon runs.
     try { if (this.proxy) accessSync(this.socketPath); } catch { return Promise.reject(Object.assign(new Error("its daemon isn't running"), { code: "ENOENT" })); }
-    return CodexRpc.connect(this.proxy ? () => this.proxied() : this.socketPath, {
-      clientName: this.opts.client?.name ?? "switchyard", clientTitle: this.opts.client?.title ?? "Switchyard", version: this.opts.client?.version ?? VERSION, heartbeatMs: this.proxy ? this.opts.heartbeatMs ?? 15_000 : undefined, timeoutMs: this.opts.connectTimeoutMs,
+    return CodexRpc.connect(this.proxy ? () => this.proxied() : this.socketPath, { ...this.connection, heartbeatMs: this.proxy ? this.opts.heartbeatMs ?? 15_000 : undefined });
+  }
+  private get client() { return { clientName: this.opts.client?.name ?? "switchyard", clientTitle: this.opts.client?.title ?? "Switchyard", version: this.opts.client?.version ?? VERSION }; }
+  private get connection(): ConnectOptions {
+    return {
+      ...this.client, timeoutMs: this.opts.connectTimeoutMs,
       optOut: ["item/agentMessage/delta", "item/reasoning/textDelta", "item/reasoning/summaryTextDelta", "item/commandExecution/outputDelta",
         "item/fileChange/outputDelta", "item/plan/delta", "thread/tokenUsage/updated", "account/rateLimits/updated"],
       onNotification: (m, p) => this.onNotification(m, p),
       onRequest: (r) => this.onRequest(r),
-    });
+    };
+  }
+  /**
+   * With no daemon, and none to be started: an app-server of our own (`codex app-server`, over its stdin and stdout),
+   * which reads every session from Codex's files as the daemon does. No session is ever loaded into it, since it would end
+   * their turns as it stops: those run in a process of their own (`launch`). Null when Codex can't be run, asked again
+   * a minute later.
+   */
+  private async startOwn(): Promise<CodexRpc | null> {
+    if (!(this.opts.ownServer ?? this.opts.autoStart !== false) || this.closed || this.now() - this.aloneFailedAt < 60_000) return null;
+    try {
+      return await CodexRpc.over(spawnCommand(...this.codex(["app-server"]), { stdio: ["pipe", "pipe", "ignore"], env: this.env, cwd: this.codexHome }), this.connection);
+    } catch (e) {
+      this.aloneFailedAt = this.now();
+      this.opts.log(`codex: couldn't run an app-server of our own (${(e as Error).message})`);
+      return null;
+    }
+  }
+  /** While reading with our own app-server: moves to the daemon once there is one, between writes. */
+  private async lookForDaemon() {
+    if (!this.alone || this.connecting || this.writes.size) return;
+    const own = this.rpc, daemon = await this.open().catch(() => null);
+    if (!daemon) return;
+    if (this.rpc !== own || this.writes.size) { daemon.close(); return; }
+    this.connecting = this.adopt(daemon, false).finally(() => { this.connecting = null; });
+    own?.close();
+    await this.connecting;
   }
   private get env() { return { ...process.env, CODEX_HOME: this.codexHome }; }
   private codex(args: string[]): [string, string[]] {
@@ -566,7 +590,7 @@ export class CodexAdapter implements Adapter {
    * says what it always did.
    */
   private async askAlone(rpc: CodexRpc, id: string, cutoff: number): Promise<Thread | null> {
-    let t: Thread & { path?: string | null } | undefined;
+    let t: Thread | undefined;
     try {
       const r: any = await rpc.request("thread/list", { limit: 1, sortKey: "updated_at", sortDirection: "desc", modelProviders: [], archived: false, includedThreadIds: [id], useStateDbOnly: true });
       t = r?.data?.[0];
@@ -584,11 +608,15 @@ export class CodexAdapter implements Adapter {
     if (t.status.type !== "notLoaded") return t;
     try { return t.updatedAt >= cutoff && Math.abs(statSync(t.path).mtimeMs / 1000 - t.updatedAt) < 5 ? t : null; } catch { return null; }
   }
-  /** Listed threads whose turns aren't read as they are now: each looked at only when it's next, as it may change meanwhile. */
+  /**
+   * Listed threads whose turns aren't read as they are now, or that no server here runs with a turn that hadn't ended:
+   * nothing tells of its end, and Codex dates a thread in whole seconds, so that can leave the date as it was. Each is
+   * looked at only when it's next, as it may change meanwhile.
+   */
   private *unread(): Generator<string> {
     for (const t of this.threads.values()) {
       const cached = this.turns.get(t.id);
-      if ((!this.opts.only || t.id === this.opts.only) && this.listed(t) && (!cached || cached.at !== t.updatedAt || cached.status !== t.status.type)) yield t.id;
+      if ((!this.opts.only || t.id === this.opts.only) && this.listed(t) && (!cached || cached.at !== t.updatedAt || cached.status !== t.status.type || unended(t, cached.turns[0]))) yield t.id;
     }
   }
   /** The reads of several threads' turns, one lot after another, so that `TURNS_AT_ONCE` is the most there are. */
@@ -670,6 +698,22 @@ export class CodexAdapter implements Adapter {
   private stateOf(t: Thread): string {
     return this.waitingFlag(t) ?? (t.status.type === "active" || t.status.type === "systemError" ? t.status.type : "still");
   }
+  /**
+   * Whether a session no server here has loaded is at work in a Codex of its own: a terminal without the daemon, an
+   * editor's or the desktop app's. From outside, Codex calls its turn interrupted, but with no end, which a turn that
+   * really was has (0.180.0); and that Codex holds the session's lock. A killed one leaves the lock's file: Linux says
+   * whether it's held, Windows won't have a held one read, and on macOS the file goes when a Codex next starts.
+   */
+  private elsewhere(t: Thread, turn: Turn | undefined): boolean {
+    if (!unended(t, turn)) return false;
+    const lock = join(this.codexHome, "thread-writer-locks", `${t.id}.lock`);
+    try {
+      const { ino } = statSync(lock);
+      if (this.platform === "linux") return readFileSync("/proc/locks", "utf8").split("\n").some((l) => l.includes(`:${ino} `));
+      if (this.platform === "win32") { readFileSync(lock); return false; }
+      return true;
+    } catch (e) { return (e as NodeJS.ErrnoException).code === "EBUSY"; }
+  }
   private waitingFlag(t: Thread): string | null {
     const flags = t.status.type === "active" ? t.status.activeFlags ?? [] : [];
     return flags.includes("waitingOnUserInput") ? "question" : flags.includes("waitingOnApproval") ? "approval" : null;
@@ -724,12 +768,14 @@ export class CodexAdapter implements Adapter {
       if (overlay.archived) continue;
       let project = groups.get(t.cwd);
       if (project === undefined) groups.set(t.cwd, project = group(t.cwd, seen));
-      const turns = this.turns.get(t.id)?.turns ?? [];
+      let turns = this.turns.get(t.id)?.turns ?? [];
+      const elsewhere = this.elsewhere(t, turns[0]);
+      if (elsewhere) turns = [{ ...turns[0]!, status: "inProgress" }, ...turns.slice(1)];
       const finished = turns.find((x) => x.status !== "inProgress");
       const lastRunAt = iso(finished?.completedAt ?? null);
       const flag = this.waitingFlag(t), held = this.held.get(t.id);
       const pending = !!flag || !!held;
-      const status: ItemStatus = pending ? "waiting" : t.status.type === "active" || subagents.length > 0 ? "running" : t.status.type === "systemError" ? "failed"
+      const status: ItemStatus = pending ? "waiting" : t.status.type === "active" || subagents.length > 0 || elsewhere ? "running" : t.status.type === "systemError" ? "failed"
         : turns[0]?.status === "completed" ? "completed" : turns[0]?.status === "failed" ? "failed" : turns[0]?.status === "interrupted" ? "cancelled" : "idle";
       const questionId = held ? heldId(held)
         : flag ? hash(`${t.id}:${turns.find((x) => x.status === "inProgress")?.id ?? t.updatedAt}:${flag}`).slice(0, 24) : null;
@@ -1114,7 +1160,8 @@ export class CodexAdapter implements Adapter {
     if (action.kind === "follow_up") return this.connected() ? promptRefusal(action, row.item) ?? this.followUpRefusal(row) : NOT_CONNECTED;
     if (action.kind === "stop") {
       if (!this.connected()) return NOT_CONNECTED;
-      return row.thread.status.type === "active" ? null : "That session isn't running right now.";
+      if (row.thread.status.type === "active" || this.ownRun(action.itemId)) return null;
+      return this.elsewhere(row.thread, row.turns[0]) ? `${ELSEWHERE} Stop it there.` : "That session isn't running right now.";
     }
     return null;
   }
@@ -1124,7 +1171,7 @@ export class CodexAdapter implements Adapter {
     if (flag === "approval") return "Codex is waiting for your OK in its terminal. 10 & 2 can't approve that, so answer it there.";
     if (held || flag === "question") return answers(this.opts.policy, "codex") ? null : NO_ANSWERS;
     if (t.status.type === "systemError") return "That session hit an error in Codex. Open it in Codex to carry on.";
-    if (t.status.type !== "notLoaded") return steers(this.opts.policy, "codex") ? null : NO_STEERING;
+    if (t.status.type !== "notLoaded" || this.elsewhere(t, row.turns[0])) return steers(this.opts.policy, "codex") ? null : NO_STEERING;
     return null;
   }
   /** Follow-ups this machine would refuse right now, per session; checked again on execute. */
@@ -1179,8 +1226,21 @@ export class CodexAdapter implements Adapter {
     return prior.hash !== digest ? { ok: false, error: REUSED } : prior.receipt ? JSON.parse(prior.receipt) : UNKNOWN;
   }
 
+  /** The process of our own running a turn of this session (`launch`), while it does. */
+  private ownRun(id: string): number | null {
+    const run = this.store.run(id);
+    if (!run?.pid) return null;
+    if (pidState(run.pid, run.procStart) === "verified") return run.pid;
+    this.store.ended(id, run.pid);
+    return null;
+  }
   private async stopThread(id: string): Promise<Receipt> {
-    const rpc = this.rpc!;
+    const rpc = this.rpc!, own = this.ownRun(id);
+    if (own) {
+      try { process.kill(own, "SIGTERM"); } catch { return { ok: false, error: "That session isn't running right now." }; }
+      this.touch(id);
+      return { ok: true };
+    }
     const timeout = this.opts.acceptanceTimeoutMs ?? 20_000;
     const r: any = await rpc.request("thread/turns/list", { threadId: id, limit: 1, sortDirection: "desc", itemsView: "notLoaded" }, timeout);
     const turn = (r?.data ?? [])[0] as Turn | undefined;
@@ -1193,6 +1253,8 @@ export class CodexAdapter implements Adapter {
   private async followUp(action: Extract<Action, { kind: "follow_up" }>, key: string): Promise<Receipt> {
     const id = action.itemId, rpc = this.rpc!;
     const t = this.rows.get(id)!.thread;
+    // Our own app-server is never asked to load a session, and holds no question.
+    if (this.alone && action.questionId !== undefined) return { ok: false, error: ANSWERED };
     // A tap is only ever an answer, to the question it was for (`answer` looks last thing), never a message in its place.
     if (action.questionId !== undefined || this.held.get(id)?.method === QUESTION || this.waitingFlag(t) === "question") return this.answer(id, action.message, action.questionId);
     const timeout = this.opts.acceptanceTimeoutMs ?? 20_000;
@@ -1213,7 +1275,11 @@ export class CodexAdapter implements Adapter {
         }
       }
     }
-    return this.turn(id, action.message, clientUserMessageId, t.status.type !== "notLoaded");
+    if (!this.alone) return this.turn(id, action.message, clientUserMessageId, t.status.type !== "notLoaded");
+    const settings = t.path ? recordedSettings(t.path) : null, reach = settings ? recordedReach(settings) : "full-access", ceiling = ceilingFor(this.opts.policy, "codex");
+    if (this.sandboxMissing(SETTINGS[above(reach, ceiling) ? ceiling : reach].sandbox === "workspace-write")) return { ok: false, error: NO_SANDBOX };
+    return this.launch({ open: { method: "thread/resume", params: { threadId: id, excludeTurns: true } }, turn: { input: text(action.message), clientUserMessageId },
+      ceiling, goAhead: goAhead(action.message) }, () => this.queue(id, action.message, clientUserMessageId));
   }
   /**
    * A new turn in a thread: loaded first (`thread/resume`, which also says what it runs with), so a thread nothing has
@@ -1228,18 +1294,14 @@ export class CodexAdapter implements Adapter {
     } catch (e) {
       if (e instanceof ConnectionError) return UNKNOWN; // a resume sends nothing, but whether it loaded is unknown
       const m = (e as Error).message;
-      this.opts.log(`codex: couldn't load ${id} (${m})`);
-      if (/active writer/i.test(m)) return { ok: false, error: "That session is open in a Codex window 10 & 2 can't reach. Send it from there." };
-      if (/provider/i.test(m)) return { ok: false, error: "That session uses a different AI provider than Codex does now, so 10 & 2 can't continue it." };
-      if (/not found|no rollout|materialized/i.test(m)) return { ok: false, error: "Codex can't find that session any more." };
-      return { ok: false, error: REFUSED };
+      return /active writer/i.test(m) ? this.queue(id, message, clientUserMessageId) : this.loadRefusal(m);
     }
     try {
       const status = resumed?.thread?.status?.type;
       if ((open || status === "active") && !steers(this.opts.policy, "codex")) return { ok: false, error: NO_STEERING };
       const ceiling = ceilingFor(this.opts.policy, "codex");
       const over = above(reachOf(resumed?.approvalPolicy, resumed?.sandbox, resumed?.approvalsReviewer), ceiling);
-      const capped = over ? turnSettings(ceiling) : {};
+      const capped = capFor(resumed, ceiling);
       // It runs with the ceiling's settings when capped, else the thread's own; nothing was sent yet.
       if (this.sandboxMissing(over ? SETTINGS[ceiling].sandbox === "workspace-write" : resumed?.sandbox?.type === "workspaceWrite")) return { ok: false, error: NO_SANDBOX };
       // A thread in plan mode stays in it, unless the words just say to go ahead with the plan.
@@ -1254,6 +1316,101 @@ export class CodexAdapter implements Adapter {
       this.touch(id);
       return { ok: true };
     } finally { void this.release(id, "write"); }
+  }
+  /** Why a session couldn't be loaded, in words. */
+  private loadRefusal(m: string): Receipt {
+    this.opts.log(`codex: couldn't load a session (${m})`);
+    if (/provider/i.test(m)) return { ok: false, error: "That session uses a different AI provider than Codex does now, so 10 & 2 can't continue it." };
+    if (/not found|no rollout|materialized/i.test(m)) return { ok: false, error: "Codex can't find that session any more." };
+    return { ok: false, error: REFUSED };
+  }
+  /**
+   * A message for a session another Codex has open: a terminal without the daemon, an editor's or the desktop app's. It
+   * goes in Codex's own queue (`thread/queue/add`, as `codex queue` does), which every Codex looks at each 10 s for the
+   * sessions it has open and takes from once they're idle. So it never writes the session beside that Codex, and never
+   * answers what it's asking. Marked experimental by Codex; it reached open terminals of 0.149.0, 0.156.0 and 0.180.0.
+   *
+   * Sent once the session has the message, by its id. While it's at work, that it's queued is enough, as for T3 Code. An
+   * idle one that doesn't take it (its last turn was stopped there, which pauses its queue) has it taken back, so it
+   * can't turn up later.
+   */
+  private async queue(id: string, message: string, clientUserMessageId: string): Promise<Receipt> {
+    const rpc = this.rpc, t = this.threads.get(id);
+    if (!rpc || !t) return { ok: false, error: NOT_CONNECTED };
+    if (!steers(this.opts.policy, "codex")) return { ok: false, error: NO_STEERING };
+    // It runs with what its own Codex has it at, which can't be lowered from here.
+    const settings = t.path ? recordedSettings(t.path) : null;
+    if (!settings || above(recordedReach(settings), ceilingFor(this.opts.policy, "codex"))) return { ok: false, error: `${ELSEWHERE} It may do more there than this computer lets 10 & 2 ask for, so send it from there.` };
+    const timeout = this.opts.acceptanceTimeoutMs ?? 20_000;
+    const newest = async () => ((await this.turnSummaries(rpc, id, 5000))?.data ?? []) as Turn[];
+    const has = (turns: Turn[]) => turns.some((x) => x.items.some((i) => i.type === "userMessage" && i.clientId === clientUserMessageId));
+    const before = (await newest())[0];
+    let queued: string;
+    try {
+      const r: any = await rpc.request("thread/queue/add", { threadId: id, input: text(message), clientUserMessageId }, timeout);
+      queued = r.queuedSubmission.id;
+    } catch (e) {
+      if (e instanceof ConnectionError) return this.reconcile(id, clientUserMessageId);
+      this.opts.log(`codex: couldn't queue for a session open elsewhere (${(e as Error).message})`);
+      return { ok: false, error: `${ELSEWHERE} Send it from there.` };
+    }
+    try {
+      const arrives = async (ms: number) => {
+        for (const end = Date.now() + ms; ;) {
+          if (has(await newest())) { this.touch(id); return true; }
+          if (Date.now() >= end) return false;
+          await new Promise((r) => setTimeout(r, 250));
+        }
+      };
+      // Codex holds a session's lock from 0.146.0, but takes what others queue only from 0.149.0.
+      if (this.elsewhere(t, (await newest())[0]) && !/^0\.14[0-8]\./.test(t.cliVersion ?? "")) { this.touch(id); return { ok: true }; }
+      if (await arrives(timeout)) return { ok: true };
+      const back: any = await rpc.request("thread/queue/delete", { threadId: id, queuedSubmissionId: queued }, timeout);
+      // Codex starts a turn, then takes its message off the queue: one taken back between the two went all the same.
+      if (await arrives(back?.deleted ? 1000 : 3000)) return { ok: true };
+      if (!back?.deleted || (await newest())[0]?.id !== before?.id) return UNKNOWN;
+      return { ok: false, error: `${ELSEWHERE} It didn't take the message, so nothing was sent. Send it from there.` };
+    } catch (e) {
+      // It's in the queue as far as is known here, so nothing says it won't be taken.
+      this.opts.log(`codex: lost track of a queued message (${(e as Error).message})`);
+      return UNKNOWN;
+    }
+  }
+  /**
+   * With no daemon: a turn of a session nothing has open, or of new work, in a detached process of our own (turn.ts),
+   * which carries on if this one stops. `taken`: what to do when another Codex has the session open after all.
+   */
+  private async launch(turn: Omit<OwnTurn, "codex" | "client" | "timeoutMs">, taken?: () => Promise<Receipt>): Promise<Receipt> {
+    const timeoutMs = this.opts.acceptanceTimeoutMs ?? 20_000;
+    let child: ChildProcess;
+    try {
+      child = spawn(this.opts.nodeBin ?? process.execPath, [this.opts.entryScript ?? process.argv[1]!, "codex-turn"],
+        { cwd: this.codexHome, detached: true, windowsHide: true, env: this.env, stdio: ["pipe", "pipe", "ignore"] });
+    } catch { return { ok: false, error: "10 & 2 couldn't start Codex on this machine." }; }
+    const said: Said = {};
+    let buf = "", over = false;
+    child.on("error", () => { over = true; });
+    child.stdin!.on("error", () => {});
+    child.stdin!.end(JSON.stringify({ ...turn, codex: this.opts.codexCommand ?? ["codex"], client: this.client, timeoutMs } satisfies OwnTurn) + "\n");
+    child.stdout!.on("data", (d: Buffer) => {
+      buf += d.toString("utf8");
+      const lines = buf.split("\n"); buf = lines.pop()!;
+      for (const l of lines) { try { Object.assign(said, JSON.parse(l)); } catch { /* not its own line */ } }
+      if (said.threadId && child.pid && !this.closed && !over) {
+        this.store.db.prepare("INSERT OR REPLACE INTO claude_runs(sessionId,pid,procStart) VALUES(?,?,?)").run(said.threadId, child.pid, procStart(child.pid));
+      }
+    });
+    // "close": all it said has been read too.
+    child.on("close", () => { over = true; if (said.threadId && !this.closed) { this.store.ended(said.threadId, child.pid); void this.refresh(); } });
+    child.unref(); (child.stdout as any).unref?.();
+    for (const end = Date.now() + timeoutMs; !said.sent && !said.error && !over && Date.now() < end;) await new Promise((r) => setTimeout(r, 25));
+    const { threadId } = said;
+    if (said.sent) { void this.refresh(); return turn.open.method === "thread/start" ? { ok: true, itemId: threadId! } : { ok: true }; }
+    if (said.error) return !said.sending && taken && /active writer/i.test(said.error) ? taken() : said.sending ? { ok: false, error: REFUSED } : this.loadRefusal(said.error);
+    if (over && !said.sending) return { ok: false, error: "10 & 2 couldn't start Codex on this machine." };
+    if (!threadId) return UNKNOWN;
+    const r = await this.reconcile(threadId, turn.turn.clientUserMessageId);
+    return r.ok && turn.open.method === "thread/start" ? { ok: true, itemId: threadId } : r;
   }
   /**
    * After a write whose answer was lost: sent if the thread has a message with this message's id, else unknown (never
@@ -1322,10 +1479,15 @@ export class CodexAdapter implements Adapter {
     }
     const rpc = this.rpc;
     if (!rpc) return { ok: false, error: NOT_CONNECTED };
+    const params = { cwd, approvalPolicy: s.approvalPolicy, sandbox: s.sandbox, approvalsReviewer: s.approvalsReviewer, threadSource: "10and2", ...(action.model ? { model: action.model } : {}) };
+    if (this.alone) {
+      return this.launch({ open: { method: "thread/start", params }, turn: { input: text(action.message), clientUserMessageId: messageIdFor(key) },
+        plan: action.profile.interactionMode === "plan", ...(action.title ? { name: action.title } : {}) });
+    }
     let started: any;
     try {
       // A plan follows the model the thread started on (`started.model`, below).
-      started = await rpc.request("thread/start", { cwd, approvalPolicy: s.approvalPolicy, sandbox: s.sandbox, approvalsReviewer: s.approvalsReviewer, threadSource: "10and2", ...(action.model ? { model: action.model } : {}) }, timeout);
+      started = await rpc.request("thread/start", params, timeout);
     } catch (e) {
       if (e instanceof ConnectionError) return UNKNOWN;
       this.opts.log(`codex: thread/start refused (${(e as Error).message})`);

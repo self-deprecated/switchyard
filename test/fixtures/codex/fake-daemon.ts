@@ -9,7 +9,7 @@ import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { WebSocketServer, type WebSocket } from "ws";
 
-export type FakeItem = { type: string; id: string; text?: string; clientId?: string | null; content?: any[]; phase?: string | null; startedAtMs?: number;
+export type FakeItem = { type: string; id: string; text?: string; clientId?: string | null; content?: any[]; phase?: string | null; startedAtMs?: number; delivery?: string | null; questions?: { title: string; options?: string[] }[] | null;
   /** A `commandExecution`'s, or a `fileChange`'s status, as Codex gives them in the full view. */
   command?: string; exitCode?: number | null; status?: string; aggregatedOutput?: string | null; changes?: any[] };
 export type FakeTurn = { id: string; status: "completed" | "interrupted" | "failed" | "inProgress"; items: FakeItem[]; startedAt: number | null; completedAt: number | null };
@@ -22,6 +22,10 @@ export type FakeThread = {
   settings: { approvalPolicy: unknown; sandbox: unknown; approvalsReviewer: string; collaborationMode?: { mode: string } };
   /** Set: `thread/resume` fails as Codex does for a thread another process writes, or one on another provider. */
   refuse?: "writer" | "provider";
+  cliVersion?: string;
+  /** What `thread/queue/add` left for whichever Codex has it open, and whether that one takes it (else it stays). */
+  queue?: { id: string; input: any[]; clientUserMessageId: string }[];
+  takes?: boolean;
 };
 type Conn = { ws: WebSocket; nextId: number; subs: Set<string>; out: Map<number, { key: string }> };
 type Asked = { key: string; threadId: string; method: string; params: any; resolved: boolean; ids: Map<Conn, number> };
@@ -32,6 +36,8 @@ const now = () => Math.floor(Date.now() / 1000);
 export class FakeCodex {
   readonly home: string;
   readonly socketPath: string;
+  /** Where the fake's own app-server (`codex app-server`, proxy.mjs) finds it when no daemon runs. */
+  readonly ownPath: string;
   readonly threads = new Map<string, FakeThread>();
   /** What Codex's index still says of a thread whose file, which `threads` is, has changed behind it. */
   readonly indexed = new Map<string, FakeThread>();
@@ -54,6 +60,7 @@ export class FakeCodex {
   private constructor(home: string) {
     this.home = home;
     this.socketPath = join(home, "app-server-control", "app-server-control.sock");
+    this.ownPath = join(home, "own.sock");
   }
 
   // On macOS under /tmp: its $TMPDIR (/var/folders/…/T/) makes the socket's path longer than a Unix socket's can be
@@ -63,9 +70,10 @@ export class FakeCodex {
     await f.listen();
     return f;
   }
-  async listen() {
+  /** As the daemon, or, at `ownPath`, as what each `codex app-server` started then speaks for. */
+  async listen(path = this.socketPath) {
     mkdirSync(join(this.home, "app-server-control"), { recursive: true });
-    rmSync(this.socketPath, { force: true });
+    rmSync(path, { force: true });
     this.http = createServer();
     this.wss = new WebSocketServer({ server: this.http });
     this.wss.on("connection", (ws) => {
@@ -80,8 +88,8 @@ export class FakeCodex {
     if (process.platform === "win32") {
       const pipe = `\\\\.\\pipe\\fake-codex-${randomUUID()}`;
       await new Promise<void>((resolve) => this.http.listen(pipe, resolve));
-      writeFileSync(this.socketPath, pipe);
-    } else await new Promise<void>((resolve) => this.http.listen(this.socketPath, resolve));
+      writeFileSync(path, pipe);
+    } else await new Promise<void>((resolve) => this.http.listen(path, resolve));
   }
   /** Stops listening and drops every connection, as a daemon that exits. */
   async stop() {
@@ -185,8 +193,8 @@ export class FakeCodex {
 
   private send(c: Conn, msg: object) { if (c.ws.readyState === 1) c.ws.send(JSON.stringify(msg)); }
   private view(t: FakeThread) {
-    const { turns, settings, refuse, ...rest } = t;
-    void turns; void settings; void refuse;
+    const { turns, settings, refuse, queue, takes, ...rest } = t;
+    void turns; void settings; void refuse; void queue; void takes;
     return { ...rest, turns: [] };
   }
 
@@ -248,6 +256,22 @@ export class FakeCodex {
         for (const a of this.asked) if (a.threadId === t.id && !a.resolved) setImmediate(() => this.offer(c, a));
         return { thread: this.view(t), model: "mock-model", modelProvider: t.modelProvider, approvalPolicy: t.settings.approvalPolicy, sandbox: t.settings.sandbox,
           approvalsReviewer: t.settings.approvalsReviewer, collaborationMode: t.settings.collaborationMode ?? { mode: "default", settings: { model: "mock-model" } } };
+      }
+      case "thread/queue/add": {
+        const t = this.get(p.threadId), item = { id: randomUUID(), input: p.input, clientUserMessageId: p.clientUserMessageId };
+        (t.queue ??= []).push(item);
+        if (t.takes) setTimeout(() => {
+          t.queue = t.queue!.filter((q) => q !== item);
+          const turn = this.turnOf("", "Took it.");
+          Object.assign(turn.items[0]!, { content: item.input, clientId: item.clientUserMessageId });
+          t.turns.push(turn); t.updatedAt = now();
+        }, 50);
+        return { queuedSubmission: item };
+      }
+      case "thread/queue/delete": {
+        const t = this.get(p.threadId), had = t.queue?.length ?? 0;
+        t.queue = (t.queue ?? []).filter((q) => q.id !== p.queuedSubmissionId);
+        return { deleted: t.queue.length < had };
       }
       case "thread/unsubscribe": c.subs.delete(p.threadId); return { status: "unsubscribed" };
       case "turn/start": {
