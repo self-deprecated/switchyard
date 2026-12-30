@@ -56,9 +56,12 @@ async function setup(t: TestContext, opts: { policy?: Partial<Policy>; acceptanc
     claude: false, t3: false, codex: true, opencode: false, pi: false, steer: true, answer: true, limits: {}, worktreeBase: "HEAD", ...opts.policy };
   opts.before?.(fake, cwd, root);
   if (opts.own) { await fake.stop(); await fake.listen(fake.ownPath); }
+  // Longer where a turn runs in a process of its own: the adapter then looks that process up, which on a busy Windows
+  // holds this process up for seconds, and the fake Codex in it, so the turn's own wait for its answer ran out.
+  const acceptanceTimeoutMs = opts.acceptanceTimeoutMs ?? (opts.own ? 8000 : 1000) * SLOW;
   const logs: string[] = [];
   const adapter = new CodexAdapter({ policy, codexHome: fake.home, db: join(root, "codex.db"), stateDir: join(root, "state"), log: (m) => logs.push(m),
-    autoStart: opts.autoStart ?? false, acceptanceTimeoutMs: opts.acceptanceTimeoutMs ?? 1000 * SLOW, refreshMs: 60_000, codexCommand: PROXY, transport: opts.transport, heartbeatMs: opts.heartbeatMs, platform: opts.platform,
+    autoStart: opts.autoStart ?? false, acceptanceTimeoutMs, refreshMs: 60_000, codexCommand: PROXY, transport: opts.transport, heartbeatMs: opts.heartbeatMs, platform: opts.platform,
     now: opts.now, daemonStartMs: opts.daemonStartMs, ownServer: opts.own ?? false, nodeBin, entryScript: fileURLToPath(new URL("./fixtures/codex/turn.ts", import.meta.url)) });
   t.after(async () => { await adapter.close(); await fake.stop().catch(() => {}); removeDir(root); removeDir(fake.home); });
   if (opts.start !== false) await adapter.start();
@@ -1440,6 +1443,26 @@ test("with no daemon, a turn of ours is stopped by ending its process, and new w
   await (adapter as any).refresh();
   assert.deepEqual(await adapter.execute({ kind: "stop", itemId: r.itemId }, "k-2"), { ok: true });
   await until(() => fake.connections === 1, 8000 * SLOW);
+});
+
+test("with no daemon, a turn of ours is stopped even when its process can't be looked up, as on a busy Windows", async (t) => {
+  let id = "";
+  const { fake, adapter } = await setup(t, { own: true, policy: { actions: ["follow_up", "stop"] }, before: (fake, cwd) => { id = fake.thread(cwd).id; } });
+  assert.deepEqual(await adapter.execute(follow(id, "Go on."), "k-1"), { ok: true });
+  // As recorded when the lookup failed: when it started isn't known, so on Linux it can't be told from another process.
+  const { store } = adapter as any, { pid } = store.run(id);
+  store.db.prepare("UPDATE claude_runs SET procStart=NULL WHERE sessionId=?").run(id);
+  await (adapter as any).refresh();
+  assert.deepEqual(await adapter.execute({ kind: "stop", itemId: id }, "k-2"), { ok: true });
+  await until(() => fake.connections === 1, 8000 * SLOW);
+  await until(() => store.run(id)?.pid == null, 8000 * SLOW);
+  // One a connector before this one started, with the same doubt: not signalled, and not forgotten.
+  if (process.platform === "linux") {
+    store.db.prepare("INSERT OR REPLACE INTO claude_runs(sessionId,pid,procStart) VALUES(?,?,NULL)").run(id, process.pid);
+    assert.equal((adapter as any).ownRun(id), null);
+    assert.equal(store.run(id).pid, process.pid);
+  }
+  assert.ok(pid);
 });
 
 test("with no daemon, a session another Codex turns out to have open gets its follow-up through the queue", async (t) => {

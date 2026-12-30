@@ -1259,13 +1259,17 @@ export class CodexAdapter implements Adapter {
     return prior.hash !== digest ? { ok: false, error: REUSED } : prior.receipt ? JSON.parse(prior.receipt) : UNKNOWN;
   }
 
+  /** The processes `launch` started that haven't ended. */
+  private readonly launched = new Set<number>();
   /** The process of our own running a turn of this session (`launch`), while it does. */
   private ownRun(id: string): number | null {
     const run = this.store.run(id);
     if (!run?.pid) return null;
-    if (pidState(run.pid, run.procStart) === "verified") return run.pid;
-    this.store.ended(id, run.pid);
-    return null;
+    // One this process started and hasn't seen end needs no looking up, which a busy Windows can't always do in time.
+    if (this.launched.has(run.pid)) return run.pid;
+    const state = pidState(run.pid, run.procStart);
+    if (state === "dead") this.store.ended(id, run.pid);
+    return state === "verified" ? run.pid : null;
   }
   private async stopThread(id: string): Promise<Receipt> {
     const rpc = this.rpc!, own = this.ownRun(id);
@@ -1429,6 +1433,8 @@ export class CodexAdapter implements Adapter {
     } catch { return { ok: false, error: "10 & 2 couldn't start Codex on this machine." }; }
     const said: Said = {};
     let buf = "", over = false;
+    const { pid } = child;
+    if (pid) { this.launched.add(pid); child.on("exit", () => { this.launched.delete(pid); }); }
     child.on("error", () => { over = true; });
     child.stdin!.on("error", () => {});
     child.stdin!.end(JSON.stringify({ ...turn, codex: this.opts.codexCommand ?? ["codex"], client: this.client, timeoutMs } satisfies OwnTurn) + "\n");
