@@ -1,8 +1,8 @@
 // Several work systems on this machine. T3 keeps its old ids; the others own a prefix, so adding an adapter never
 // changes existing stars or operation keys. Policy is checked here even when a caller skips the voice-side check.
 import { checkReport, type SetupResult } from "./contract.ts";
-import type { Action, ActionKind, Adapter, DocSummary, DocumentText, FirstAsk, GroupCapability, PastReply, Place, Receipt, Report, UsageQuery, UsageSnapshot, WorkItem } from "./contract.ts";
-import { allows, answers, applyCeiling, ceilingRefusal, DEFAULT_POLL_SECONDS, isBuilder, ORG_REFUSAL, reachOf, rulesOf, steers, visible, viewCheck, withinCeiling, type Agent, type Policy, type PolicyCeiling, type ProjectCheck, DEFAULT_SETTLED_DAYS } from "./policy.ts";
+import type { Action, ActionKind, Adapter, AnyAction, AnyKind, DocSummary, DocumentText, FirstAsk, GroupCapability, LaunchProfile, ManageKind, MoveTarget, PastReply, Place, QueuedMessage, Receipt, Report, ThreadTask, UsageQuery, UsageSnapshot, WorkItem } from "./contract.ts";
+import { allows, answers, applyCeiling, ceilingRefusal, DEFAULT_POLL_SECONDS, IMPLIED_ACTIONS, isBuilder, ORG_REFUSAL, reachOf, rulesOf, steers, visible, viewCheck, withinCeiling, type Agent, type Policy, type PolicyCeiling, type ProjectCheck, DEFAULT_SETTLED_DAYS } from "./policy.ts";
 import { NAMES } from "./agents.ts";
 import { ANSWERED, promptRefusal } from "./util.ts";
 import { indexSends, typedOf, type Found, type Sent, type Write } from "./typed.ts";
@@ -73,8 +73,12 @@ export type LocalAdapter = {
     prepare?(action: Action, key: string): Promise<string | null>;
     execute(action: Action, key: string, how?: How): Promise<Receipt>;
     answerHold?(id: string, questionId: string, run: boolean): Promise<Receipt | "unsupported">;
+    /** The access a thread runs with, where a copy of it, or its move, would start with that (`fork`, `move`). */
+    runtimeMode?(id: string): LaunchProfile["runtimeMode"] | undefined;
     /** Local paths for linked-document discovery; never sent off this machine. */
     docContext?(id: string, check?: ProjectCheck): ThreadDocContext | null;
+    /** The project of a thread that's no longer listed, where its archiving can be undone (`unarchive`). */
+    archivedRoot?(id: string): string | undefined;
     /** Lightweight repository root lookup for project icons during `Local.list()` (avoids per-item policy re-checks). */
     iconRoot?(id: string): string | null;
     /** What it shows for its projects itself, by root: used for every row of that root, whichever adapter lists it. */
@@ -88,7 +92,7 @@ export type LocalAdapter = {
 
 /** Each work system's own name (agents.ts `NAMES`, which this file can't import without the adapters). */
 const SYSTEMS: Record<Agent, string> = { claude: "Claude Code", codex: "Codex", pi: "Pi", opencode: "OpenCode", gemini: "Gemini CLI", copilot: "Copilot CLI", cursor: "Cursor", antigravity: "Antigravity", vscode: "VS Code", t3: "T3 Code", lovable: "Lovable", v0: "v0" };
-const target = (a: Action) => a.kind === "start_work" ? a.placeId : a.itemId;
+const target = (a: AnyAction) => a.kind === "start_work" ? a.placeId : a.itemId;
 
 /** How many of a thread's replies a search for a document by name looks through for what they link. */
 const SEARCHED_REPLIES = 20;
@@ -155,8 +159,8 @@ export class Local implements Adapter {
   // refusal. Never transmit paths, command patterns or the original settings.
   get orgRestrictions(): string[] {
     const restrictions: string[] = [];
-    for (const kind of [...this.original.actions, "stop", "unsnooze", "unsettle"] as const) {
-      if (this.orgBlocksAction(kind)) restrictions.push(kind);
+    for (const kind of [...this.original.actions, ...IMPLIED_ACTIONS, "move"] as const) {
+      if (this.orgBlocksAction(kind) || kind === "queue_send_now" && this.blocked.has("steer") && this.installed.some((e) => e.adapter.manages?.includes(kind) && steers(this.original, this.agent(e)))) restrictions.push(kind);
     }
     for (const key of ["maxRuntimeMode", "rules", "documents"] as const) if (this.blocked.has(key)) restrictions.push(key);
     for (const e of this.installed) if (this.blocked.has(this.agent(e))) restrictions.push("agent:" + e.prefix);
@@ -177,7 +181,8 @@ export class Local implements Adapter {
     if (this.blocked.has(this.agent(e))) return true;
     if (!this.blocked.has("projects") || isBuilder(e.prefix)) return false;
     const ctx = e.adapter.docContext?.(id, check);
-    return !ctx || !check(this.policy, (ctx.worktreeTrusted ? ctx.projectRoot : ctx.cwd ?? ctx.projectRoot) ?? "");
+    const folder = ctx ? (ctx.worktreeTrusted ? ctx.projectRoot : ctx.cwd ?? ctx.projectRoot) ?? "" : e.adapter.archivedRoot?.(id);
+    return folder === undefined || !check(this.policy, folder);
   }
   private visiblePlaces(e: LocalAdapter, check: ProjectCheck = visible) {
     if (this.orgBlocksAction("start_work")) return [];
@@ -197,8 +202,8 @@ export class Local implements Adapter {
     if (this.hidden(r.e, r.id)) throw new Error(ORG_REFUSAL);
     return r;
   }
-  orgBlocksAction(kind: ActionKind) { return allows(this.original, kind) && !allows(this.policy, kind); }
-  orgRefusal(a: Action, scheduled = false): string | null {
+  orgBlocksAction(kind: AnyKind) { return allows(this.original, kind) && !allows(this.policy, kind); }
+  orgRefusal(a: AnyAction, scheduled = false): string | null {
     if (!this.blocked.size) return null;
     const r = this.find(target(a));
     const agent = r && this.agent(r.e);
@@ -211,10 +216,18 @@ export class Local implements Adapter {
     } else {
       if (r && this.hidden(r.e, r.id)) return ORG_REFUSAL;
       if (a.kind === "follow_up" && a.questionId && this.orgAnswerOff) return ORG_REFUSAL;
+      // Into the run going on now, as a message to a running thread is.
+      if (a.kind === "queue_send_now" && agent && this.blocked.has("steer") && steers(this.original, agent)) return ORG_REFUSAL;
+      // A copy keeps the thread's access, and a move starts its agent, so they're held to what new work may have.
+      const mode = a.kind === "fork" || a.kind === "move" ? r?.e.adapter.runtimeMode?.(r.id) : undefined;
+      if (mode && !withinCeiling(this.policy, { runtimeMode: mode }, agent) && withinCeiling(this.original, { runtimeMode: mode }, agent)) return ORG_REFUSAL;
     }
     return null;
   }
 
+  get manages(): ManageKind[] {
+    return [...new Set(this.entries.flatMap((e) => (e.adapter.manages ?? []).filter((a) => allows(this.policy, a, this.agent(e)) && (a !== "queue_send_now" || steers(this.policy, this.agent(e))))))];
+  }
   get actions(): ActionKind[] {
     return [...new Set(this.entries.flatMap((e) => [...e.adapter.actions]))].filter((a) => allows(this.policy, a));
   }
@@ -243,8 +256,13 @@ export class Local implements Adapter {
     if (this.blocked.has(this.agent(r.e))) throw new Error(ORG_REFUSAL);
     return r;
   }
-  private action(a: Action, id: string): Action { return a.kind === "start_work" ? { ...a, placeId: id } : { ...a, itemId: id }; }
-  retrySafe(a: Action): boolean { return this.route(target(a)).e.retrySafe === true; }
+  /** With the work system's own id. `check` has seen that it lists the kind, so one that takes only `Action` gets only those. */
+  private action(a: AnyAction, id: string): Action { return (a.kind === "start_work" ? { ...a, placeId: id } : { ...a, itemId: id }) as Action; }
+  /**
+   * Whether one whose outcome was lost may be sent again. T3 has no key for a move, so a second could take code changed
+   * since; and by then a message sent now could join another run than the one it was for.
+   */
+  retrySafe(a: AnyAction): boolean { return a.kind !== "move" && a.kind !== "queue_send_now" && this.route(target(a)).e.retrySafe === true; }
   connections() {
     return this.entries.map(({ prefix, adapter }) => {
       const { threadGroups } = adapter;
@@ -532,6 +550,37 @@ export class Local implements Adapter {
   }
   async replies(id: string): Promise<PastReply[]> { const r = this.thread(id); return r.e.adapter.replies?.(r.id) ?? Promise.resolve([]); }
   async firstAsk(id: string): Promise<FirstAsk | null> { const r = this.thread(id); return r.e.adapter.firstAsk?.(r.id) ?? Promise.resolve(null); }
+  // Each looked at again once it answers: what this computer or its organization allows may have changed meanwhile.
+  async queued(id: string): Promise<QueuedMessage[]> {
+    const revision = this.revision;
+    const r = this.thread(id), q = await r.e.adapter.queued?.(r.id) ?? [];
+    this.thread(id);
+    return revision === this.revision ? q : this.queued(id);
+  }
+  /** None where this computer doesn't let its threads move: what they could move to isn't said either. */
+  async moveTargets(id: string): Promise<MoveTarget[]> {
+    const r = this.thread(id);
+    const may = () => allows(this.policy, "move", this.agent(r.e));
+    const targets = may() ? await r.e.adapter.moveTargets?.(r.id) ?? [] : [];
+    this.thread(id);
+    return may() ? targets : [];
+  }
+  get computerId(): string | null { return this.entries.map((e) => e.adapter.computerId).find((id) => !!id) ?? null; }
+  async tasks(): Promise<ThreadTask[]> {
+    const revision = this.revision;
+    const all = (await Promise.all(this.entries.map(async (e) => {
+      const tasks = await e.adapter.tasks?.() ?? [];
+      return tasks.map((t) => ({ ...t, id: this.id(e, t.id) }));
+    }))).flat();
+    return revision === this.revision ? all : this.tasks();
+  }
+  async setTask(id: string, to: "on" | "off" | "run"): Promise<Receipt> {
+    const r = this.route(id);
+    if (!r.e.adapter.setTask) return { ok: false, error: "This work system has no scheduled tasks." };
+    // The organization's doing only where the owner allows it.
+    if (allows(this.original, "set_task", this.agent(r.e)) && (this.orgBlocksAction("set_task") || to === "on" && this.blocked.has("rules") && rulesOf(this.original) === "start")) return { ok: false, error: ORG_REFUSAL };
+    return r.e.adapter.setTask(r.id, to);
+  }
   async readUsage(query: UsageQuery): Promise<UsageSnapshot[] | null> {
     const readers = this.entries.filter((e) => typeof e.adapter.usage === "function");
     if (!readers.length) return null;
@@ -540,14 +589,14 @@ export class Local implements Adapter {
     );
     return results.filter((r): r is UsageSnapshot => r !== null);
   }
-  async check(a: Action): Promise<string | null> {
+  async check(a: AnyAction): Promise<string | null> {
     const revision = this.revision;
     const org = this.orgRefusal(a);
     if (org) return org;
     if (!allows(this.policy, a.kind)) return `10 & 2 isn't allowed to ${a.kind.replaceAll("_", " ")} on this machine.`;
     if (a.kind === "start_work" && !withinCeiling(this.policy, a.profile)) return ceilingRefusal(this.policy, a.profile);
     const r = this.route(target(a));
-    if (!r.e.adapter.actions.includes(a.kind)) return `This work system can't ${a.kind.replaceAll("_", " ")}.`;
+    if (![...r.e.adapter.actions, ...r.e.adapter.manages ?? []].includes(a.kind)) return `This work system can't ${a.kind.replaceAll("_", " ")}.`;
     // An answer to one question (a tap) goes only while the thread asks that question by the work system's latest view,
     // looked at last thing before dispatch: the brain's copy may be behind (answered here, or asked again since). A work
     // system that hasn't loaded yet is refused by its own check.
@@ -561,7 +610,7 @@ export class Local implements Adapter {
     const why = await r.e.adapter.check?.(this.action(a, r.id)) ?? null;
     if (why) return why;
     // A folder macOS keeps closed to this program would leave the work waiting on a prompt nobody sees (privacy.ts).
-    const closed = await privacyRefusal(r.e.adapter.workFolder?.(a.kind, r.id));
+    const closed = await privacyRefusal(r.e.adapter.workFolder?.(a.kind as ActionKind, r.id));
     if (closed) return closed;
     // A model the place doesn't list now would start on something nobody chose, or not at all: nothing is sent.
     if (a.kind === "start_work" && a.model !== undefined) {
@@ -578,13 +627,13 @@ export class Local implements Adapter {
     }
     return revision === this.revision ? null : this.check(a);
   }
-  async execute(a: Action, key: string): Promise<Receipt> {
+  async execute(a: AnyAction, key: string): Promise<Receipt> {
     const reason = await this.check(a);
     if (reason) return { ok: false, error: reason };
     return this.dispatch(a, key);
   }
   /** Why an action can't be sent now: `check`'s reason, or the deadline passing while it ran. Asked just before dispatch. */
-  async refusal(a: Action, deadline: number): Promise<string | null> {
+  async refusal(a: AnyAction, deadline: number): Promise<string | null> {
     if (Date.now() >= deadline) return "That operation expired. Nothing was sent.";
     return await this.check(a) ?? (Date.now() >= deadline ? "That operation expired. Nothing was sent." : null);
   }
@@ -592,12 +641,12 @@ export class Local implements Adapter {
    * What a send needs before it goes (`LocalAdapter.adapter.prepare`), after `refusal`: why it can't, or null. Asked where
    * nothing is recorded yet, so a failure here is known to have sent nothing. `dispatch` prepares one that wasn't.
    */
-  async prepare(a: Action, key: string): Promise<string | null> {
+  async prepare(a: AnyAction, key: string): Promise<string | null> {
     const r = this.route(target(a));
     return await r.e.adapter.prepare?.(this.action(a, r.id), key) ?? null;
   }
   /** Sends an action already checked (`refusal`) to its work system. */
-  async dispatch(a: Action, key: string, how?: How): Promise<Receipt> {
+  async dispatch(a: AnyAction, key: string, how?: How): Promise<Receipt> {
     const org = this.orgRefusal(a, !!how?.scheduled);
     if (org) return { ok: false, error: org };
     const r = this.route(target(a));
@@ -605,7 +654,7 @@ export class Local implements Adapter {
     return receipt.ok && receipt.itemId ? { ...receipt, itemId: this.id(r.e, receipt.itemId) } : receipt;
   }
   /** Whether send `a` (key `key`), as it went, is never among its work system's `personWrites` (`LocalAdapter`). */
-  sendLeftOut(a: Action, key: string): boolean {
+  sendLeftOut(a: AnyAction, key: string): boolean {
     try {
       const r = this.route(target(a));
       return r.e.adapter.sendLeftOut?.(this.action(a, r.id), key) === true;

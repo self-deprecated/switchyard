@@ -5,7 +5,7 @@ import { readFileSync, readlinkSync, realpathSync, lstatSync, statSync } from "n
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve, sep, dirname, basename } from "node:path";
 import { windowsFolders } from "./windows-folders.ts";
-import { REACH_MODES, type ReachAccess, type ActionKind, type LaunchProfile } from "./contract.ts";
+import { REACH_MODES, type ReachAccess, type ActionKind, type AnyKind, type LaunchProfile } from "./contract.ts";
 import { configDirectory } from "./paths.ts";
 import type { CheckKind, OwnChecks } from "./checks.ts";
 
@@ -60,7 +60,12 @@ export type Policy = {
   /** What Driver may do. Empty: read only. */
   actions: ActionKind[];
   /** A ceiling can withhold an implicit action (e.g. stop) while still allowing its parent (follow_up). */
-  deniedImplied?: ActionKind[];
+  deniedImplied?: AnyKind[];
+  /**
+   * Whether a thread may be moved to another computer its work system is linked to, which sends its code and uncommitted
+   * files there. Off until the file says `true`, whatever `actions` allows.
+   */
+  move?: boolean;
   /** The most any launch may run with, whatever profile the brain names. */
   maxRuntimeMode: RuntimeMode;
   /** Whether Claude Code sessions are read here. */
@@ -282,6 +287,7 @@ export function parsePolicy(text: string): Policy {
     }
     if (list.length) registeredProjects = list;
   }
+  if (raw.move !== undefined && typeof raw.move !== "boolean") throw bad("move must be true or false");
   const actions = raw.actions ?? [];
   if (!Array.isArray(actions) || actions.some((a: unknown) => !ACTIONS.includes(a as ActionKind))) throw bad(`actions must be a list of ${ACTIONS.join(", ")}`);
   const maxRuntimeMode = raw.maxRuntimeMode ?? "approval-required";
@@ -342,7 +348,7 @@ export function parsePolicy(text: string): Policy {
   const rawReach = raw.reach === undefined ? "call" : raw.reach;
   if (!REACH_MODES.includes(rawReach)) throw bad(`reach must be one of ${REACH_MODES.join(", ")}`);
   const reach = rawReach as ReachAccess;
-  return { brain: raw.brain, pollSeconds, settledDays, projects, ...(registeredProjects ? { registeredProjects } : {}), actions: [...new Set(actions as ActionKind[])], maxRuntimeMode, ...on,
+  return { brain: raw.brain, pollSeconds, settledDays, projects, ...(raw.move === true ? { move: true } : {}), ...(registeredProjects ? { registeredProjects } : {}), actions: [...new Set(actions as ActionKind[])], maxRuntimeMode, ...on,
     steer: raw.steer ?? true, answer: raw.answer ?? true, limits, worktreeBase, ...(checks ? { checks } : {}), rules, guard, documents, reach, ...(unresolved.length ? { unresolved } : {}) };
 }
 
@@ -535,11 +541,18 @@ export function viewCheck(owner: Policy, platform: NodeJS.Platform = process.pla
 }
 
 /** Actions allowed wherever another policy action is: a policy file names only the five top-level actions. */
-const IMPLIED: Partial<Record<ActionKind, ActionKind>> = { unsnooze: "snooze", unsettle: "settle", stop: "follow_up" };
+const IMPLIED: Partial<Record<AnyKind, ActionKind>> = {
+  unsnooze: "snooze", unsettle: "settle", unarchive: "archive", stop: "follow_up",
+  queue_resume: "follow_up", queue_cancel: "follow_up", queue_edit: "follow_up", queue_send_now: "follow_up", set_model: "follow_up",
+  rename: "settle", pin: "settle", unpin: "settle", set_group: "settle", fork: "start_work", set_task: "start_work",
+};
+
+export const IMPLIED_ACTIONS = Object.keys(IMPLIED) as readonly AnyKind[];
 
 /** Whether an action is allowed: on this machine, and for `agent` when given (whose own list can only narrow it). */
-export function allows(policy: Policy, kind: ActionKind, agent?: Agent): boolean {
-  const k = IMPLIED[kind] ?? kind;
+export function allows(policy: Policy, kind: AnyKind, agent?: Agent): boolean {
+  if (kind === "move") return policy.move === true;
+  const k = IMPLIED[kind] ?? kind as ActionKind;
   const own = agent ? policy.limits?.[agent]?.actions : undefined;
   return !policy.deniedImplied?.includes(kind) && policy.actions.includes(k) && (!own || own.includes(k));
 }
@@ -585,7 +598,8 @@ export function ceilingRefusal(policy: Policy, profile: Pick<LaunchProfile, "nam
 }
 
 /** Unlike a settings file, a missing field here leaves the local choice alone. */
-export type PolicyCeiling = Limit & {
+export type PolicyCeiling = Omit<Limit, "actions"> & {
+  actions?: AnyKind[];
   agents?: Agent[];
   documents?: DocumentAccess;
   rules?: Rules;
@@ -633,9 +647,11 @@ export function applyCeiling(local: Policy, ceiling: PolicyCeiling | null) {
     }
   }
   if (actions !== undefined) {
-    if (!Array.isArray(actions) || actions.some((a) => !ACTIONS.includes(a) && !Object.hasOwn(IMPLIED, a))) throw invalid();
+    if (!Array.isArray(actions) || actions.some((a) => !ACTIONS.includes(a as ActionKind) && !Object.hasOwn(IMPLIED, a) && a !== "move")) throw invalid();
     policy.actions = local.actions.filter((a) => actions.includes(a));
-    const denied = (Object.keys(IMPLIED) as ActionKind[]).filter((a) => allows(policy, a) && !actions.includes(a));
+    // Named by an organization to be allowed, like the rest: its list from before moves allows none.
+    if (local.move && !actions.includes("move")) { policy.move = false; blockedByOrg.add("move"); }
+    const denied = IMPLIED_ACTIONS.filter((a) => allows(policy, a) && !actions.includes(a));
     if (denied.length) policy.deniedImplied = [...(local.deniedImplied ?? []), ...denied];
     if (denied.length || policy.actions.length !== local.actions.length) blockedByOrg.add("actions");
   }

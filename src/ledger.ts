@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { appendFileSync, chmodSync, closeSync, fsyncSync, mkdirSync, openSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { Action, Receipt } from "./contract.ts";
+import type { AnyAction, Receipt } from "./contract.ts";
 import { describe } from "./util.ts";
 import { databasePath, stateDirectory } from "./paths.ts";
 import { digestOf, type Found, type Sent } from "./typed.ts";
@@ -31,7 +31,7 @@ export function ledgerHeld(directory = stateDirectory()): boolean | undefined {
 }
 
 /** Sorted object keys make retries independent of JSON property order. */
-export function actionHash(action: Action): string {
+export function actionHash(action: AnyAction): string {
   const sorted = (v: any): any => Array.isArray(v) ? v.map(sorted) : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sorted(v[k])])) : v;
   return createHash("sha256").update(JSON.stringify(sorted(action))).digest("hex");
 }
@@ -93,7 +93,7 @@ export class Ledger {
    * `claim`, asked synchronously once `refuse` has passed, in the same transaction as the dispatch's record: false (a
    * schedule stopped while `refuse` was awaited) sends nothing and records nothing (`NOT_CLAIMED`).
    */
-  execute(action: Action, key: string, opts: { retrySafe: boolean; refuse?: () => Promise<Receipt | null>; claim?: () => boolean; execute: () => Promise<Receipt>; leftOut?: () => boolean }): Promise<Receipt> {
+  execute(action: AnyAction, key: string, opts: { retrySafe: boolean; refuse?: () => Promise<Receipt | null>; claim?: () => boolean; execute: () => Promise<Receipt>; leftOut?: () => boolean }): Promise<Receipt> {
     const hash = actionHash(action);
     const conflict: Receipt = { ok: false, error: "That operation key was already used for a different action. Nothing was sent." };
     const active = this.pending.get(key);
@@ -138,7 +138,7 @@ export class Ledger {
    * 10 & 2's own words, recorded before the work system has them (the engine's stage 3.9): what `WorkItem.typed` leaves
    * out, so they're never taken for you writing (typed.ts). Kept for `SENT_KEPT_MS`, then pruned.
    */
-  private sending(action: Action, key: string) {
+  private sending(action: AnyAction, key: string) {
     if (action.kind !== "follow_up" && action.kind !== "start_work") return;
     const now = Date.now();
     this.sendsRev++;

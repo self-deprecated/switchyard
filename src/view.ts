@@ -122,6 +122,9 @@ function sameBriefed(a: WorkItem, b: WorkItem): boolean {
     && a.parentId === b.parentId
     && (a.visitedAt ?? null) === (b.visitedAt ?? null)
     && (a.icon ?? null) === (b.icon ?? null)
+    && (a.pinned ?? false) === (b.pinned ?? false)
+    && sameJson(a.moved, b.moved)
+    && sameJson(a.pullRequests, b.pullRequests)
     && sameTyped(a.typed, b.typed);
 }
 /** Structural equality matching `JSON.stringify(a) === JSON.stringify(b)` for plain WorkItem objects without allocating strings. */

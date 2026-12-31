@@ -105,8 +105,9 @@ export function maskedSpans(text: string): string[] {
 // `label`: a check's (stage 3.10), only ever a runner's name, redacted too should one ever carry a credential's shape.
 // `headings`: a linked document's section headings.
 // `choices`: an open question's options, the agent's own words. `why`: a held send's reason, a receipt's error at times.
+// `to`, `repo`: the computer a thread moved to, and a pull request's repository.
 // `yours`, `held`, `source`, `detail`: CLI signal fields (docs/launch/agent-cli.md §6).
-const TEXT_FIELDS = new Set(["title", "group", "name", "text", "progress", "question", "choices", "prompt", "error", "message", "label", "headings", "why", "yours", "held", "source", "detail"]);
+const TEXT_FIELDS = new Set(["title", "group", "name", "text", "progress", "question", "choices", "prompt", "error", "message", "label", "headings", "why", "yours", "held", "source", "detail", "to", "repo"]);
 
 const PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
 /** True when `text` carries a private key block or multiple high-confidence secret spans (refused locally on CLI signals). */

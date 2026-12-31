@@ -1,9 +1,12 @@
 // T3 Code as a work system: threads are items, projects are groups and the places new work starts. Reads come from
 // the live shell stream, and from T3's config (its settings and providers: the models a new thread can start on, and
 // the one it starts on unless told); writes are exactly four thread commands, answering a thread's question (a
-// follow-up to a thread that asked one), launching a thread, and marking a thread read, and nothing else (the
-// connector's allowlist: `orchestration:operate` would also allow provider logins, installs, project changes and more).
+// follow-up to a thread that asked one), launching a thread, marking a thread read, those of `ManageAction` (manage.ts),
+// moving a thread among them, and turning a scheduled task on or off or running it, and nothing else (the connector's
+// allowlist: `orchestration:operate` would also allow provider logins, installs, project changes and more).
 import type { Action, Adapter, Checks, FirstAsk, GroupCapability, ItemStatus, LaunchProfile, CodingModel, PastReply, Place, Receipt, ReplyRef, Report, ThreadGroup, UsageDedupeSource, UsageLimitAccount, UsageQuery, UsageSnapshot, UsageTokenBucket, UsageWindow, WorkItem } from "../contract.ts";
+import type { AnyAction, ManageAction, MoveTarget, QueuedMessage, ThreadTask } from "../contract.ts";
+import { forkId, goingTo, manageCommand, movedOf, movedRefusal, moveTargetsOf, NO_MOVES, pullRequestsOf, queueIsWhole, queueOf, tasksOf, withoutPlaces, type Handoff } from "./manage.ts";
 import { readThreadGroup } from "../contract.ts";
 import { checksIn, gateFailed, noneRan, partOnly, stepsOf, Tested, verdictOf, type OwnChecks, type Ran, type Step } from "../checks.ts";
 import { issueSession, revokeSession, t3Home, CONNECTOR_SCOPES, type Cli, type T3Session } from "./auth.ts";
@@ -21,7 +24,7 @@ import type { IndexedList } from "../local.ts";
 import { earlierThan, firstAsk, worktreeStart } from "../work.ts";
 import { digestOf, newest, type Write } from "../typed.ts";
 import { textPick, type IconPick } from "../icon.ts";
-import { allows, answers, ceilingRefusal, steers, withinCeiling, type Policy, type ProjectCheck } from "../policy.ts";
+import { allows, answers, ceilingRefusal, rulesOf, steers, withinCeiling, type Policy, type ProjectCheck } from "../policy.ts";
 import type { Socket } from "node:net";
 import { GATE_NOT_ALLOWED, GATE_NOT_SHOWN, GATE_ONE_AT_A_TIME, gateOf, gateRefusal, gateReport, Gates, type HeldSummary, NOT_ANSWERING, stopGate } from "../gate.ts";
 
@@ -42,6 +45,13 @@ const M = {
   refreshProviders: "server.refreshProviders",
   /** Daily/hourly token and USD spend summary from local coding-agent transcripts (`diagnostics:read`). */
   getUsageSummary: "server.getUsageSummary",
+  /** Where a thread can move, and moving it (T3 0.1.18 on): `orchestration:read` and `orchestration:operate`. */
+  handoffOptions: "threadHandoff.options",
+  handoffStart: "threadHandoff.start",
+  /** Its scheduled tasks: a list that's sent again on each change, and what changes one. */
+  subscribeTasks: "scheduledTasks.subscribe",
+  setTaskEnabled: "scheduledTasks.setEnabled",
+  runTask: "scheduledTasks.runNow",
 } as const;
 
 /** How long a launch waits for its thread to reach the shell stream, so it can be named straight away. */
@@ -51,6 +61,14 @@ const SETTINGS_MS = 10_000;
 /** How long `start` waits for a T3 that neither fails nor sends its threads. Claude Code gets as long for its version. */
 const START_MS = 10_000;
 const NOT_CONNECTED = "T3 is not connected right now.";
+/** How long T3 may take over where a thread can move: it asks each linked computer. */
+const TARGETS_MS = 20_000;
+/** How long a move is waited for. It goes on after this: T3 owns it once it has started, and the thread's row says how it went. */
+const MOVE_SEEN_MS = 15_000;
+const QUEUE_GONE = "That message isn't waiting any more. Nothing was changed.";
+const NOT_RUNNING = "That thread isn't running, so there's nothing to add it to. Let the waiting messages go instead.";
+const ARCHIVED = "That thread is archived or deleted in T3 Code. Nothing was changed.";
+const NO_MODEL = "T3 Code doesn't offer that model for this project now.";
 /** The images T3 shows an agent as images, up to its limit; anything else goes as a file, which the agent opens itself. */
 const T3_IMAGES: ReadonlySet<string> = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 const T3_IMAGE_MAX = 10 << 20;
@@ -62,6 +80,7 @@ const UPLOADS = 20;
 type Uploaded = { type: "image" | "file"; id: string; name: string; mimeType: string; sizeBytes: number };
 const NO_ANSWERS = "T3 Code is asking a question, and this computer doesn't let 10 & 2 answer them. Answer it in T3 Code.";
 const FILES_LOST = "T3 Code no longer has those files. Nothing was sent. Try again.";
+const NOW_HELD = "That thread has just held a command for your OK. Answer that first. Nothing was sent.";
 const NO_FILES_HELD = "That thread is holding a command for you, and files can't go with your answer to it. Nothing was sent.";
 const NO_STEERING = "It's still running in T3 Code, and this computer doesn't let 10 & 2 send to a running thread. Try again once it's done.";
 /** How often T3's config is read for the models each project offers, besides at connect and at each launch. */
@@ -118,6 +137,11 @@ export type ShellThread = {
   visibleItemCount?: number;
   /** The thread's git worktree checkout path, if it runs in a worktree outside the project's root. */
   worktreePath?: string | null;
+  runtimeMode?: string;
+  pinnedAt?: string | null;
+  /** Its move to another computer, under way, done or failed. */
+  handoff?: Handoff | null;
+  pullRequests?: any[];
 };
 /** The root is used only for the local policy: no path leaves the machine through Driver. */
 type Project = { id: string; title: string; defaultModelSelection?: unknown; workspaceRoot?: string; repositoryIdentity?: { name?: string } | null;
@@ -206,6 +230,13 @@ function freezeModels(models: CodingModel[]): CodingModel[] {
   return models;
 }
 const NO_MODELS = freezeModels([]);
+const MANAGES = ["queue_resume", "queue_cancel", "queue_edit", "queue_send_now", "set_model", "rename", "pin", "unpin", "set_group", "unarchive", "fork", "move"] as const;
+const isManage = (a: AnyAction): a is ManageAction => (MANAGES as readonly string[]).includes(a.kind);
+const isGone = (t: { archivedAt?: string | null; deletedAt?: string | null } | null | undefined) => Boolean(t?.archivedAt || t?.deletedAt);
+/** What T3 answers, or why it didn't without an address or a path. */
+const plainly = <T>(asked: Promise<T>): Promise<T> => asked.catch((e) => { throw new Error(withoutPlaces(describe(e))); });
+/** A T3 from before a call: nothing was done. */
+const unknownCall = (e: unknown) => e instanceof RpcError && /unknown request tag/i.test(e.message);
 
 /** Within one config, only the preferred instance and project provider switches affect offeredModels. */
 const catalogChoice = (settings: T3Settings, id: string, first: string | null) =>
@@ -625,6 +656,7 @@ export function toWorkItem(t: ShellThread, projects: Map<string, string>, now: n
   const base = mapStatus(t);
   // Older T3 servers omit `pendingBackgroundTasks`; fall back to unsettled running subagent children only then.
   const status: ItemStatus = t.pendingBackgroundTasks === undefined && hasRunningSubagent && base !== "waiting" ? "running" : base;
+  const moved = movedOf(t.handoff), pullRequests = pullRequestsOf(t.pullRequests);
   return {
     id: t.id,
     title: t.title,
@@ -643,6 +675,9 @@ export function toWorkItem(t: ShellThread, projects: Map<string, string>, now: n
     visitedAt: t.lastVisitedAt ?? null,
     wroteAt: t.latestUserAuthoredMessageAt ?? null,
     createdAt: t.createdAt ?? null,
+    ...(moved ? { moved } : {}),
+    ...(pullRequests ? { pullRequests } : {}),
+    ...(t.pinnedAt ? { pinned: true as const } : {}),
   };
 }
 
@@ -706,6 +741,9 @@ const HISTORY_RETRY_MS = 60_000;
  */
 const REPLIES_BYTES = 4 << 20;
 
+/** T3 names a thread that arrived from another computer so. */
+const isMoved = (id: unknown) => typeof id === "string" && id.startsWith("thread:import:");
+
 /** Every finished run's reply in a thread's projection, newest first. */
 export function pastReplies(p: any): PastReply[] {
   const messages: any[] = p.messages ?? [];
@@ -723,6 +761,17 @@ export function pastReplies(p: any): PastReply[] {
     // The agent's own note isn't anything the user asked: not read as what they asked, nor matched as their words.
     out.push({ ...ref, text: last.text, prompt: ref.byAgent ? null : startedBy(run, near)?.text?.trim() || null });
   }
+  // One that moved here from another computer brings its words but no runs: each reply is the last before the next ask.
+  if (isMoved(p.thread?.id)) {
+    let asked: any = null, last: any = null;
+    const add = () => { const ref = last && replyRef(last, [], []), byAgent = asked?.createdBy === "agent"; if (ref) out.push({ ...ref, ...(byAgent ? { byAgent } : {}), text: last.text, prompt: byAgent ? null : asked?.text?.trim() || null }); last = null; };
+    for (const m of messages) {
+      if (m.runId) continue;
+      if (m.role === "user") { add(); asked = m; }
+      else if (m.role === "assistant" && !m.streaming && m.text?.trim()) last = m;
+    }
+    add();
+  }
   return out.sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
 }
 
@@ -732,7 +781,9 @@ function digestKey(t: ShellThread, now: number, hasRunningSubagent = false): str
   const status: ItemStatus = t.pendingBackgroundTasks === undefined && hasRunningSubagent && base !== "waiting" ? "running" : base;
   const settled = t.settledAt != null && t.settledOverride !== "active";
   return JSON.stringify([status, settled, snoozedUntil(t, now), t.pendingRuntimeRequest?.id, t.pendingRuntimeRequest?.kind,
-    t.title, t.latestRunCompletedAt, t.lastVisitedAt, t.projectId, t.lineage?.relationshipToParent === "subagent" ? t.lineage.parentThreadId : null]);
+    t.title, t.latestRunCompletedAt, t.lastVisitedAt, t.projectId, t.lineage?.relationshipToParent === "subagent" ? t.lineage.parentThreadId : null,
+    // A move and pull requests, as its row says them. Left out when there's none, so a key is as it was.
+    ...(t.handoff || t.pullRequests?.length ? [movedOf(t.handoff), pullRequestsOf(t.pullRequests)] : [])]);
 }
 
 type Question = { id: string; options?: { label: string; value?: string }[]; allowCustomAnswer?: boolean };
@@ -1100,6 +1151,7 @@ export class T3Adapter implements Adapter {
   /** It reads its threads' test runs (`Report.checks`, stage 3.10). */
   readonly readsChecks = true;
   readonly actions = ["follow_up", "settle", "snooze", "archive", "start_work", "unsnooze", "unsettle", "stop"] as const;
+  readonly manages = MANAGES;
 
   private readonly opts: Options;
   private session: T3Session | null = null;
@@ -1596,6 +1648,8 @@ export class T3Adapter implements Adapter {
       worktreeTrusted: Boolean(t.worktreePath),
     };
   }
+  /** Where a thread archived since this connected worked, for undoing that. Nothing of it is read by this. */
+  archivedRoot(id: string): string | undefined { return this.projectInfo.get(this.archived.get(id) ?? "")?.workspaceRoot; }
   async report(id: string, purpose?: "setup" | "read"): Promise<Report> {
     this.requireVisible(id);
     const p: any = this.shut ? closedThread(this.opts.t3Home ?? t3Home(), this.t3Closed, id) : await this.rpc().request(M.getThreadProjection, { threadId: id });
@@ -1624,10 +1678,19 @@ export class T3Adapter implements Adapter {
     let text: string = last?.text ?? "";
     let reply = last ? replyRef(last, p.runs ?? [], p.messages ?? []) : null;
     let before = reply ? pastReplies(p) : [];
+    // One from before a move has no run to say who asked, and the note its first run here went on with may be before the window.
+    const began = reply?.runId && (p.runs ?? []).find((r: any) => r.id === reply!.runId)?.userMessageId;
+    // One request's read doesn't say who asked.
+    if (reply && isMoved(id) && purpose === undefined && !(began && (p.messages ?? []).some((m: any) => m.id === began))) {
+      const known = this.whole(id, p) ? before : await this.history(id).catch(() => before);
+      this.requireVisible(id);
+      if (known.some((r) => r.messageId === reply!.messageId && r.byAgent)) reply.byAgent = true;
+    }
     // A run longer than the window leaves no finished reply in it (18 November: "read me the latest response" got "no
     // finished reply yet" from a thread with 14 runs behind the long one going): then it's read from the whole thread.
-    // The window starts after the thread's first run (ordinals start at 1), so there are runs before it to look in.
-    if (!last && !this.shut && !this.whole(id, p) && !(p.runs ?? []).some((r: any) => r.ordinal === 1)) {
+    // The window starts after the thread's first run (ordinals start at 1), so there are runs before it to look in. One that
+    // moved here has replies from before its first run here.
+    if (!last && !this.shut && !this.whole(id, p) && (isMoved(id) || !(p.runs ?? []).some((r: any) => r.ordinal === 1))) {
       const all = purpose === "setup" ? pastReplies(await this.wholeThread(id)) : await this.history(id).catch(() => []);
       this.requireVisible(id);
       const latest = all[0];
@@ -1759,10 +1822,13 @@ export class T3Adapter implements Adapter {
     this.requireVisible(id);
     const p = await this.rpc().request<any>(M.getThreadProjection, { threadId: id });
     this.requireVisible(id);
-    const recent = pastReplies(p);
+    let recent = pastReplies(p);
     if (this.whole(id, p)) return recent;
     const all = await this.history(id).catch(() => []);
     this.requireVisible(id);
+    // Who asked, and what, may be before the window.
+    const known = new Set(all.map((r) => r.messageId));
+    recent = recent.filter((r) => !known.has(r.messageId));
     // The window's are as of now; the whole thread's may be from before a run that has just ended.
     const ids = new Set(recent.map((r) => r.messageId));
     const replies = [...recent, ...all.filter((r) => !ids.has(r.messageId))].sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
@@ -1876,7 +1942,8 @@ export class T3Adapter implements Adapter {
    * settings. Throws when T3 doesn't answer.
    */
   private async readConfig(): Promise<T3Config | null> {
-    const c = await this.rpc().request<{ settings?: T3Settings; providers?: T3Provider[] } | null>(M.getConfig, {}, SETTINGS_MS);
+    const c = await this.rpc().request<{ settings?: T3Settings; providers?: T3Provider[]; environment?: { environmentId?: unknown } } | null>(M.getConfig, {}, SETTINGS_MS);
+    if (typeof c?.environment?.environmentId === "string") this.computerId = c.environment.environmentId;
     if (!c?.settings || typeof c.settings !== "object") return null;
     this.config = { settings: c.settings, providers: Array.isArray(c.providers) ? c.providers : [] };
     this.recatalog();
@@ -2051,23 +2118,57 @@ export class T3Adapter implements Adapter {
     if (!this.itemVisible(id)) throw new Error("That thread is outside 10 & 2's visible projects.");
   }
 
-  async check(action: Action): Promise<string | null> {
+  async check(action: AnyAction): Promise<string | null> { return this.whyNot(action); }
+  /** Why an action can't go, or null. At once, so what's sent in the same tick goes by what's allowed then. */
+  private whyNot(action: AnyAction): string | null {
     // No threads yet says nothing of this one: not that it's hidden, or gone.
-    if (!this.loaded) return NOT_CONNECTED;
-    const allowed = action.kind === "start_work" ? this.projectVisible(action.placeId) : this.itemVisible(action.itemId);
+    if (!this.loaded || isManage(action) && !this.connected()) return NOT_CONNECTED;
+    // An archived thread isn't in T3's list; one archived since this connected is still known, by its project.
+    const allowed = action.kind === "start_work" ? this.projectVisible(action.placeId)
+      : action.kind === "unarchive" ? this.projectVisible(this.threads.get(action.itemId)?.projectId ?? this.archived.get(action.itemId) ?? "") : this.itemVisible(action.itemId);
     if (!allowed) return "That project is outside 10 & 2's visible projects, or is no longer in T3.";
+    const row = action.kind === "start_work" ? undefined : this.threads.get(action.itemId);
+    if (isManage(action) && (action.kind === "unarchive" ? row?.deletedAt : isGone(row))) return ARCHIVED;
+    const away = movedRefusal(action.kind, row?.handoff);
+    if (away) return away;
     // A held command: words that would let it run are refused (only the release path can), as is a tap on an earlier
     // one; any other words stop it (`execute`).
     const gate = action.kind === "follow_up" ? this.gates.get(action.itemId) : undefined;
     if (gate && action.kind === "follow_up") return gateRefusal(gate, action) ?? (action.attachments?.length ? NO_FILES_HELD : null);
     const policy = this.opts.policy;
     if (policy) {
-      if (!allows(policy, action.kind, "t3")) return "This machine's local policy doesn't allow that action.";
+      // An organization can turn T3 off while a call waits on it.
+      if (policy.t3 === false || !allows(policy, action.kind, "t3")) return "This machine's local policy doesn't allow that action.";
       if (action.kind === "start_work") return withinCeiling(policy, action.profile, "t3") ? null : ceilingRefusal(policy, action.profile, "t3", "T3 Code");
       if (action.kind === "follow_up") return this.followUpRefusal(action.itemId, policy);
+      // New words for a waiting message are words to a thread that's running, as a message to it is.
+      if ((action.kind === "queue_send_now" || action.kind === "queue_edit" && row && (row.activeRunId || row.pendingRuntimeRequest || mapStatus(row) === "running")) && !steers(policy, "t3")) return NO_STEERING;
+    }
+    if (action.kind === "queue_send_now") {
+      if (!row?.activeRunId || row.activeRunId === action.queuedId) return NOT_RUNNING;
+      // T3 may take words sent then as declining what's asked, as for any message (`takesSteer`).
+      if (row.pendingRuntimeRequest || this.gates.has(action.itemId)) return "That thread is waiting for an answer. Answer it first. The message is still waiting.";
     }
     if (action.kind === "stop") return this.stoppable(action.itemId) ? null : "That thread isn't running right now.";
+    if (action.kind === "set_group" && !this.groupsEnabled) return "Thread groups are off in T3 Code on this computer. Turn them on in its Settings, under Labs.";
+    // A copy keeps the thread's access. A move starts its agent there, with as much as the link allows, which isn't known here.
+    if ((action.kind === "fork" || action.kind === "move") && policy && !withinCeiling(policy, { runtimeMode: this.runtimeMode(action.itemId) ?? "full-access" }, "t3"))
+      return `That thread runs with more access than this computer lets 10 & 2 start work with, so it wasn't ${action.kind === "fork" ? "copied" : "moved"}.`;
+    if (action.kind === "set_group" && action.group && this.groupRow(action.group.id) === null) return "That group is of threads outside 10 & 2's visible projects.";
+    if (action.kind === "move" && this.stoppable(action.itemId)) return "That thread is running. Stop it or wait for it to finish, then move it.";
     return null;
+  }
+
+  /** The access a thread 10 & 2 sees runs with. One T3 doesn't say counts as the most. */
+  runtimeMode(id: string): LaunchProfile["runtimeMode"] | undefined {
+    const t = this.threads.get(id);
+    return t && this.projectVisible(t.projectId) ? (t.runtimeMode ?? "full-access") as LaunchProfile["runtimeMode"] : undefined;
+  }
+
+  /** A visible thread in a group, for its name and icon. Null: only threads 10 & 2 can't see are in it. */
+  private groupRow(groupId: string): ShellThread | null | undefined {
+    const rows = [...this.threads.values()].filter((t) => t.group?.id === groupId && !t.archivedAt && !t.deletedAt);
+    return rows.find((t) => this.projectVisible(t.projectId)) ?? (rows.length ? null : undefined);
   }
 
   private stoppable(id: string): boolean {
@@ -2103,9 +2204,9 @@ export class T3Adapter implements Adapter {
     return out;
   }
 
-  async execute(action: Action, idempotencyKey: string): Promise<Receipt> {
+  async execute(action: AnyAction, idempotencyKey: string): Promise<Receipt> {
     if (this.revoked) return { ok: false, error: "10 & 2's access to T3 was revoked." };
-    const reason = await this.check(action);
+    const reason = this.whyNot(action);
     if (reason) return { ok: false, error: reason };
     if (action.kind === "start_work" || action.kind === "follow_up") {
       const lacking = await this.prepare(action, idempotencyKey);
@@ -2116,6 +2217,8 @@ export class T3Adapter implements Adapter {
     if (files.length !== (action.kind === "start_work" || action.kind === "follow_up" ? action.attachments?.length ?? 0 : 0)) return { ok: false, error: FILES_LOST };
     if (action.kind === "start_work") return this.launch(action, idempotencyKey, files);
     if (action.kind === "stop") return this.stopThread(action.itemId, idempotencyKey);
+    if (action.kind === "move") return this.move(action);
+    if (isManage(action)) return this.manage(action, idempotencyKey);
     if (action.kind === "follow_up" && action.replyPrompt !== undefined) {
       const moved = promptRefusal(action, this.currentItem(action.itemId));
       if (moved) return { ok: false, error: moved };
@@ -2135,11 +2238,167 @@ export class T3Adapter implements Adapter {
     const pending = action.kind === "follow_up" ? this.threads.get(action.itemId)?.pendingRuntimeRequest : null;
     // An answer to one question (a tap) answers that request only: T3 may have moved on since Local looked.
     if (action.kind === "follow_up" && action.questionId !== undefined && pending?.id !== action.questionId) return { ok: false, error: ANSWERED };
-    if (action.kind === "follow_up" && pending?.kind === "user_input") return this.answer(action.itemId, pending.id, action.message, idempotencyKey, files);
+    if (action.kind === "follow_up" && pending?.kind === "user_input") return this.answer(action, pending.id, idempotencyKey, files);
     // Driver never gives a permission (release.md): a follow-up would only queue behind it, so the user hears where to answer.
     if (action.kind === "follow_up" && pending) return { ok: false, error: "It's waiting for your OK in T3 Code. 10 & 2 doesn't give that; answer it in T3 Code." };
+    // What's allowed may have changed while T3 was asked, or a command been held: these words weren't for that.
+    if (action.kind === "follow_up" && this.gates.has(action.itemId)) return { ok: false, error: NOW_HELD };
+    const changed = this.whyNot(action);
+    if (changed) return { ok: false, error: changed };
     return this.dispatch(toCommand(action, idempotencyKey, files, steer));
   }
+
+  /** Projects of threads archived while connected, for undoing that: T3's list leaves them out. */
+  private readonly archived = new Map<string, string>();
+
+  /** The thread's queue, model, name, group, pin, a copy, or back from the archive (manage.ts). */
+  private async manage(action: ManageAction, key: string): Promise<Receipt> {
+    let t = this.threads.get(action.itemId);
+    const more: { group?: object; model?: object; activeRunId?: string | null } = {};
+    if (action.kind === "queue_send_now") more.activeRunId = t?.activeRunId;
+    if (action.kind === "set_model") {
+      // T3 takes any model and fails at the next run, so the one asked for is checked against what it offers now.
+      const config = await this.readConfig().catch(() => null);
+      const changed = this.whyNot(action);
+      if (changed) return { ok: false, error: changed };
+      t = this.threads.get(action.itemId);
+      if (!config || !t) return { ok: false, error: "T3 Code didn't say which models it offers just now. Try again in a moment." };
+      const offer = offeredModels(t.projectId, config, null).find((o) => o.model.id === action.model);
+      if (!offer) return { ok: false, error: NO_MODEL };
+      const modes = config.providers.find((p) => p.instanceId === offer.instanceId)?.supportedRuntimeModes;
+      if (Array.isArray(modes) && !modes.includes(t.runtimeMode ?? "full-access")) return { ok: false, error: "In T3 Code that model would ask for your OK at each step, which 10 & 2 can't give. Choose another model." };
+      const now = t.modelSelection as { instanceId?: string } | undefined;
+      // The one it's on keeps its options.
+      if (instanceOf(now) === offer.instanceId && slugOf(now) === offer.slug) return { ok: true };
+      more.model = { instanceId: offer.instanceId, model: offer.slug };
+    }
+    if (action.kind === "set_group" && action.group) {
+      // Its own name and icon, from a thread in it: the name here may have been masked, and the icon never leaves.
+      more.group = this.groupRow(action.group.id)?.group ?? undefined;
+    }
+    const command = manageCommand(action, key, more);
+    if (!command) return { ok: false, error: "That action isn't supported." };
+    const receipt = await this.dispatch(command);
+    // T3 says whether it still waits, not a look beforehand: it knows a key it has done, so a retry of one that went is ok.
+    // It gives that no as a failure of the kind that may have gone through all the same (0.1.18), which this one can't have.
+    if (!receipt.ok) return "queuedId" in action && [`Run ${action.queuedId} is not queued.`, `Queued run ${action.queuedId} is not queued.`].includes(receipt.error) ? { ok: false, error: QUEUE_GONE } : { ...receipt, error: withoutPlaces(receipt.error) };
+    if (action.kind === "fork") {
+      const itemId = forkId(key);
+      await this.seen(itemId);
+      return { ok: true, itemId };
+    }
+    return receipt;
+  }
+
+  /** Waits a little for a new thread to reach the shell stream, so it can be named straight away. */
+  private async seen(threadId: string): Promise<void> {
+    if (this.threads.has(threadId)) return;
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => (this.arrivals.delete(threadId), resolve()), LAUNCH_SEEN_MS);
+      this.arrivals.set(threadId, () => (clearTimeout(timer), resolve()));
+    });
+  }
+
+  /** Whether a thread is one 10 & 2 sees, by T3's list as it is now: not by the one from before a lost connection. */
+  private seesNow(id: string): boolean {
+    if (!this.connected()) throw new Error(NOT_CONNECTED);
+    return this.itemVisible(id) && !isGone(this.threads.get(id));
+  }
+
+  async queued(id: string): Promise<QueuedMessage[]> {
+    if (!this.seesNow(id)) return [];
+    // By what T3 says of it with its words, too.
+    const sees = (p: any) => this.seesNow(id) && !isGone(p?.thread) && (typeof p?.thread?.projectId !== "string" || this.projectVisible(p.thread.projectId));
+    const p = await plainly(this.rpc().request<any>(M.getThreadProjection, { threadId: id }));
+    if (!sees(p)) return [];
+    // T3 gives every run of a long thread, but not every message (0.1.18): the words of one that waits could be left out.
+    if (queueIsWhole(p)) return queueOf(p);
+    const all = await plainly(this.wholeThread(id));
+    return sees(p) && sees(all) ? queueOf(all) : [];
+  }
+
+  async moveTargets(id: string): Promise<MoveTarget[]> {
+    if (!this.seesNow(id)) return [];
+    try {
+      const r = await this.rpc().request<any>(M.handoffOptions, { threadId: id }, TARGETS_MS);
+      return this.seesNow(id) ? moveTargetsOf(r) : [];
+    } catch (e) { throw new Error(unknownCall(e) ? NO_MOVES : withoutPlaces(e instanceof Error ? e.message : String(e))); }
+  }
+
+  /**
+   * Moves a thread to a computer T3 Code is linked to. T3 carries the conversation, the branch and what isn't committed,
+   * and its agent goes on there at once. T3 owns a move once it has started, so this waits only a while for the outcome;
+   * after that the thread's row has it (`WorkItem.moved`). T3 has no key for a move, so one whose outcome isn't known
+   * is never sent again (`Local.retrySafe`): the row says what came of it.
+   */
+  private async move(action: Extract<ManageAction, { kind: "move" }>): Promise<Receipt> {
+    const client = this.client;
+    if (!client) return { ok: false, error: NOT_CONNECTED };
+    const going = (h: Handoff | null | undefined) => goingTo(h, action.to, action.placeId);
+    try {
+      await client.request(M.handoffStart, { threadId: action.itemId, environmentId: action.to, ...(action.placeId ? { projectId: action.placeId } : {}) }, MOVE_SEEN_MS);
+      return { ok: true };
+    } catch (e) {
+      if (unknownCall(e)) return { ok: false, error: NO_MOVES };
+      const lost = e instanceof ConnectionError;
+      if (lost && going(this.threads.get(action.itemId)?.handoff) === true) return { ok: true };
+      // An error isn't the end of a move: T3 goes on with one whose answer from the other computer was lost, and says no
+      // to a second call while the first goes on, before the row says so. So T3 is asked. Undefined: it didn't say.
+      const now = await client.request<any>(M.getThreadProjection, { threadId: action.itemId }, SETTINGS_MS).then((p) => (p?.thread?.handoff ?? null) as Handoff | null, () => undefined);
+      const there = going(now);
+      if (there) return { ok: true };
+      // At that computer, but perhaps by another's move, to another project.
+      if (there === undefined) return { ok: false, error: "T3 Code says that thread went to that computer, but not to which project there.", unknown: true };
+      return { ok: false, error: withoutPlaces(e instanceof Error ? e.message : String(e)), ...(lost || now === undefined || e instanceof RpcError && e.unsure ? { unknown: true as const } : {}) };
+    }
+  }
+
+  /** T3's own scheduled tasks, in the projects 10 & 2 sees: the first list of its stream. */
+  async tasks(): Promise<ThreadTask[]> {
+    return (await this.allTasks().catch((e) => { if (unknownCall(e)) return []; throw new Error(withoutPlaces(describe(e))); })).map(({ projectId: _, runtimeMode: __, ...t }) => t);
+  }
+  private async allTasks() {
+    if (!this.connected()) throw new Error(NOT_CONNECTED);
+    const client = this.rpc();
+    const all = await new Promise<any>((resolve, reject) => {
+      let stop = () => {}, newest: unknown;
+      const timer = setTimeout(() => { stop(); reject(new Error("T3 didn't give its scheduled tasks in time")); }, SETTINGS_MS);
+      stop = client.stream(M.subscribeTasks, {}, (v) => {
+        clearTimeout(timer);
+        // The newest, where T3 sends several together.
+        if (newest === undefined) queueMicrotask(() => { stop(); resolve(newest); });
+        newest = v;
+      }, (e) => { clearTimeout(timer); reject(e ?? new Error("T3 gave no scheduled tasks")); });
+    });
+    if (!this.connected()) throw new Error(NOT_CONNECTED);
+    return tasksOf(all).filter((t) => t.projectId !== null && this.projectVisible(t.projectId));
+  }
+  async setTask(id: string, to: "on" | "off" | "run"): Promise<Receipt> {
+    const policy = this.opts.policy;
+    const refusal = () => !policy ? null : policy.t3 === false || !allows(policy, "set_task", "t3") ? "This machine's local policy doesn't allow that action."
+      // Turned on, it starts work later with nobody asking, which an owner allows with `rules`.
+      : to === "on" && rulesOf(policy) !== "start" ? "Turned on, that task starts work by itself, which this computer doesn't let 10 & 2 set up. Turn it on in T3 Code, or set `rules` to `start` in this computer's policy file." : null;
+    const no = refusal();
+    if (no) return { ok: false, error: no };
+    // Only read so far: a failure here is known to have changed nothing.
+    let task;
+    try { task = (await this.allTasks()).find((t) => t.id === id); }
+    catch (e) { return { ok: false, error: unknownCall(e) ? "T3 Code on this computer has no scheduled tasks yet. Update T3 Code there, then try again." : withoutPlaces(describe(e)) }; }
+    try {
+      if (!task) return { ok: false, error: "That scheduled task is no longer in T3 Code." };
+      const now = refusal();
+      if (now) return { ok: false, error: now };
+      if (!this.connected()) return { ok: false, error: NOT_CONNECTED };
+      if (!this.projectVisible(task.projectId!)) return { ok: false, error: "That scheduled task is outside 10 & 2's visible projects." };
+      if (to !== "off" && policy && !withinCeiling(policy, { runtimeMode: (task.runtimeMode ?? "full-access") as LaunchProfile["runtimeMode"] }, "t3"))
+        return { ok: false, error: "That scheduled task runs with more access than this computer lets 10 & 2 start work with." };
+      await (to === "run" ? this.rpc().request(M.runTask, { id }) : this.rpc().request(M.setTaskEnabled, { id, enabled: to === "on" }));
+      return { ok: true };
+    } catch (e) { return { ok: false, error: withoutPlaces(describe(e)), ...(e instanceof ConnectionError || e instanceof RpcError && e.unsure ? { unknown: true as const } : {}) }; }
+  }
+
+  /** This computer's id in T3 Code, which a move from another names (`Moved.computerId`). */
+  computerId: string | null = null;
 
   /** Whether a message to a thread at work joins its run. A command waits: T3 before 0.1.12 ran one in place of the turn's task. */
   private async steerable(id: string, message: string): Promise<boolean> {
@@ -2283,9 +2542,11 @@ export class T3Adapter implements Adapter {
     const settings = config?.settings ?? null;
     // T3 may have gone, or dropped the project, while its settings were read (or the worktree's start was found):
     // nothing has been sent yet.
-    const gone = (): Receipt | null => this.revoked ? { ok: false, error: "10 & 2's access to T3 was revoked." }
-      : !this.client ? { ok: false, error: NOT_CONNECTED }
-      : !this.projectInfo.has(action.placeId) ? { ok: false, error: "That project is no longer in T3." } : null;
+    const gone = (): Receipt | null => {
+      const why = this.revoked ? "10 & 2's access to T3 was revoked." : !this.connected() ? NOT_CONNECTED
+        : !this.projectInfo.has(action.placeId) ? "That project is no longer in T3." : this.whyNot(action);
+      return why ? { ok: false, error: why } : null;
+    };
     const stopped = gone();
     if (stopped) return stopped;
     let model = this.modelFor(action.placeId, settings);
@@ -2326,7 +2587,8 @@ export class T3Adapter implements Adapter {
     }
     return { ok: true, itemId: threadId };
   }
-  private async answer(threadId: string, requestId: string, message: string, commandId: string, files: Uploaded[] = []): Promise<Receipt> {
+  private async answer(action: Extract<Action, { kind: "follow_up" }>, requestId: string, commandId: string, files: Uploaded[]): Promise<Receipt> {
+    const { itemId: threadId, message } = action;
     let questions: Question[];
     try {
       const p = await this.rpc().request<any>(M.getThreadProjection, { threadId });
@@ -2337,6 +2599,8 @@ export class T3Adapter implements Adapter {
     // A command may have been held, or the question answered, while it was read.
     if (this.gates.has(threadId)) return { ok: false, error: files.length ? NO_FILES_HELD : ANSWERED };
     if (this.threads.get(threadId)?.pendingRuntimeRequest?.id !== requestId) return { ok: false, error: ANSWERED };
+    const changed = this.whyNot(action);
+    if (changed) return { ok: false, error: changed };
     const answers = answersFor(questions, message);
     if ("error" in answers) return { ok: false, error: answers.error };
     return this.dispatch({ type: "runtime-request.respond", commandId, threadId, requestId, answers,
@@ -2346,7 +2610,8 @@ export class T3Adapter implements Adapter {
 
   private async dispatch(command: Record<string, unknown>): Promise<Receipt> {
     if (this.revoked) return { ok: false, error: "10 & 2's access to T3 was revoked." };
-    if (!this.client) return { ok: false, error: NOT_CONNECTED };
+    // Not before a new connection's own list: what's seen by the one before may be hidden now.
+    if (!this.client || !this.connected()) return { ok: false, error: NOT_CONNECTED };
     try {
       await this.client.request(M.dispatchCommand, command);
       return { ok: true };
@@ -2579,12 +2844,19 @@ export class T3Adapter implements Adapter {
     if (v?.kind === "snapshot") {
       const snap = v.snapshot;
       let sameDefaults = true;
+      // The first of a connection: a project it had before isn't one it has now.
+      if (!this.live && Array.isArray(snap.projects)) {
+        const has = new Set((snap.projects as Project[]).map((p) => p.id));
+        for (const [id, p] of this.projectInfo) if (!has.has(id)) { this.projectInfo.delete(id); if (p.workspaceRoot) this.picks.delete(p.workspaceRoot); }
+      }
       for (const p of (snap.projects ?? []) as Project[]) if (this.setProject(p)) sameDefaults = false;
       // Later snapshot frames refresh projects only and carry no threads; only a frame with
       // threads replaces the thread list. The first frame always counts, even empty: a machine
       // with no threads yet is still loaded.
       if ((snap.threads ?? []).length === 0 && this.live) return this.recatalog(sameDefaults);
       this.listed = undefined;
+      // What became of these while it wasn't connected isn't known.
+      this.archived.clear();
       const connecting = !this.live;
       let regrouped = false;
       const changed: string[] = [];
@@ -2597,7 +2869,7 @@ export class T3Adapter implements Adapter {
       for (const t of (snap.threads ?? []) as ShellThread[]) {
         if ("lastVisitedAt" in t) this.visits = true;
         const before = this.threads.get(t.id);
-        if (this.groupsEnabled && (before?.group?.id !== t.group?.id || before?.group?.name !== t.group?.name)) regrouped = true;
+        if (this.groupsEnabled && (before?.group?.id !== t.group?.id || before?.group?.name !== t.group?.name) || !!before?.pinnedAt !== !!t.pinnedAt) regrouped = true;
         seen.add(t.id);
         this.threads.set(t.id, t);
         this.arrived(t.id, vis);
@@ -2647,6 +2919,8 @@ export class T3Adapter implements Adapter {
     if (v?.kind === "thread.removed" && v.threadId) {
       const removed = this.threads.get(v.threadId);
       if (removed && this.threads.delete(v.threadId)) {
+        this.archived.set(removed.id, removed.projectId);
+        if (this.archived.size > 200) this.archived.delete(this.archived.keys().next().value!);
         this.membershipChanged(removed.id, false);
         this.listed?.dirty.add(removed.id);
         this.unindex(removed);
@@ -2671,6 +2945,7 @@ export class T3Adapter implements Adapter {
         this.membershipChanged(t.id, !before);
       this.listed?.dirty.add(t.id);
       this.threads.set(t.id, t);
+      this.archived.delete(t.id);
       if (before && before.projectId !== t.projectId) this.unindex(before);
       this.index(t);
       if (before && before.projectId !== t.projectId) {
@@ -2696,7 +2971,7 @@ export class T3Adapter implements Adapter {
         changed.push(...this.refreshLegacyAncestors(before, now, running));
       changed.push(...this.refreshLegacyAncestors(t, now, running));
       if (!changed.length) {
-        if (this.groupsEnabled && (before?.group?.id !== t.group?.id || before?.group?.name !== t.group?.name)) this.emit([], false);
+        if (this.groupsEnabled && (before?.group?.id !== t.group?.id || before?.group?.name !== t.group?.name) || !!before?.pinnedAt !== !!t.pinnedAt) this.emit([], false);
         return;
       }
       this.emit(changed, !!t.pendingRuntimeRequest && t.pendingRuntimeRequest.id !== before?.pendingRuntimeRequest?.id);

@@ -95,6 +95,7 @@ The agents with one are `copilot`, `cursor`, `opencode` and `pi`. [What each is 
 | `agents` | For each agent, `true`, `false`, or an object that narrows the settings below for it | all off |
 | `projects` | A list of absolute folders, or `"*"` for all | none |
 | `actions` | `["follow_up"]` to allow `send` | read only |
+| `move` | Whether a T3 Code thread may be moved to another computer, with its code. Not something the command does | `false` |
 | `answer` | Whether `answer` may answer an agent's questions. In some agents that includes a question that lets a plan go ahead | `false` |
 | `steer` | Whether a message may go to a session that's open or running | `true` |
 | `maxRuntimeMode` | The most access a turn may run with: `approval-required`, `auto-accept-edits`, `auto` or `full-access` | `approval-required` |
@@ -142,6 +143,19 @@ their turn, then fail.
 host owns the policy, ledger, hooks and lifecycle: call `start()`, and when done close `adapter`, then the ledger.
 `start()` doesn't wait for a closed T3 Code: its threads show up when it opens, told to `adapter.watch`, and until then
 `adapter.allLoaded` is false. T3 Code's IDs have no prefix here.
+
+**More of T3 Code.** `ManageAction` is what only T3 Code does with a thread: its waiting messages (`queued` lists them),
+its model, name, pin and group, a copy (`fork`), undoing an archive, and `move`, to another computer T3 Code is linked
+to (`moveTargets`; T3 Code 0.1.18 on). A move sends code and uncommitted files off this computer, so it goes only where
+the policy says `"move": true`. The others go with the action they're like: a queue or model with `follow_up`, a copy
+with `start_work`; `queue_send_now`, and `queue_edit` while the thread runs, also need `steer`. A copy or a move of a
+thread that runs with more access than `maxRuntimeMode` is refused, as a copy keeps that access and a moved thread's
+agent starts at once. `tasks` lists T3 Code's own scheduled tasks, and `setTask` turns one on or off or runs it: with
+`start_work`, within `maxRuntimeMode`, and on only where `rules` is `start`. An organization's list allows each of these
+by its name (`set_task` for the tasks). T3 Code carries at most 50 MiB of unpushed work in a move, and one it can't make
+says so in `moved` some time later. A move or a send now whose outcome was lost is never sent again (`Local.retrySafe`):
+the row, or the queue, says what came of it. A row's `moved` says how a move went, and `pullRequests` what T3 Code last
+saw of the ones it links.
 
 **Files with a message.** T3 Code takes files with a message, an answer or new work: name them in the action's `attachments`,
 and give their bytes with `createAdapters`' `attachment` option. Any other agent refuses the whole message. The command and

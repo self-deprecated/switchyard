@@ -82,7 +82,27 @@ export type WorkItem = {
   /** Content-hash key into the adapter's project `icons` map (what its work system shows for the project, else the
    *  repository's own favicon). Absent when none found. */
   icon?: string;
+  /** It's moving, or has moved, to another computer its work system is linked to: the copy here only reads once moved. */
+  moved?: Moved;
+  /** The pull requests its work system links to it, as it last saw them. */
+  pullRequests?: LinkedPullRequest[];
+  /** Pinned in its work system. */
+  pinned?: true;
 };
+
+/**
+ * `to`: the other computer as the work system calls it, and `computerId` its id there (`Adapter.computerId` is a
+ * computer's own). `itemId`: the thread's new id on it, which isn't one here.
+ */
+export type Moved = { state: "moving" | "moved" | "failed"; to: string; computerId: string; itemId?: string; why?: string };
+/** `state`, `checks`, `review` and `merge` are the work system's own words, in lower case; absent when it hasn't seen them. */
+export type LinkedPullRequest = { number: number; repo: string; url: string; title?: string; state?: string; draft?: true; checks?: string; review?: string; merge?: string };
+/** A message waiting for a thread's run to end. `held`: kept back by a stop, until released or the next message. */
+export type QueuedMessage = { id: string; text: string; at?: string; held?: true; files?: number };
+/** Where a thread can move. `why`: why it can't go there now. `places`: more than one project fits, so one is named (`move`'s `placeId`). */
+export type MoveTarget = { id: string; name: string; why?: string; places?: { id: string; name: string }[] };
+/** One of the work system's own scheduled tasks. */
+export type ThreadTask = { id: string; title: string; enabled: boolean; when: { at: string; weekdays?: number[] } | { everyMs: number } | { once: string } | { webhook: true }; nextAt: string | null; lastAt: string | null; last: string };
 
 /**
  * Which settled threads a computer leaves out of its list: those with no activity for `days` (null: none for that
@@ -387,7 +407,37 @@ export type Action =
    */
   | { kind: "start_work"; placeId: string; title?: string; message: string; profile: LaunchProfile; model?: string } & Attached;
 
+/** What a work system can do with a thread beyond talking to it and tidying it: only T3 Code, so the others' adapters never see one. */
+export type ManageAction =
+  /** Lets the messages a stop held go. The next message to the thread does too. */
+  | { kind: "queue_resume"; itemId: string }
+  /** One waiting message (`QueuedMessage.id`): dropped, its words replaced, or put to the run going on now. */
+  | { kind: "queue_cancel"; itemId: string; queuedId: string }
+  | { kind: "queue_edit"; itemId: string; queuedId: string; message: string }
+  | { kind: "queue_send_now"; itemId: string; queuedId: string }
+  /** From its next run on. `model`: one of its place's `models`, by its `id`. */
+  | { kind: "set_model"; itemId: string; model: string }
+  | { kind: "rename"; itemId: string; title: string }
+  | { kind: "pin"; itemId: string }
+  | { kind: "unpin"; itemId: string }
+  /** Null takes it out of its group. */
+  | { kind: "set_group"; itemId: string; group: { id: string; name: string } | null }
+  /** Undoing an archive. */
+  | { kind: "unarchive"; itemId: string }
+  /** A copy of the thread to try something else in, up to its last finished run; it runs nothing until it's sent a message. */
+  | { kind: "fork"; itemId: string; title?: string }
+  /**
+   * Moves it to another computer (`MoveTarget.id`), with its conversation, branch and uncommitted files, where its agent
+   * goes on at once. Sends code off this computer, so a policy has to turn it on (`move`). Ok means it started: `WorkItem.moved` says
+   * how it went, and what came of one whose outcome is `unknown`, which isn't sent again.
+   */
+  | { kind: "move"; itemId: string; to: string; placeId?: string };
+
+export type AnyAction = Action | ManageAction;
 export type ActionKind = Action["kind"];
+export type ManageKind = ManageAction["kind"];
+/** Everything a policy or an organization may allow. `set_task`: changing or running one of T3 Code's scheduled tasks (`setTask`). */
+export type AnyKind = ActionKind | ManageKind | "set_task";
 
 /**
  * A short name for a new thread from its first prompt, for whatever needs one when the brain has made no title (a
@@ -549,6 +599,8 @@ export type LaterLink = {
 export interface Adapter {
   readonly name: string;
   readonly actions: readonly ActionKind[];
+  /** Those of `ManageAction` it has: a list of its own, so `actions` stays what every host knows. */
+  readonly manages?: readonly ManageKind[];
   /** What the machine holding `itemId` can do, when this adapter spans machines that may differ (an older connector). */
   actionsFor?(itemId: string): readonly ActionKind[];
   /** Why a missing action on this thread or place is disabled by the organization, if it is. */
@@ -585,6 +637,16 @@ export interface Adapter {
    * workspace; `readDocument` reads one. Null when unsupported (a connector before 0.17.0) or turned off there.
    */
   findDocuments?(itemId: string, query: string): Promise<DocSummary[] | null>;
+  /** The messages waiting in the item's queue, in order; absent where the work system keeps none. */
+  queued?(id: string): Promise<QueuedMessage[]>;
+  /** The computers the item can move to; empty when its work system is linked to none. */
+  moveTargets?(id: string): Promise<MoveTarget[]>;
+  /** The work system's own scheduled tasks, in projects 10 & 2 sees. */
+  tasks?(): Promise<ThreadTask[]>;
+  /** Pauses or resumes one, or runs it once now. It has no key: when the outcome is `unknown`, look at `tasks` rather than ask again. */
+  setTask?(id: string, to: "on" | "off" | "run"): Promise<Receipt>;
+  /** This computer's id among those its work system is linked to (`Moved.computerId`), once known. */
+  readonly computerId?: string | null;
   /** Coding-agent token spend and/or live provider quota limits across connected machines, or null when unsupported. */
   readUsage?(query: UsageQuery): Promise<UsageSnapshot[] | null>;
   /**
